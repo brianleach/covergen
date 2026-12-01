@@ -15,7 +15,7 @@ import { refreshBase } from "./base.js";
 import type { Config } from "./config.js";
 import { mutationScore, prBody, prTitle, specQuality, type MutationScore, type SpecQuality } from "./emit.js";
 import { changedFiles, listSources, matchesSources, toCwdRelative } from "./git.js";
-import { driftedSpecs, journalBody, journalTitle, unhashedSpecs, type RunJournal } from "./journal.js";
+import { driftedSpecs, exploreBody, journalBody, journalTitle, unhashedSpecs, type RunJournal } from "./journal.js";
 import { ceilingHit, limitNote, totalTokens, type RunLimits } from "./limits.js";
 import type { Logger } from "./logger.js";
 import { orderTargetsByGap, orderTargetsByValue, RunFailed, runPipeline } from "./pipeline.js";
@@ -471,7 +471,7 @@ export async function openPrFromJournal(args: PrFromJournalArgs): Promise<string
     repo,
     files,
     title: journalTitle(journal),
-    body: journalBody(journal),
+    body: journal.kind === "explore" ? exploreBody(journal) : journalBody(journal),
     maxLines: args.prMaxLines ?? config.sweep.pr_max_lines,
     baseSha: journal.baseSha,
     now: args.now,

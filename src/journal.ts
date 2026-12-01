@@ -10,6 +10,8 @@
 
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import type { Flow } from "./explore.js";
+import { exploreRuleIds } from "./explore-rules.js";
 import { normalizedHash } from "./normalized-hash.js";
 import { writeJsonAtomic } from "./state.js";
 
@@ -37,8 +39,37 @@ export interface JournalEntry {
   /** Source file the test was generated for, relative to repo.cwd. */
   source: string;
   symbol?: string;
-  /** How many previously uncovered lines this test brought in. */
+  /** How many previously uncovered lines this test brought in. Always 0 for an end to end spec. */
   newlyCovered: number;
+  /** Set on an explore run's spec: the flow it was written for and what the gate proved. */
+  flow?: FlowEntry;
+}
+
+/** The gate's evidence for one accepted end to end spec. */
+export interface FlowEntry {
+  route: string;
+  value: number;
+  reasons: string[];
+  /** Runs in a row it passed, which is the gate's k. */
+  passes: number;
+  /** The main action whose removal made it fail. */
+  actionRemoval: { line: number; verb: string };
+}
+
+/** One crawled route in an explore journal's flow map. Routes only, never URLs. */
+export interface FlowMapEntry {
+  route: string;
+  value: number;
+  reasons: string[];
+  /** Covered by an existing spec before this run. */
+  covered: boolean;
+}
+
+/** A flow the gate refused, by verdict name, with the rule's line when one fired. */
+export interface RejectedFlow {
+  route: string;
+  verdict: string;
+  line?: number;
 }
 
 /**
@@ -80,6 +111,12 @@ export interface RunJournal {
   reason?: string;
   /** Total tokens charged so far, across generator and repairer. */
   tokens: number;
+  /** Absent means unit, which is every journal written before explore had one. */
+  kind?: "unit" | "explore";
+  /** Explore only: every route crawled, ranked, capped at max_pages. */
+  flowMap?: FlowMapEntry[];
+  /** Explore only: flows the gate refused, after repair. */
+  rejected?: RejectedFlow[];
 }
 
 /** Sortable and unique enough that two runs on one repo never collide. */
@@ -94,6 +131,15 @@ export function journalPath(stateDir: string, id: string): string {
 export function newJournal(repo: string, id: string, now: Date = new Date()): RunJournal {
   const at = now.toISOString();
   return { version: JOURNAL_VERSION, id, repo, startedAt: at, updatedAt: at, status: "running", accepted: [], tokens: 0 };
+}
+
+/**
+ * The flow map an explore journal records: route, value, reasons and coverage
+ * for at most `cap` flows. Built from the route alone, never the crawled URL,
+ * so the base URL value cannot reach the file.
+ */
+export function journalFlowMap(flows: readonly Flow[], cap: number): FlowMapEntry[] {
+  return flows.slice(0, cap).map((f) => ({ route: f.route, value: f.value, reasons: [...f.reasons], covered: f.covered }));
 }
 
 export async function writeJournal(path: string, journal: RunJournal): Promise<string> {
@@ -169,6 +215,7 @@ export function unhashedSpecs(journal: RunJournal): string[] {
 
 export function journalTitle(journal: RunJournal): string {
   const n = journal.accepted.length;
+  if (journal.kind === "explore") return `covergen explore: ${n} end to end ${n === 1 ? "spec" : "specs"} accepted in ${journal.repo}`;
   return `covergen: ${n} ${n === 1 ? "test" : "tests"} accepted in ${journal.repo}`;
 }
 
@@ -195,6 +242,54 @@ export function journalBody(journal: RunJournal): string {
   out.push(
     "",
     "Nothing was regenerated for this PR. Every test here passed the gate during that run and the files are the ones it left behind, checked against the hashes it recorded. The run never reached the step that proves the accepted specs pass together, so run the suite once before merging.",
+  );
+  return out.join("\n");
+}
+
+const cell = (text: string): string => text.replaceAll("|", "\\|");
+
+/**
+ * The PR body for an explore run, from its journal alone: the flow map, each
+ * spec written with the gate's pass^k and action-removal results, and the flows
+ * the gate refused. Like journalBody, nothing is re-run to build it.
+ */
+export function exploreBody(journal: RunJournal): string {
+  const specs = journal.accepted.filter((e) => e.flow);
+  const written = new Set(specs.map((e) => e.flow?.route));
+  const n = specs.length;
+  const out = [
+    `# ${journalTitle(journal)}`,
+    "",
+    `End to end specs covergen explore generated for flows no existing spec covered, each kept only after the gate ran it against the target. From the run journal \`${journal.id}\`, a run that ended ${journal.status}${journal.reason ? `: ${journal.reason}` : "."}`,
+    "",
+    `${n} ${n === 1 ? "spec" : "specs"} written, for ${journal.tokens.toLocaleString("en-US")} tokens.`,
+    "",
+    "## Flow map",
+    "",
+    "| Route | Value | Why | Covered before | Covered now |",
+    "| --- | --- | --- | --- | --- |",
+  ];
+  for (const f of journal.flowMap ?? []) {
+    const now = f.covered || written.has(f.route);
+    out.push(`| \`${cell(f.route)}\` | ${f.value.toFixed(2)} | ${cell(f.reasons.join(", "))} | ${f.covered ? "yes" : "no"} | ${now ? "yes" : "no"} |`);
+  }
+  out.push("", "## Specs written", "");
+  if (n === 0) out.push("None.");
+  else {
+    out.push("| Spec | Route | Passes | Removing this broke it |", "| --- | --- | --- | --- |");
+    for (const e of specs) {
+      const f = e.flow as FlowEntry;
+      out.push(`| \`${e.spec}\` | \`${cell(f.route)}\` | ${f.passes} of ${f.passes} | \`${f.actionRemoval.verb}\` on line ${f.actionRemoval.line} |`);
+    }
+  }
+  const rejected = journal.rejected ?? [];
+  if (rejected.length > 0) {
+    out.push("", "## Flows rejected", "", "| Route | Verdict |", "| --- | --- |");
+    for (const r of rejected) out.push(`| \`${cell(r.route)}\` | \`${r.verdict}\`${r.line ? ` (line ${r.line})` : ""} |`);
+  }
+  out.push(
+    "",
+    `How it was checked: every spec passed the static rules, ran k times in a row against the target, and failed with its main action commented out. A spec is refused as ${exploreRuleIds.map((id) => `\`${id}\``).join(", ")}. Nothing was regenerated for this PR; the files are the ones the run left, checked against the hashes it recorded.`,
   );
   return out.join("\n");
 }

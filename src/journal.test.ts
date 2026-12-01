@@ -1,0 +1,155 @@
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { loadConfig } from "./config.js";
+import { buildFlows } from "./explore.js";
+import type { PageSnapshot } from "./explore.js";
+import { exploreRuleIds } from "./explore-rules.js";
+import { indexSpecs } from "./explore-specs.js";
+import {
+  exploreBody,
+  journalBody,
+  journalFlowMap,
+  journalTitle,
+  newJournal,
+  readJournal,
+  specFileHash,
+  writeJournal,
+  JOURNAL_VERSION,
+  type RunJournal,
+} from "./journal.js";
+import { createLogger } from "./logger.js";
+import { openPrFromJournal } from "./sweep.js";
+import type { RepoConfig } from "./types.js";
+
+// Synthetic values only: neither may ever reach a journal or a PR body.
+const BASE = "https://sentinel-journal-77c1.example.test";
+
+const pages: PageSnapshot[] = [
+  { url: `${BASE}/`, title: "Home", links: [], elements: [{ role: "link", name: "Items", mutating: false }] },
+  { url: `${BASE}/items`, title: "Items", links: [], elements: [{ role: "link", name: "First item", mutating: false }] },
+  { url: `${BASE}/billing`, title: "Billing", links: [], elements: [{ role: "link", name: "Invoices", mutating: false }] },
+];
+const flows = buildFlows(pages, BASE, indexSpecs([{ path: "e2e/items.spec.ts", text: 'await page.goto("/items");\nawait page.getByRole("link", { name: "First item" }).click();' }], BASE), []);
+
+function exploreJournal(): RunJournal {
+  return {
+    ...newJournal("web", "20261201T000000Z-explor"),
+    kind: "explore",
+    status: "finished",
+    tokens: 1234,
+    flowMap: journalFlowMap(flows, 25),
+    accepted: [
+      {
+        spec: "e2e/covergen/billing.spec.ts",
+        hash: "h1",
+        specHash: "s1",
+        source: "/billing",
+        newlyCovered: 0,
+        flow: { route: "/billing", value: 9.5, reasons: ["money"], passes: 3, actionRemoval: { line: 5, verb: "click" } },
+      },
+    ],
+    rejected: [{ route: "/", verdict: "action_removable", line: 4 }],
+  };
+}
+
+describe("explore journal fields", () => {
+  it("records the flow map by route, capped, and never the crawled URL", () => {
+    const map = journalFlowMap(flows, 2);
+    expect(map).toHaveLength(2);
+    expect(map.map((f) => Object.keys(f).sort())).toEqual([
+      ["covered", "reasons", "route", "value"],
+      ["covered", "reasons", "route", "value"],
+    ]);
+    const all = journalFlowMap(flows, 25);
+    expect(all.find((f) => f.route === "/items")?.covered).toBe(true);
+    expect(JSON.stringify(all)).not.toContain("sentinel-journal");
+  });
+
+  it("reads a journal written before explore existed unchanged, still as version 1", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "covergen-journal-"));
+    const old = {
+      version: 1,
+      id: "20260921T000000Z-abcdef",
+      repo: "r1",
+      startedAt: "2026-09-21T00:00:00.000Z",
+      updatedAt: "2026-09-21T00:00:00.000Z",
+      status: "aborted",
+      reason: "SIGINT",
+      accepted: [{ spec: "src/a.test.ts", hash: "h", source: "src/a.ts", newlyCovered: 3 }],
+      tokens: 10,
+    };
+    const path = join(dir, "old.json");
+    await writeFile(path, JSON.stringify(old), "utf8");
+    const read = await readJournal(path);
+    expect(JOURNAL_VERSION).toBe(1);
+    expect(read).toEqual(old);
+    expect(read.kind).toBeUndefined();
+    expect(journalTitle(read)).toBe("covergen: 1 test accepted in r1");
+    expect(journalBody(read)).toContain("| `src/a.test.ts` | `src/a.ts` |  | 3 |");
+  });
+
+  it("round-trips the explore fields through writeJournal and readJournal", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "covergen-journal-"));
+    const path = join(dir, "runs", "x.json");
+    await writeJournal(path, exploreJournal());
+    const read = await readJournal(path);
+    expect(read).toMatchObject({ kind: "explore", rejected: [{ route: "/", verdict: "action_removable", line: 4 }] });
+    expect(read.flowMap).toHaveLength(3);
+    expect(await readFile(path, "utf8")).not.toContain("sentinel-journal");
+  });
+});
+
+describe("exploreBody", () => {
+  it("renders the flow map, the specs written with pass^k and action removal, the rejections and the seven rules", () => {
+    const body = exploreBody(exploreJournal());
+    expect(body).toContain("# covergen explore: 1 end to end spec accepted in web");
+    expect(body).toContain("| Route | Value | Why | Covered before | Covered now |");
+    expect(body).toMatch(/\| `\/billing` \| [\d.]+ \| [^|]* \| no \| yes \|/);
+    expect(body).toMatch(/\| `\/items` \| [\d.]+ \| [^|]* \| yes \| yes \|/);
+    expect(body).toMatch(/\| `\/` \| [\d.]+ \| [^|]* \| no \| no \|/);
+    expect(body).toContain("| `e2e/covergen/billing.spec.ts` | `/billing` | 3 of 3 | `click` on line 5 |");
+    expect(body).toContain("| `/` | `action_removable` (line 4) |");
+    for (const id of exploreRuleIds) expect(body).toContain(`\`${id}\``);
+    expect(exploreRuleIds).toHaveLength(7);
+    expect(body).not.toContain("sentinel-journal");
+    expect(body).not.toMatch(/\u2014/);
+  });
+
+  it("says so when no spec was written", () => {
+    const body = exploreBody({ ...exploreJournal(), accepted: [] });
+    expect(body).toContain("0 specs written");
+    expect(body).toContain("## Specs written\n\nNone.");
+  });
+});
+
+describe("covergen pr --from an explore journal", () => {
+  it("opens the PR with the explore title and body, and a unit journal keeps journalBody", async () => {
+    const tmp = await mkdtemp(join(tmpdir(), "covergen-journal-pr-"));
+    await mkdir(join(tmp, "web", "e2e", "covergen"), { recursive: true });
+    await writeFile(join(tmp, "covergen.yaml"), 'repos:\n  - name: web\n    root: ./web\n    runner: vitest\n    sources: ["src/**/*.ts"]\n', "utf8");
+    const config = loadConfig(join(tmp, "covergen.yaml"));
+    const repo = config.repos[0] as RepoConfig;
+    const spec = "e2e/covergen/billing.spec.ts";
+    await writeFile(join(repo.cwd, spec), 'import { test } from "@playwright/test";\n', "utf8");
+    const specHash = (await specFileHash(repo.cwd, spec)) as string;
+    const base = exploreJournal();
+    const journal: RunJournal = { ...base, accepted: base.accepted.map((e) => ({ ...e, specHash })) };
+    const seen: { title: string; body: string; files: string[] }[] = [];
+    const openPr = async (a: { title: string; body: string; files: string[] }) => {
+      seen.push(a);
+      return ["https://github.com/example/repo/pull/9"];
+    };
+    const log = createLogger({ level: "silent" });
+
+    await openPrFromJournal({ config, repo, journal, log, openPr: openPr as never });
+    expect(seen[0]?.files).toEqual([spec]);
+    expect(seen[0]?.title).toBe("covergen explore: 1 end to end spec accepted in web");
+    expect(seen[0]?.body).toBe(exploreBody(journal));
+
+    const unit: RunJournal = { ...journal, kind: undefined, flowMap: undefined, rejected: undefined };
+    await openPrFromJournal({ config, repo, journal: unit, log, openPr: openPr as never });
+    expect(seen[1]?.body).toBe(journalBody(unit));
+  });
+});
