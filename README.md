@@ -146,6 +146,8 @@ file under `explore.spec_dir`; an existing file is never overwritten. The run
 leaves a journal, and `covergen pr --from <journal>` opens the draft PR with the
 flow map and each spec's results. Explore itself never opens a PR. Design,
 credentials and the gate: [docs/explore-mode.md](docs/explore-mode.md).
+To watch the whole loop with no model and no live site, run `npm run demo:explore`
+(see [Try it](docs/explore-mode.md#try-it)).
 
 | Flag | Meaning |
 |---|---|

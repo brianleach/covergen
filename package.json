@@ -37,6 +37,7 @@
     "build": "tsc -p tsconfig.json",
     "start": "node dist/cli.js",
     "test": "vitest run",
+    "demo:explore": "tsx scripts/explore-demo.ts",
     "test:watch": "vitest",
     "hooks:install": "git config core.hooksPath .githooks",
     "leak-check": "scripts/leak-check.sh",
@@ -52,6 +53,7 @@
     "zod": "^3.24.1"
   },
   "devDependencies": {
+    "@playwright/test": "1.65.0",
     "@types/node": "^22.10.2",
     "@vitest/coverage-v8": "^2.1.9",
     "jest": "^29.7.0",
