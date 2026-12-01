@@ -155,6 +155,8 @@ const RepoSchema = z.object({
       /** Passes in a row the end to end gate asks for. One pass proves nothing about flakiness. */
       k: z.number().int().min(2).default(3),
       timeout_ms: z.number().int().positive().default(120_000),
+      /** Most flows one `explore` run generates specs for. `--limit` overrides it. */
+      max_specs: z.number().int().positive().max(20).default(3),
     })
     .optional(),
   /** Accept candidates the mutation spot-check found nothing to mutate on. */
@@ -425,6 +427,7 @@ export function loadConfig(path: string): Config {
             specDir: r.explore.spec_dir ?? specDirOf(r.explore.spec_glob),
             k: r.explore.k,
             timeoutMs: r.explore.timeout_ms,
+            maxSpecs: r.explore.max_specs,
           }
         : undefined,
     };
