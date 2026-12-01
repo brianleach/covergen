@@ -98,6 +98,8 @@ export interface ExploreOptions {
   k: number;
   /** Ceiling on one run of testCommand. */
   timeoutMs: number;
+  /** Most flows one explore run generates specs for. Optional for options built by hand. */
+  maxSpecs?: number;
 }
 
 export interface RepoConfig {

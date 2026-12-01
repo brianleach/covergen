@@ -86,6 +86,7 @@ covergen baseline  --repo <name> [--top <n>] [--scope <sources|all>]
 covergen audit     --repo <name> [--limit <n>] [--report <path>] [--deep] [--pr]
                    [--min-savings-ms <n>]
 covergen pr        --from <journal> [--pr-max-lines <n>]
+covergen explore   --repo <name> [--dry-run] [--limit <n>] [--max-pages <n>] [--show-prompt]
 covergen compare   --repo <name> --file <rel...> [--generators <list>] [--seed <n>] [--out <path>] [--fast]
 ```
 
@@ -136,6 +137,28 @@ print, default 30.
 | `--repo <name>` | Required. A repo name from covergen.yaml |
 | `--top <n>` | How many files to print. Default 30 |
 | `--scope <which>` | Which files the percentage is measured over: `sources` (default) or `all` |
+
+`explore` crawls a live web app read-only, ranks the user flows no end to end
+spec covers, then generates, gates and writes one Playwright spec per open flow,
+best value first. Every spec passes the seven explore rules, `k` runs in a row
+against the target, and the action-removal check before it is written as a new
+file under `explore.spec_dir`; an existing file is never overwritten. The run
+leaves a journal, and `covergen pr --from <journal>` opens the draft PR with the
+flow map and each spec's results. Explore itself never opens a PR. Design,
+credentials and the gate: [docs/explore-mode.md](docs/explore-mode.md).
+
+| Flag | Meaning |
+|---|---|
+| `--repo <name>` | Required. A repo name with an `explore:` block |
+| `--dry-run` | Report only: crawl, rank and print the uncovered flows, generate nothing |
+| `--limit <n>` | Most open flows to generate specs for, overriding `explore.max_specs`. At most 20 |
+| `--max-pages <n>` | Override `explore.max_pages` for this crawl |
+| `--show-prompt` | With `--dry-run`, print the prompt blocks for the top-ranked open flow |
+
+It stops between flows at `sweep.max_tokens_per_run` and `sweep.max_minutes`.
+SIGINT or SIGTERM marks the journal aborted and keeps the specs already written.
+Exit 0 with a spec written, 2 with none, 130 on a signal, 1 when the session check
+fails.
 
 ### Which files a percentage is measured over
 

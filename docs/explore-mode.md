@@ -1,6 +1,8 @@
 # Explore mode: end to end tests from a live site
 
-A design, plus the dry-run explorer that exists today. Generation is not built.
+The design, and the command that implements it: `covergen explore` crawls a live
+site, ranks the flows no spec covers, and generates, gates and writes an end to
+end spec for each of the best ones.
 
 covergen's whole gate rests on lcov: a candidate is kept when it strictly raises
 line coverage. A web app behind a login has no such number for the thing that
@@ -88,6 +90,7 @@ repos:
       sitemap: true                                 # default false, also seed /sitemap.xml
       logged_in: { role: button, name: "Account menu" }  # optional, only a logged-in page shows it
       idiom_pack: ./idioms/playwright.md            # optional, the bundled playwright pack is the default
+      max_specs: 3                                  # default 3, at most 20, flows one run generates for
 ```
 
 `spec_glob` is the one key beyond the five the design started with: the coverage
@@ -114,15 +117,20 @@ name the report prints:
 a generated end to end spec that navigates and asserts the title passes forever
 and protects nothing.
 
-All seven are built (`evaluateFlow` in `src/explore-gate.ts`). The shape check
-comes first, then five static rules, `credential_in_spec`, `off_site`,
-`mutation_not_allowed`, `duplicate_flow` and `no_assertion`, which refuse a spec
-before any file is written, then `flaky`, then `action_removable`.
+`covergen explore` runs every generated spec through this gate
+(`evaluateFlow` in `src/explore-gate.ts`). The shape check comes first, then five
+static rules, `credential_in_spec`, `off_site`, `mutation_not_allowed`,
+`duplicate_flow` and `no_assertion`, which refuse a spec before any file is
+written, then `flaky`, then `action_removable`. Specs accepted earlier in the
+same run count for `duplicate_flow`, so two flows cannot be credited with one
+spec.
 
-A spec that passes the static rules is written as a new file under `spec_dir`
-(an existing path is refused, never overwritten), run `k` times through
-`test_command` with the spec path appended, and deleted afterwards whatever the
-verdict. A first-run failure is `build_failed` or `test_failed`, a later one is
+During the gate the spec is written as a new file under `spec_dir` (an existing
+path is refused, never overwritten), run `k` times through `test_command` with
+the spec path appended, and deleted afterwards whatever the verdict. Only once
+the verdict is `accepted` does the run write it for good, again as a new file:
+a path that appeared in the meantime is refused as `spec_exists`, never
+overwritten. A first-run failure is `build_failed` or `test_failed`, a later one is
 `flaky` with the run number. The child gets the base URL and the storage state
 path under their configured variable names, and any output tail kept for the
 report has both values replaced by `${NAME}`. Violation messages name the shape
@@ -164,24 +172,49 @@ The gate's config keys, under `explore:`:
 | `spec_dir` | the literal head of `spec_glob` | Where generated specs are written: `e2e/**/*.spec.ts` gives `e2e`. |
 | `k` | `3`, minimum `2` | Passes in a row before a spec counts as stable. |
 | `timeout_ms` | `120000` | Ceiling on one run of `test_command`. |
+| `max_specs` | `3`, maximum `20` | Open flows one `explore` run generates specs for, best value first. `--limit` overrides it. |
 
 ## What the PR body shows
 
-The flow map (every route crawled, its rank and why), covered against uncovered,
-and once generation exists, the specs written per flow with the pass^k and
-action-removal results beside each.
+`covergen pr --from <journal>` builds it from an explore journal alone
+(`exploreBody` in `src/journal.ts`): the flow map (every route crawled, its value,
+why, covered before the run and covered now), one row per spec written with its
+route, its passes (`k` of `k`) and the action whose removal broke it, the flows
+the gate refused with their verdict names, and one line naming the seven rules.
+Nothing is regenerated or re-run to build it.
 
 ## The explorer today
 
 ```
-covergen explore --repo <name> --dry-run
+covergen explore --repo <name> [--limit <n>]
 ```
 
 Logs in with the storage state, checks the first page is a logged-in page, crawls
 up to `max_pages` internal links and seeded routes read-only, records routes and
 interactive elements, matches them against the `page.goto` and
 `getByRole` targets in the repo's existing specs, and prints the uncovered-flow
-report. It generates nothing and writes nothing.
+report. Then, for the open flows (not covered, with at least one target), best
+value first and at most `--limit` (default `explore.max_specs`), it builds the
+flow prompt, asks the configured generator backend for one spec, runs it through
+the gate and the repair loop, and writes an accepted spec at
+`<spec dir>/covergen/<route slug>.spec.ts`. It prints one verdict line per
+targeted flow, the paths written, the journal path and the `covergen pr --from`
+line that opens the draft PR. Explore never pushes, branches or opens a PR.
+
+The journal at `<state dir>/runs/<id>.json` carries `kind: "explore"`, the flow
+map capped at `max_pages`, each accepted spec with its route, value, reasons,
+passes and removed action, and each rejected flow with its verdict. It is
+rewritten after every gate decision and holds routes only, never the base URL or
+the session path. The run stops between flows at `sweep.max_tokens_per_run` and
+`sweep.max_minutes`; SIGINT or SIGTERM marks the journal aborted and keeps the
+specs already written. Exit 0 with a spec written, 2 with none, 130 on a signal
+and 1 when the session check fails.
+
+```
+covergen explore --repo <name> --dry-run
+```
+
+stops after the report: it generates nothing and writes nothing.
 
 | File | Responsibility |
 | --- | --- |
@@ -192,6 +225,8 @@ report. It generates nothing and writes nothing.
 | `src/explore-prompt.ts` | Prompt blocks for one flow: idiom pack, rules and format; a style spec and the flow map; the target |
 | `src/explore-rules.ts` | The seven rejections as ids with prompt-ready descriptions |
 | `src/explore-generate.ts` | One flow prompt to a `FlowCandidate` through any backend's `continueChat`, the shape check, spec paths |
+| `src/explore-gate.ts` | The end to end gate: static rules, pass^k, the action-removal check |
+| `src/explore-run.ts` | The generating run: crawl, pick open flows, generate, gate, repair, write, journal |
 
 ### Previewing a flow prompt
 
