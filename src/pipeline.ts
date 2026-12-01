@@ -144,7 +144,8 @@ export async function cachedBaselineFits(
   return { ok: matched * 2 >= sources.length, matched, total: sources.length };
 }
 
-function readUsage(generator: { usage?: () => unknown }): RunSummary["tokens"] {
+/** Tokens a generator reports, zeros when it reports none or the call throws. */
+export function readUsage(generator: { usage?: () => unknown }): RunSummary["tokens"] {
   try {
     const raw = generator.usage?.() as Partial<RunSummary["tokens"]> | undefined;
     if (!raw) return { ...emptyTokens };
@@ -514,48 +515,33 @@ export async function orderTargetsByGap(args: OrderArgs): Promise<string[]> {
   return ranked.map((r) => r.path);
 }
 
-export async function runPipeline(args: PipelineArgs): Promise<RunSummary> {
-  const { config, repo, targets, dryRun, log } = args;
-  const fast = args.fast ?? false;
-  const started = Date.now();
+/** The generator and repairer one run uses, from the config, COVERGEN_GENERATOR or an override. */
+export interface Generators {
+  backend: GeneratorBackend;
+  /** True on the claude-code backend, billed to the subscription. */
+  subscription: boolean;
+  /** True on the openai-compatible backend, which has no bill. */
+  local: boolean;
+  /** The openai-compatible model id, empty on the other backends. */
+  localModel: string;
+  generator: Generator;
+  /** Same instance as `generator` unless the api backend repairs on a cheaper model. */
+  repairer: Generator;
+}
 
-  const runner = getRunner(repo.runner);
-  await preflightRepo({ config, repo, runner, log });
-  for (const warning of (await runner.warnings?.(repo)) ?? []) log.warn({ repo: repo.name }, warning);
-
-  const exists = (rel: string): boolean => existsSync(resolve(repo.cwd, rel));
-
-  // Resolve the spec file each target will be written into, once.
-  const specFor = new Map<string, string>();
-  const nearestFor = new Map<string, string>();
-  for (const target of targets) {
-    const nearest = await findNearestSpec(repo, target, exists);
-    if (nearest) nearestFor.set(target, nearest);
-    // A template the config states wins; the nearest spec is then only the
-    // prompt's style example.
-    specFor.set(target, repo.specTemplateExplicit ? repo.specPath(target) : (nearest ?? repo.specPath(target)));
-  }
-  const originalSpecs = await snapshotSpecs(repo.cwd, specFor.values());
-
-  const baselineFiles = fast
-    ? [...new Set([...specFor.values()].filter((spec) => exists(spec)))]
-    : [];
-  if (fast && baselineFiles.length === 0) {
-    log.warn({ repo: repo.name }, "fast mode requested but no target has an existing spec, running the whole suite");
-  }
-
-  const baseline = await loadBaseline({ config, repo, runner, log, fast, baselineFiles, refresh: args.refreshBaseline });
-  // Read now, because markCovered writes every accepted candidate's lines back
-  // into this same map: by the end of the run it is the "after" picture. A fast
-  // run measured one spec rather than the repo, so it has no repo figure to
-  // report and says nothing rather than something wrong by two orders.
-  const coverageBefore = fast ? undefined : scopeCoverage(repo, baseline);
-
-  const state = await loadState(repo, config.state_dir);
-  const skip = skipSet(state);
-
-  const idiomPack = await loadIdiomPack(repo.idiomPackPath);
-  const rules = rulesText(repo.runner, repo.disableRules);
+/**
+ * Pick and preflight the generator backend, shared by the unit pipeline and
+ * explore so both choose, check and bill a backend the same way.
+ */
+export async function createGenerators(args: {
+  config: Config;
+  repo: RepoConfig;
+  log: Logger;
+  apiKey?: string;
+  backend?: GeneratorBackend;
+  wrapGenerator?: (generator: Generator) => Generator;
+}): Promise<Generators> {
+  const { config, repo, log } = args;
   const backend = args.backend ?? generatorBackend(config, repo);
   const subscription = backend === "claude-code";
   const local = backend === "openai-compatible";
@@ -607,6 +593,60 @@ export async function runPipeline(args: PipelineArgs): Promise<RunSummary> {
           maxTokens: config.anthropic.max_tokens,
           apiKey: args.apiKey,
         });
+
+  return { backend, subscription, local, localModel: localOpts.model, generator, repairer };
+}
+
+export async function runPipeline(args: PipelineArgs): Promise<RunSummary> {
+  const { config, repo, targets, dryRun, log } = args;
+  const fast = args.fast ?? false;
+  const started = Date.now();
+
+  const runner = getRunner(repo.runner);
+  await preflightRepo({ config, repo, runner, log });
+  for (const warning of (await runner.warnings?.(repo)) ?? []) log.warn({ repo: repo.name }, warning);
+
+  const exists = (rel: string): boolean => existsSync(resolve(repo.cwd, rel));
+
+  // Resolve the spec file each target will be written into, once.
+  const specFor = new Map<string, string>();
+  const nearestFor = new Map<string, string>();
+  for (const target of targets) {
+    const nearest = await findNearestSpec(repo, target, exists);
+    if (nearest) nearestFor.set(target, nearest);
+    // A template the config states wins; the nearest spec is then only the
+    // prompt's style example.
+    specFor.set(target, repo.specTemplateExplicit ? repo.specPath(target) : (nearest ?? repo.specPath(target)));
+  }
+  const originalSpecs = await snapshotSpecs(repo.cwd, specFor.values());
+
+  const baselineFiles = fast
+    ? [...new Set([...specFor.values()].filter((spec) => exists(spec)))]
+    : [];
+  if (fast && baselineFiles.length === 0) {
+    log.warn({ repo: repo.name }, "fast mode requested but no target has an existing spec, running the whole suite");
+  }
+
+  const baseline = await loadBaseline({ config, repo, runner, log, fast, baselineFiles, refresh: args.refreshBaseline });
+  // Read now, because markCovered writes every accepted candidate's lines back
+  // into this same map: by the end of the run it is the "after" picture. A fast
+  // run measured one spec rather than the repo, so it has no repo figure to
+  // report and says nothing rather than something wrong by two orders.
+  const coverageBefore = fast ? undefined : scopeCoverage(repo, baseline);
+
+  const state = await loadState(repo, config.state_dir);
+  const skip = skipSet(state);
+
+  const idiomPack = await loadIdiomPack(repo.idiomPackPath);
+  const rules = rulesText(repo.runner, repo.disableRules);
+  const { backend, subscription, local, localModel, generator, repairer } = await createGenerators({
+    config,
+    repo,
+    log,
+    apiKey: args.apiKey,
+    backend: args.backend,
+    wrapGenerator: args.wrapGenerator,
+  });
 
   /** Tokens this run has charged so far, across both models it may use. */
   const spentHere = (): number =>
@@ -735,7 +775,7 @@ export async function runPipeline(args: PipelineArgs): Promise<RunSummary> {
       ): Promise<Candidate[]> => {
         const out = await mapLimit(
           segs,
-          subscription ? config.claude_code.concurrency : local ? (oc.concurrency ?? 1) : 0,
+          subscription ? config.claude_code.concurrency : local ? (config.openai_compatible?.concurrency ?? 1) : 0,
           async (segment) => {
             const blocks = buildPromptBlocks({
               idiomPack,
@@ -927,7 +967,7 @@ export async function runPipeline(args: PipelineArgs): Promise<RunSummary> {
     const accepted = candidates.filter((c) => c.status === "accepted");
     // Generator and repairer can be different models, so price them separately
     // and only then add the dollars up.
-    const perModel = [{ model: local ? localOpts.model : config.anthropic.generator_model, tokens: readUsage(generator) }];
+    const perModel = [{ model: local ? localModel : config.anthropic.generator_model, tokens: readUsage(generator) }];
     if (repairer !== generator) perModel.push({ model: config.anthropic.repair_model, tokens: readUsage(repairer) });
     const summary: RunSummary = {
       repo: repo.name,
@@ -944,7 +984,7 @@ export async function runPipeline(args: PipelineArgs): Promise<RunSummary> {
       cost: subscription
         ? undefined
         : local
-          ? { usd: 0, byModel: [{ model: localOpts.model, usd: 0 }], partial: false }
+          ? { usd: 0, byModel: [{ model: localModel, usd: 0 }], partial: false }
           : runCost(perModel, priceTable(config)),
       coverage: coverageBefore ? { before: coverageBefore, after: scopeCoverage(repo, baseline) } : undefined,
       durationMs: 0,

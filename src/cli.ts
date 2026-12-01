@@ -20,12 +20,13 @@ import { compareReport, gitTreeState, runComparison } from "./compare.js";
 import { findRepo, generatorBackend, loadConfig, stateDirFor, type Config } from "./config.js";
 import { buildFlows, crawl, exploreEnv, fetchSitemap, renderReport, sessionFailure, sessionMode } from "./explore.js";
 import { openBrowserReader } from "./explore-browser.js";
+import { runExplore, SessionCheckFailed, verdictLine, type ExploreSummary } from "./explore-run.js";
 import { showFlowPrompt } from "./explore-prompt.js";
 import { indexSpecs, loadSpecs } from "./explore-specs.js";
 import { matchesSources } from "./git.js";
 import { readJournal } from "./journal.js";
 import { readLcov } from "./lcov.js";
-import { createLimits, parseCeiling, totalTokens } from "./limits.js";
+import { createLimits, limitNote, parseCeiling, totalTokens } from "./limits.js";
 import { createLogger, type Logger } from "./logger.js";
 import { mutationScore, prBody } from "./emit.js";
 import { runPipeline } from "./pipeline.js";
@@ -42,6 +43,7 @@ export const EXIT_NONE_ACCEPTED = 2;
 
 const DEFAULT_CONFIG = "./covergen.yaml";
 const DEFAULT_SWEEP_LIMIT = 10;
+const MAX_EXPLORE_SPECS = 20;
 
 interface GlobalOpts {
   config: string;
@@ -135,6 +137,66 @@ export function baselineSummaryText(name: string, coverage: ScopedCoverage, scop
   if (scope === "all") return `${row("whole report", coverage.all)}\n`;
   const scoped = row("sources", coverage.sources);
   return scopesDiffer(coverage) ? `${scoped}${row("whole report", coverage.all)}\n` : `${scoped}\n`;
+}
+
+/**
+ * What `explore` prints without --dry-run: the flow report, one verdict line per
+ * targeted flow, the specs written, the journal and the command that opens the
+ * PR. Explore never opens one itself.
+ */
+export function exploreOutput(summary: ExploreSummary): string {
+  const lines = [summary.report, ...summary.verdicts.map(verdictLine)];
+  if (summary.written.length > 0) lines.push("", "Specs written:", ...summary.written.map((p) => `  ${p}`));
+  const note = limitNote(summary.limitHit);
+  if (note) lines.push("", note);
+  lines.push("", `Journal: ${summary.journal}`);
+  if (summary.aborted) return `${lines.join("\n")}\n${resumeNote(summary.written.length, summary.journal, summary.aborted)}`;
+  if (summary.written.length > 0) lines.push("Open the draft PR for them:", `  covergen pr --from ${summary.journal}`);
+  return `${lines.join("\n")}\n`;
+}
+
+/** Exit code: accepted specs, none, a signal, or a failed session check. */
+export function exploreExitCode(summary: ExploreSummary): number {
+  if (summary.aborted) return EXIT_ABORTED;
+  return summary.written.length > 0 ? EXIT_OK : EXIT_NONE_ACCEPTED;
+}
+
+export async function exploreCommand(args: {
+  config: Config;
+  repo: RepoConfig;
+  log: Logger;
+  apiKey?: string;
+  limit?: string;
+  maxPages?: string;
+  run?: typeof runExplore;
+  out?: (text: string) => void;
+  err?: (text: string) => void;
+}): Promise<number> {
+  const { config, repo } = args;
+  const explore = repo.explore;
+  if (!explore) throw new Error(`repo "${repo.name}" has no explore: block in covergen.yaml.`);
+  const maxSpecs = parseCeiling(args.limit, "--limit", explore.maxSpecs ?? 3);
+  if (maxSpecs < 1 || maxSpecs > MAX_EXPLORE_SPECS) throw new Error(`--limit must be between 1 and ${MAX_EXPLORE_SPECS}.`);
+  const maxPages = parseCeiling(args.maxPages, "--max-pages", explore.maxPages);
+  if (maxPages < 1) throw new Error("--max-pages must be at least 1. There is no unlimited crawl.");
+  const out = args.out ?? ((text: string) => process.stdout.write(text));
+  try {
+    const summary = await (args.run ?? runExplore)({
+      config,
+      repo,
+      log: args.log,
+      apiKey: args.apiKey,
+      maxSpecs,
+      maxPages,
+      limits: createLimits({ maxTokens: config.sweep.max_tokens_per_run, maxMinutes: config.sweep.max_minutes }),
+    });
+    out(exploreOutput(summary));
+    return exploreExitCode(summary);
+  } catch (err) {
+    if (!(err instanceof SessionCheckFailed)) throw err;
+    (args.err ?? ((text: string) => process.stderr.write(text)))(`${err.message}\n`);
+    return EXIT_ERROR;
+  }
 }
 
 export function buildProgram(): Command {
@@ -312,15 +374,20 @@ export function buildProgram(): Command {
 
   program
     .command("explore")
-    .description("Crawl a live web app read-only and print the user flows no end to end spec covers")
+    .description("Crawl a live web app read-only, then generate, gate and write end to end specs for the flows no spec covers")
     .requiredOption("--repo <name>", "repo name from covergen.yaml, with an explore: block")
-    .requiredOption("--dry-run", "report only. The only mode explore has today; generation is not built")
+    .option("--dry-run", "report only: crawl, rank and print the uncovered flows, generate nothing", false)
+    .option("--limit <n>", `most open flows to generate specs for, best value first, overriding explore.max_specs (at most ${MAX_EXPLORE_SPECS})`)
     .option("--max-pages <n>", "override explore.max_pages for this crawl")
-    .option("--show-prompt", "after the report, print the prompt blocks for the top-ranked open flow. Constructs no generator", false)
-    .action(async (opts: { repo: string; maxPages?: string; showPrompt?: boolean }) => {
-      const { config, log } = context(program);
+    .option("--show-prompt", "with --dry-run, after the report, print the prompt blocks for the top-ranked open flow. Constructs no generator", false)
+    .action(async (opts: { repo: string; dryRun: boolean; limit?: string; maxPages?: string; showPrompt?: boolean }) => {
+      const { config, log, apiKey } = context(program);
       const repo = findRepo(config, opts.repo);
       if (!repo.explore) throw new Error(`repo "${repo.name}" has no explore: block in covergen.yaml.`);
+      if (!opts.dryRun) {
+        process.exitCode = await exploreCommand({ config, repo, log, apiKey, limit: opts.limit, maxPages: opts.maxPages });
+        return;
+      }
       const { baseUrl, storageStatePath } = exploreEnv(repo.explore);
       const maxPages = parseCeiling(opts.maxPages, "--max-pages", repo.explore.maxPages);
       if (maxPages < 1) throw new Error("--max-pages must be at least 1. There is no unlimited crawl.");
