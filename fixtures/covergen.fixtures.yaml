@@ -78,3 +78,16 @@ repos:
     runner: go
     sources: ["**/*.go"]
     exclude: ["**/*_test.go"]
+  # Explore mode's demo target, driven by scripts/explore-demo.ts against a
+  # temp copy. Only the explore: block is read; runner and sources satisfy the
+  # schema, and sweep: false keeps it out of `sweep --all`.
+  - name: explore-app
+    root: ..
+    cwd: fixtures/explore-app
+    runner: vitest
+    sources: ["app.ts"]
+    sweep: false
+    explore:
+      allow_mutations: ["/notes/new", "/settings/profile"]
+      sitemap: true
+      logged_in: { role: button, name: Account }

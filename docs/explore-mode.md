@@ -251,6 +251,38 @@ executable. Because both readers feed one parser, the crawl, the matching, the
 ranking and the report are unit tested against a fixture site over a temp HTTP
 server with no browser at all, which is what keeps CI green.
 
+## Try it
+
+```bash
+npm run demo:explore
+```
+
+The demo needs no key, no model and no live site. It copies
+`fixtures/explore-app` (a small notes app behind a cookie login) to a temp
+directory, starts it on a loopback port, writes a storage state with its
+synthetic session cookie outside the copy, and runs the real explore loop with
+the fixture's own `npx playwright test`. The generator is a replay of canned
+replies in `fixtures/explore-app/replies/`, so the run is the same every time.
+It needs a Chromium the pinned Playwright can launch: `npx playwright install
+chromium`, or `COVERGEN_BROWSER_PATH` naming one. The expected output:
+
+```
+explore: / action_removable (line 5)  [gate, round by round: action_removable, action_removable]
+explore: /notes/new accepted, wrote e2e/covergen/notes-new.spec.ts  [gate, round by round: accepted]
+explore: /settings/profile credential_in_spec (line 5)  [gate, round by round: credential_in_spec, ...]
+explore: /notes/:id mutation_not_allowed (line 5)  [gate, round by round: mutation_not_allowed, ...]
+explore: /settings accepted, wrote e2e/covergen/settings.spec.ts  [gate, round by round: no_assertion, accepted]
+explore: /archive off_site (line 5)  [gate, round by round: off_site, ...]
+```
+
+before them the flow map (`/notes` covered by the fixture's one existing spec,
+`/archive` reached only through the sitemap), and after them the PR body
+preview with each accepted spec's 3 of 3 passes and the action whose removal
+broke it. `/settings` shows the repair loop: a title-only spec refused as
+`no_assertion`, then a repaired one accepted. The script exits 1 when any
+expected verdict is missing, and `src/explore-demo.test.ts` asserts the same
+under `npm test`. Nothing is written into the checkout.
+
 ## Known limits
 
 - **Names come from two places.** The parser follows the accessible-name order

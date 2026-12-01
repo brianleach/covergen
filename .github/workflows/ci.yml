@@ -59,6 +59,11 @@ jobs:
       # resolves to, so CI installs them explicitly.
       - run: pip install pytest pytest-cov
 
+      # The headless shell for the pinned Playwright, with its system libraries,
+      # so the explore demo test and the browser reader tests run instead of
+      # skipping. playwright-core and @playwright/test launch it headless.
+      - run: npx playwright install --with-deps --only-shell chromium
+
       # The fixture tests self-skip when their toolchain is absent. Installing
       # Bun, Python, Go and the Rust coverage driver above unskips the bun-lib,
       # pytest-min, go-min and rust-min fixture tests in src/fixtures.test.ts, so
