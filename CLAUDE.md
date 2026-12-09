@@ -46,6 +46,7 @@ cli: covergen run --repo X --file path   |   covergen sweep --repo X --changed-s
 | `src/generate.ts` | Anthropic calls with prompt caching, candidate parsing, dedup |
 | `src/gate.ts` | Scratch splice, pass^k, coverage delta, mutation spot-check, verdict |
 | `src/mutate.ts` | Bounded single-line source mutants for the spot-check |
+| `src/replant.ts` | Plant a recorded mutant again by its `path#<id>`, or report it moved |
 | `src/repair.ts` | Chat-continuation repair loop |
 | `src/emit.ts` | Write accepted tests, revert on failure, PR body |
 | `src/pipeline.ts` | Orchestrates one run end to end, writes RunSummary |

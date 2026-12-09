@@ -468,6 +468,7 @@ export function buildProgram(): Command {
         const outcome = await runRemoval({ config, repo, log, report, minSavingsMs: Number.isFinite(savings) && savings > 0 ? savings : 0 });
         const said = outcome.status === "opened" ? outcome.urls.join(", ") : (outcome.reason ?? outcome.status);
         process.stdout.write(`Removal PR: ${said}\n`);
+        for (const k of outcome.kept) process.stdout.write(`${k.reason}: ${k.candidate.spec}:${k.candidate.line} ${k.candidate.case}\n`);
       }
       // Nothing flagged is the good outcome and still not a finding, so it takes
       // the same exit code an empty run does.

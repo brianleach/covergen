@@ -15,22 +15,27 @@
  *
  * What is left is a case that catches nothing and covers nothing of its own:
  * `redundant`, or `weak_static` and `weak_dynamic` together. The cut is
- * textual, at the block the case opens, and the whole suite then runs again
- * with coverage. Unless it passes with the same lines covered, every file is
- * put back and the run reports `reverted`. The restore is in a finally, the way
- * the gate restores a spliced spec, so a killed run cannot leave a suite short
- * of a test.
+ * textual, at the block the case opens. Before it is made, each case runs
+ * alone again against the bugs that can be planted on the lines it covers, and
+ * one that catches any of them leaves the plan: the audit's sample was bounded,
+ * and a case is not cut on a sample. The whole suite then runs with coverage
+ * once before the cut and once after it, on this checkout, and unless the
+ * after set holds every line of the before set, every file is put back and the
+ * run reports `reverted`. Every restore is in a finally, the way the gate
+ * restores a spliced spec, so a killed run cannot leave a suite short of a test
+ * or a source file with a bug in it.
  */
 
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { stateDirFor, type Config } from "./config.js";
+import { MUTANT_ATTEMPT_FACTOR } from "./gate.js";
 import { journalId, journalPath, newJournal, writeJournal, type RemovalEntry } from "./journal.js";
 import { discardCoverageDir, readLcov } from "./lcov.js";
 import type { Logger } from "./logger.js";
 import { dirtyPaths, openDraftPrs, runCmd, type CmdExec } from "./pr.js";
 import { blockSpanAt } from "./segments.js";
-import { auditLead, sourceLines, type AuditedCase, type AuditReport } from "./audit.js";
+import { auditLead, plantBugs, sortedKeys, sourceLines, type AuditedCase, type AuditReport } from "./audit.js";
 import { getRunner } from "./runners/index.js";
 import type { RepoConfig, Runner } from "./types.js";
 
@@ -38,6 +43,17 @@ import type { RepoConfig, Runner } from "./types.js";
 export interface RemovalCandidate extends AuditedCase {
   start: number;
   end: number;
+  /** Planted bugs run against this case alone just before the cut, all survived. Set by the re-check. */
+  rechecked?: number;
+}
+
+/** A case the plan proposed and the re-check took back out of it, and why. */
+export interface KeptCase {
+  candidate: RemovalCandidate;
+  /** Planted bugs it failed on in the re-check, over the ones it ran against. */
+  caught: number;
+  rechecked: number;
+  reason: string;
 }
 
 export interface RemovalPlan {
@@ -45,6 +61,8 @@ export interface RemovalPlan {
   /** Weak cases held back because they are some line's only coverage. */
   repair: AuditedCase[];
   savedMs: number;
+  /** Cases the re-check took out of `remove`. Unset until the re-check ran. */
+  kept?: KeptCase[];
 }
 
 /** True when this case catches nothing, covers nothing of its own, and asserts nothing real. */
@@ -119,6 +137,8 @@ export interface RemovalOutcome {
   reason?: string;
   removed: RemovalCandidate[];
   repair: AuditedCase[];
+  /** Cases the re-check kept, each with its reason. */
+  kept: KeptCase[];
   urls: string[];
   journal?: string;
 }
@@ -144,7 +164,61 @@ const entryOf = (c: RemovalCandidate): RemovalEntry => ({
   planted: c.planted,
   uniqueLines: c.uniqueLines,
   durationMs: c.durationMs,
+  ...(c.rechecked === undefined ? {} : { rechecked: c.rechecked }),
 });
+
+/** The source lines one case covers when it runs alone, or undefined when the runner wrote no coverage. */
+async function remeasure(config: Config, repo: RepoConfig, runner: Runner, c: AuditedCase): Promise<string[] | undefined> {
+  const run = await runner.run(repo, { files: [c.spec], coverage: true, timeoutMs: config.gate.timeout_ms, caseFilter: c.case });
+  if (!run.lcovPath) return undefined;
+  const map = await readLcov(run.lcovPath, { cwd: repo.cwd });
+  await discardCoverageDir(run.lcovPath);
+  return sortedKeys(sourceLines(repo, map));
+}
+
+/**
+ * Re-run each proposed case alone against every bug that can be planted on the
+ * lines it covers, up to `mutation.max_mutants * MUTANT_ATTEMPT_FACTOR` that
+ * compile. The audit judged on a bounded sample; a cut is judged on all of it.
+ * A report from a covergen that recorded no covered lines is measured again
+ * first, and a case whose coverage cannot be measured is kept, not guessed at.
+ */
+export async function recheckPlan(config: Config, repo: RepoConfig, runner: Runner, plan: RemovalPlan): Promise<RemovalPlan> {
+  const remove: RemovalCandidate[] = [];
+  const kept: KeptCase[] = [];
+  const max = config.mutation.max_mutants * MUTANT_ATTEMPT_FACTOR;
+  for (const c of plan.remove) {
+    const covered = c.covered ?? (await remeasure(config, repo, runner, c));
+    if (covered === undefined) {
+      kept.push({ candidate: c, caught: 0, rechecked: 0, reason: "kept: its coverage could not be measured again, so it was not cut on a guess" });
+      continue;
+    }
+    // Every compiled bug counts here, so attempts are bounded only by what the operators can produce.
+    const bugs = await plantBugs(repo, runner, c.spec, c.case, covered, { max, attempts: Number.MAX_SAFE_INTEGER }, config.mutation.timeout_ms);
+    if (bugs.caught > 0) {
+      kept.push({ candidate: c, caught: bugs.caught, rechecked: bugs.planted, reason: `kept: caught ${bugs.caught} on the re-check` });
+      continue;
+    }
+    remove.push({ ...c, covered, rechecked: bugs.planted });
+  }
+  return { ...plan, remove, kept, savedMs: remove.reduce((sum, c) => sum + c.durationMs, 0) };
+}
+
+/** Whole-suite coverage as a set of `path:line` keys, or why it could not be had. */
+async function suiteCoverage(config: Config, repo: RepoConfig, runner: Runner, when: string): Promise<{ lines: Set<string> } | { reason: string }> {
+  const run = await runner.run(repo, { files: [], coverage: true, timeoutMs: config.gate.baseline_timeout_ms });
+  if (!run.ok) return { reason: `the suite failed ${when} (exit ${run.exitCode})` };
+  if (!run.lcovPath) return { reason: `the suite produced no coverage ${when}` };
+  const map = await readLcov(run.lcovPath, { cwd: repo.cwd });
+  await discardCoverageDir(run.lcovPath);
+  return { lines: sourceLines(repo, map) };
+}
+
+/** Lost lines named in a refusal, at most ten, the rest counted. */
+function lostList(lost: readonly string[]): string {
+  const shown = sortedKeys(lost).slice(0, 10).join(", ");
+  return lost.length > 10 ? `${shown}, and ${lost.length - 10} more` : shown;
+}
 
 /**
  * Plan the cut, make it, prove it changed no coverage, and open the draft PR.
@@ -157,21 +231,30 @@ export async function runRemoval(args: RemovalArgs): Promise<RemovalOutcome> {
   const runner = args.runner ?? getRunner(repo.runner);
   const openPr = args.openPr ?? openDraftPrs;
   const texts = await specTexts(repo, report);
-  const plan = planRemovals(report, texts, args.minSavingsMs);
-  const empty = { removed: plan.remove, repair: plan.repair, urls: [] };
-  if (plan.remove.length === 0) return { ...empty, status: "none", reason: "no case both catches nothing and covers nothing the rest of the suite reaches" };
+  const proposed = planRemovals(report, texts, args.minSavingsMs);
+  const none = (plan: RemovalPlan, reason: string): RemovalOutcome => ({ status: "none", reason, removed: plan.remove, repair: plan.repair, kept: plan.kept ?? [], urls: [] });
+  if (proposed.remove.length === 0) return none(proposed, "no case both catches nothing and covers nothing the rest of the suite reaches");
 
-  const specs = [...new Set(plan.remove.map((c) => c.spec))];
   // Named paths are committed, so an edit already sitting on one of these files
   // would be committed with the cut. That is the one thing a PR path may not do.
   const prefix = relative(repo.root, repo.cwd);
-  const dirty = (await dirtyPaths(repo.root, [], exec)).filter((p) => specs.includes(prefix ? relative(prefix, p) : p));
-  if (dirty.length > 0) return { ...empty, status: "none", reason: `uncommitted changes on ${dirty.join(", ")}: commit or stash them and run the audit again` };
+  const proposedSpecs = [...new Set(proposed.remove.map((c) => c.spec))];
+  const dirty = (await dirtyPaths(repo.root, [], exec)).filter((p) => proposedSpecs.includes(prefix ? relative(prefix, p) : p));
+  if (dirty.length > 0) return none(proposed, `uncommitted changes on ${dirty.join(", ")}: commit or stash them and run the audit again`);
 
+  const plan = await recheckPlan(config, repo, runner, proposed);
+  for (const k of plan.kept ?? []) log.info({ repo: repo.name, spec: k.candidate.spec, case: k.candidate.case, reason: k.reason }, "removal candidate kept");
+  if (plan.remove.length === 0) return none(plan, "every proposed case was kept by the re-check, so nothing was cut");
+
+  // The before set is measured now, on this checkout, not read from the report:
+  // a checkout that moved since the audit is compared against itself.
+  const before = await suiteCoverage(config, repo, runner, "before the cut");
+  if ("reason" in before) return none(plan, `${before.reason}, so nothing was cut`);
+
+  const specs = [...new Set(plan.remove.map((c) => c.spec))];
+  const empty = { removed: plan.remove, repair: plan.repair, kept: plan.kept ?? [], urls: [] };
   const journal = { ...newJournal(repo.name, journalId(args.now), args.now), removed: plan.remove.map(entryOf) };
   const path = journalPath(stateDirFor(config, repo), journal.id);
-  const before = report.repos.find((r) => r.repo === repo.name)?.suiteLines ?? 0;
-  const allowed = plan.remove.reduce((sum, c) => sum + c.uniqueLines, 0);
 
   let reason: string | undefined;
   let keep = false;
@@ -184,14 +267,15 @@ export async function runRemoval(args: RemovalArgs): Promise<RemovalOutcome> {
       if (cut.length === all.length) await rm(abs, { force: true });
       else await writeFile(abs, cutSpans(texts.get(spec) ?? "", cut), "utf8");
     }
-    const run = await runner.run(repo, { files: [], coverage: true, timeoutMs: config.gate.baseline_timeout_ms });
-    if (!run.ok) reason = `the suite failed after the cut (exit ${run.exitCode}), so nothing was proposed`;
-    else if (!run.lcovPath) reason = "the suite produced no coverage after the cut, so the cut could not be proven";
-    else {
-      const map = await readLcov(run.lcovPath, { cwd: repo.cwd });
-      await discardCoverageDir(run.lcovPath);
-      const lost = before - sourceLines(repo, map).size;
-      if (lost > allowed) reason = `the cut lost ${plural(lost, "covered line")} and only ${allowed} may be lost, so every file was put back`;
+    const after = await suiteCoverage(config, repo, runner, "after the cut");
+    if ("reason" in after) {
+      reason = after.reason.startsWith("the suite failed")
+        ? `${after.reason}, so nothing was proposed`
+        : `${after.reason}, so the cut could not be proven`;
+    } else {
+      // A set, not a count: a cut that loses one line and gains another is a lost line.
+      const lost = [...before.lines].filter((k) => !after.lines.has(k));
+      if (lost.length > 0) reason = `the cut lost ${plural(lost.length, "covered line")} (${lostList(lost)}), so every file was put back`;
     }
     keep = reason === undefined;
   } finally {
@@ -219,9 +303,10 @@ export async function runRemoval(args: RemovalArgs): Promise<RemovalOutcome> {
     suffixes: plan.remove.map((_, i) => (i === 0 ? "audit" : `audit-${i + 1}`)),
     exec,
   });
-  await writeJournal(path, { ...journal, status: "finished" });
+  const proven = journal.removed.map((e) => ({ ...e, coverage: "superset" as const }));
+  await writeJournal(path, { ...journal, removed: proven, status: "finished" });
   log.info({ repo: repo.name, urls, removed: plan.remove.length }, "removal PR opened");
-  return { status: "opened", removed: plan.remove, repair: plan.repair, urls, journal: path };
+  return { ...empty, status: "opened", urls, journal: path };
 }
 
 export function removalTitle(name: string, plan: RemovalPlan): string {
@@ -240,7 +325,7 @@ export function removalBody(name: string, report: AuditReport, plan: RemovalPlan
   ];
   for (const c of plan.remove) {
     out.push(
-      `| ${c.spec}:${c.start} | ${c.case} | ${c.flags.join(", ")} | 0 of ${c.planted} | 0 of ${c.coveredLines} | ${(c.durationMs / 1000).toFixed(1)} |`,
+      `| ${c.spec}:${c.start} | ${c.case} | ${c.flags.join(", ")} | 0 of ${c.planted} in the audit, 0 of ${c.rechecked ?? 0} on the re-check | 0 of ${c.coveredLines} | ${(c.durationMs / 1000).toFixed(1)} |`,
     );
   }
   out.push("");
@@ -252,8 +337,20 @@ export function removalBody(name: string, report: AuditReport, plan: RemovalPlan
     }
     out.push("");
   }
+  const kept = plan.kept ?? [];
+  if (kept.length > 0) {
+    out.push("### Kept after the re-check", "");
+    out.push("The audit proposed each of these, and each was taken back out before the cut.", "");
+    for (const k of kept) {
+      const why = k.caught > 0 ? `caught ${k.caught} of ${k.rechecked} planted bugs when it ran alone again, so it checks something after all` : k.reason.replace(/^kept: /, "");
+      out.push(`- ${k.candidate.spec}:${k.candidate.line} ${k.candidate.case}: ${why}`);
+    }
+    out.push("");
+  }
   out.push(
-    "Read this like any other code change and keep anything you want kept. No model was involved in it: the cases were chosen by the assertion rules and by planting bugs on the lines each case runs, and no case that caught a bug or was a line's only coverage is here. After the cut the suite ran in full and covered the same lines it covered before.",
+    "Read this like any other code change and keep anything you want kept. No model was involved in it: the cases were chosen by the assertion rules and by planting bugs on the lines each case runs, and no case that caught a bug or was a line's only coverage is here. " +
+      "Just before the cut, each case ran alone again against every bug that could be planted on the lines it covers and caught none of them. " +
+      "The suite then ran in full with coverage before and after the cut, and after it covered every line it covered before the cut, compared line by line rather than as a count.",
   );
   return out.join("\n");
 }

@@ -240,12 +240,28 @@ override:
 - a case that is the only coverage of any line is never proposed, whatever it
   asserts. The PR lists it as a case to repair instead.
 
+The JSON report (`--report`) carries the evidence behind each case the dynamic
+pass ran: its covered lines as `path:line` keys, and the planted bugs that
+compiled, as `path#<mutant id>`, with the ones it caught. Mutant ids are
+deterministic per file, so the same bug can be planted again later, and an id
+the source no longer reproduces is reported as moved rather than guessed at. The
+markdown report is unchanged by this.
+
+Before anything is cut, each proposed case runs alone again against every bug
+that can be planted on the lines it covers, up to `mutation.max_mutants` times
+three that compile. A case that catches any of them is kept, and the PR lists it
+under "Kept after the re-check". A report without covered lines is measured
+again first, and a case that cannot be measured is kept, never cut on a guess.
+
 The cut is textual, at the block the case opens on, and a file left with no
-cases is deleted whole. The suite then runs in full with coverage, and unless it
-passes with the same lines covered, every file is put back and nothing is
-opened. The draft PR carries the evidence per case: the verdict, the planted
-bugs it did not catch, the lines nothing else covers (always zero), and the
-seconds each full run gets back. A human reviews it like any other code change.
+cases is deleted whole. The suite runs in full with coverage on the current
+checkout just before the cut and again after it, and unless the second run
+passes and covers every line the first one covered (compared as sets of lines,
+so losing one line and gaining another still fails), every file is put back
+and nothing is opened. The draft PR carries the evidence per case: the verdict,
+the planted bugs it did not catch in the audit and on the re-check, the lines
+nothing else covers (always zero), and the seconds each full run gets back. A
+human reviews it like any other code change.
 
 Exit codes: `0` at least one test was accepted, `2` nothing was accepted (a
 normal outcome, not an error), `1` something broke, `130` a signal stopped the run

@@ -90,6 +90,23 @@ describe("explore journal fields", () => {
     expect(journalBody(read)).toContain("| `src/a.test.ts` | `src/a.ts` |  | 3 |");
   });
 
+  it("reads a removal journal written before the re-check fields, unchanged, and round-trips the new ones", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "covergen-journal-"));
+    const entry = { spec: "src/a.test.ts", case: "c", startLine: 3, endLine: 7, verdict: "redundant", caught: 0, planted: 2, uniqueLines: 0, durationMs: 40 };
+    const old = { ...newJournal("r1", "old-removal", new Date("2026-09-19T00:00:00.000Z")), status: "finished", removed: [entry] };
+    const oldPath = join(dir, "old-removal.json");
+    await writeFile(oldPath, JSON.stringify(old), "utf8");
+    const read = await readJournal(oldPath);
+    expect(JOURNAL_VERSION).toBe(1);
+    expect(read).toEqual(old);
+    expect(read.removed?.[0]?.rechecked).toBeUndefined();
+    expect(read.removed?.[0]?.coverage).toBeUndefined();
+
+    const newPath = join(dir, "runs", "new-removal.json");
+    await writeJournal(newPath, { ...old, removed: [{ ...entry, rechecked: 6, coverage: "superset" }] } as RunJournal);
+    expect((await readJournal(newPath)).removed).toEqual([{ ...entry, rechecked: 6, coverage: "superset" }]);
+  });
+
   it("round-trips the explore fields through writeJournal and readJournal", async () => {
     const dir = await mkdtemp(join(tmpdir(), "covergen-journal-"));
     const path = join(dir, "runs", "x.json");
