@@ -89,6 +89,13 @@ export interface RemovalEntry {
   /** Lines nothing else covers. Always 0: a case with any is never cut. */
   uniqueLines: number;
   durationMs: number;
+  /** Planted bugs run against this case alone just before the cut. All of them survived. */
+  rechecked?: number;
+  /**
+   * Set when the suite after the cut covered every line it covered just before
+   * it, measured as sets of lines on the current checkout, not as a count.
+   */
+  coverage?: "superset";
 }
 
 export interface RunJournal {

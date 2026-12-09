@@ -459,4 +459,8 @@ that guards a line and checks nothing. The cut is textual at the block the case 
 runner that cannot name a case gets no proposal at all, and a case this repo's block heuristic
 cannot bound is skipped rather than guessed at. After the cut the suite runs in full with
 coverage, and one lost line puts every file back and opens nothing. The decision itself stays with
-whoever reads the diff: the tool proposes, a human deletes.
+whoever reads the diff: the tool proposes, a human deletes. The lost-line check compares sets of
+`path:line` keys measured on the checkout just before and just after the cut, not a count from the
+report, and before the cut each case is re-run alone against every bug that can be planted on the
+lines it covers (up to three times the audit's sample), so a case that catches one of them is kept
+rather than cut on the audit's bounded sample.

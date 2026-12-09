@@ -1,6 +1,11 @@
+import { cp, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { auditMarkdown, caseBody, sourceLines, staticReason, totalsOf, verdictFor, type AuditedCase } from "./audit.js";
-import type { CoverageMap, RepoConfig } from "./types.js";
+import { auditMarkdown, caseBody, plantBugs, runAudit, sortedKeys, sourceLines, staticReason, totalsOf, verdictFor, type AuditedCase, type AuditReport } from "./audit.js";
+import { loadConfig } from "./config.js";
+import { createLogger } from "./logger.js";
+import type { CoverageMap, RepoConfig, RunOptions, RunResult, Runner } from "./types.js";
 
 const one = (over: Partial<AuditedCase> = {}): AuditedCase => ({
   spec: "src/rates.test.ts",
@@ -131,5 +136,147 @@ describe("the report", () => {
     expect(markdown).toContain("- src/rates.test.ts: 0.9s over 3 cases");
     // The kept case is not in the table: the report is a list of findings.
     expect(markdown).not.toContain("| adds the rate |");
+  });
+});
+
+const FIXTURES = resolve(import.meta.dirname, "..", "fixtures");
+const config = loadConfig(join(FIXTURES, "covergen.fixtures.yaml"));
+const log = createLogger({ level: "silent" });
+const SOURCE = "src/rates.ts";
+
+/** A copy of the audit fixture, with the config pointed at it. */
+async function checkout(): Promise<RepoConfig> {
+  const dir = await mkdtemp(join(tmpdir(), "covergen-audit-"));
+  await cp(join(FIXTURES, "audit-vitest"), dir, { recursive: true });
+  const repo = config.repos.find((r) => r.name === "audit-vitest") as RepoConfig;
+  return { ...repo, root: dir, cwd: dir };
+}
+
+const result = (over: Partial<RunResult> = {}): RunResult => ({ ok: true, exitCode: 0, stdout: "", stderr: "", durationMs: 10, ...over });
+
+/** A runner for planted-bug runs only: `answer` says what each run of a bug does. */
+function bugRunner(answer: (n: number, opts: RunOptions) => Partial<RunResult>): { runner: Runner; runs: RunOptions[] } {
+  const runs: RunOptions[] = [];
+  const runner: Runner = {
+    name: "vitest",
+    preflight: async () => undefined,
+    run: async (_repo, opts) => {
+      runs.push(opts);
+      return result(answer(runs.length, opts));
+    },
+    specPathFor: (_repo, rel) => rel,
+  };
+  return { runner, runs };
+}
+
+const ALL_LINES = [2, 3, 8, 9, 11].map((n) => `${SOURCE}:${n}`);
+const UNCOMPILED = { ok: false, exitCode: 1, stderr: "SyntaxError: Unexpected token" };
+
+describe("plantBugs", () => {
+  it("records which bugs compiled and which of them the case failed on, by file-qualified id", async () => {
+    const repo = await checkout();
+    const pristine = await readFile(join(repo.cwd, SOURCE), "utf8");
+    const { runner } = bugRunner((n) => (n === 2 ? { ok: false, exitCode: 1, stderr: "AssertionError" } : {}));
+    const bugs = await plantBugs(repo, runner, "src/rates.test.ts", "a case", ALL_LINES, { max: 3, attempts: 9 }, 1000);
+    expect(bugs).toEqual({
+      planted: 3,
+      caught: 1,
+      plantedIds: ["src/rates.ts#m3-numeric", "src/rates.ts#m3-return", "src/rates.ts#m8-relational"],
+      caughtIds: ["src/rates.ts#m3-return"],
+    });
+    expect(await readFile(join(repo.cwd, SOURCE), "utf8")).toBe(pristine);
+  });
+
+  it("refills a slot a bug that did not compile wasted, the way the gate does", async () => {
+    const repo = await checkout();
+    // The first three bugs fail to parse. Before the refill, a max of 2 stopped
+    // after two attempts and planted nothing.
+    const { runner, runs } = bugRunner((n) => (n <= 3 ? UNCOMPILED : {}));
+    const bugs = await plantBugs(repo, runner, "src/rates.test.ts", undefined, ALL_LINES, { max: 2, attempts: 6 }, 1000);
+    expect(bugs.planted).toBe(2);
+    expect(bugs.plantedIds).toEqual(["src/rates.ts#m8-condition", "src/rates.ts#m8-numeric"]);
+    expect(bugs.plantedIds).not.toContain("src/rates.ts#m3-numeric");
+    expect(runs).toHaveLength(5);
+  });
+
+  it("stops refilling at the attempt bound when nothing compiles", async () => {
+    const repo = await checkout();
+    const { runner, runs } = bugRunner(() => UNCOMPILED);
+    const bugs = await plantBugs(repo, runner, "src/rates.test.ts", undefined, ALL_LINES, { max: 2, attempts: 4 }, 1000);
+    expect(bugs).toEqual({ planted: 0, caught: 0, plantedIds: [], caughtIds: [] });
+    expect(runs).toHaveLength(4);
+  });
+});
+
+describe("sortedKeys", () => {
+  it("orders by path, then by line as a number", () => {
+    expect(sortedKeys(["b.ts:1", "a.ts:10", "a.ts:9"])).toEqual(["a.ts:9", "a.ts:10", "b.ts:1"]);
+  });
+});
+
+describe("runAudit evidence", () => {
+  /** Each case of the fixture covers fixed lines, and only the first one notices a planted bug. */
+  const COVERS: Record<string, number[]> = {
+    "adds the rate and rounds": [2, 3],
+    "leaves its arguments alone": [2, 3],
+    "handles a high amount": [8, 9, 11],
+    "exports the rate helpers": [],
+  };
+
+  async function audit(): Promise<AuditReport> {
+    const repo = await checkout();
+    const lcov = async (lines: number[]): Promise<string> => {
+      const path = join(repo.cwd, "coverage", "lcov.info");
+      await mkdir(join(repo.cwd, "coverage"), { recursive: true });
+      await writeFile(path, [`SF:${SOURCE}`, ...lines.map((n) => `DA:${n},1`), "end_of_record", ""].join("\n"), "utf8");
+      return path;
+    };
+    const runner: Runner = {
+      name: "vitest",
+      preflight: async () => undefined,
+      listCases: async () => [
+        { name: "adds the rate and rounds", line: 13 },
+        { name: "leaves its arguments alone", line: 19 },
+        { name: "handles a high amount", line: 26 },
+        { name: "exports the rate helpers", line: 32 },
+      ],
+      run: async (_repo, opts) => {
+        if (opts.coverage) return result({ lcovPath: await lcov(opts.caseFilter ? (COVERS[opts.caseFilter] ?? []) : [2, 3, 8, 9, 11]) });
+        return opts.caseFilter === "adds the rate and rounds" ? result({ ok: false, exitCode: 1, stderr: "AssertionError" }) : result();
+      },
+      specPathFor: (_repo, rel) => rel,
+    };
+    return runAudit({ config, repo, log, deep: false, limit: 0, runner });
+  }
+
+  it("records each judged case's covered lines and its planted and caught bug ids", async () => {
+    const cases = (await audit()).repos[0]?.auditedCases ?? [];
+    const by = (name: string): AuditedCase | undefined => cases.find((c) => c.case === name);
+    expect(by("adds the rate and rounds")).toMatchObject({
+      verdict: "keeps",
+      covered: ["src/rates.ts:2", "src/rates.ts:3"],
+      plantedIds: ["src/rates.ts#m3-numeric", "src/rates.ts#m3-return"],
+      caughtIds: ["src/rates.ts#m3-numeric", "src/rates.ts#m3-return"],
+    });
+    expect(by("leaves its arguments alone")).toMatchObject({
+      verdict: "redundant",
+      covered: ["src/rates.ts:2", "src/rates.ts:3"],
+      plantedIds: ["src/rates.ts#m3-numeric", "src/rates.ts#m3-return"],
+      caughtIds: [],
+    });
+    const high = by("handles a high amount");
+    expect(high?.covered).toEqual(["src/rates.ts:8", "src/rates.ts:9", "src/rates.ts:11"]);
+    expect(high?.plantedIds).toHaveLength(config.mutation.max_mutants);
+    expect(high?.caught).toBe(0);
+  });
+
+  it("leaves the markdown byte-identical: the evidence goes to the JSON only", async () => {
+    const report = await audit();
+    const bare: AuditReport = {
+      ...report,
+      repos: report.repos.map((r) => ({ ...r, auditedCases: r.auditedCases.map(({ covered: _c, plantedIds: _p, caughtIds: _k, ...rest }) => rest) })),
+    };
+    expect(report.repos[0]?.auditedCases.some((c) => c.covered !== undefined)).toBe(true);
+    expect(auditMarkdown(report)).toBe(auditMarkdown(bare));
   });
 });

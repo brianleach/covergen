@@ -27,12 +27,13 @@ import { existsSync } from "node:fs";
 import { glob, mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { stateDirFor, type Config } from "./config.js";
-import { mutantCompiled } from "./gate.js";
+import { MUTANT_ATTEMPT_FACTOR, mutantCompiled } from "./gate.js";
 import { listSources, matchesSources } from "./git.js";
 import { discardCoverageDir, readLcov } from "./lcov.js";
 import { ceilingHit, type RunLimits } from "./limits.js";
 import type { Logger } from "./logger.js";
 import { generateMutants } from "./mutate.js";
+import { qualifiedMutantId } from "./replant.js";
 import { ruleViolations } from "./rules.js";
 import { getRunner } from "./runners/index.js";
 import type { CoverageMap, RepoConfig, RunnerName, Runner, TestCase } from "./types.js";
@@ -60,6 +61,15 @@ export interface AuditedCase {
   uniqueLines: number;
   /** Wall time of the one coverage run that measured this case. */
   durationMs: number;
+  /**
+   * The evidence behind the counts, set only on a case the dynamic pass ran:
+   * its covered source lines as sorted `path:line` keys, and the planted bugs
+   * that compiled, by `path#<mutant id>`, with the subset this case failed on.
+   * A later step judges a rewrite or a removal against exactly these.
+   */
+  covered?: string[];
+  plantedIds?: string[];
+  caughtIds?: string[];
 }
 
 export interface SpecCost {
@@ -161,6 +171,19 @@ export function sourceLines(repo: RepoConfig, map: CoverageMap): Set<string> {
   return out;
 }
 
+/** `path:line` keys in path order, then line order, so `a.ts:9` comes before `a.ts:10`. */
+export function sortedKeys(keys: Iterable<string>): string[] {
+  const split = (k: string): [string, number] => {
+    const at = k.lastIndexOf(":");
+    return [k.slice(0, at), Number(k.slice(at + 1))];
+  };
+  return [...keys].sort((a, b) => {
+    const [pa, la] = split(a);
+    const [pb, lb] = split(b);
+    return pa < pb ? -1 : pa > pb ? 1 : la - lb;
+  });
+}
+
 async function globPaths(cwd: string, pattern: string): Promise<string[]> {
   const out: string[] = [];
   try {
@@ -221,6 +244,8 @@ export interface AuditArgs {
   /** Spec files to audit at most. 0 audits every one of them. */
   limit: number;
   limits?: RunLimits;
+  /** Injected in tests so the audit runs with no toolchain. */
+  runner?: Runner;
 }
 
 /** One case run alone, with coverage. */
@@ -243,16 +268,35 @@ function byFile(covered: Set<string>): Map<string, number[]> {
   return new Map([...out].sort(([a], [b]) => a.localeCompare(b)));
 }
 
+export interface PlantedBugs {
+  planted: number;
+  caught: number;
+  /** Bugs that compiled, as `path#<mutant id>`, in the order they ran. */
+  plantedIds: string[];
+  /** The subset of `plantedIds` this case failed on. */
+  caughtIds: string[];
+}
+
+export interface PlantOptions {
+  /** Stop once this many planted bugs compiled. */
+  max: number;
+  /**
+   * How many bugs may be written at most, compiled or not. A bug the parser
+   * rejects does not use a slot, and this is where refilling stops.
+   */
+  attempts: number;
+}
+
 /**
  * Plant bugs on the lines this case covers and re-run the case against each one.
  * Every source file is restored in a finally, so a killed audit cannot leave a
  * planted bug in the tree.
  */
-async function plantBugs(repo: RepoConfig, runner: Runner, spec: string, filter: string | undefined, covered: Set<string>, max: number, timeoutMs: number): Promise<{ planted: number; caught: number }> {
-  let planted = 0;
-  let caught = 0;
-  for (const [path, lines] of byFile(covered)) {
-    if (planted >= max) break;
+export async function plantBugs(repo: RepoConfig, runner: Runner, spec: string, filter: string | undefined, covered: Iterable<string>, opts: PlantOptions, timeoutMs: number): Promise<PlantedBugs> {
+  const out: PlantedBugs = { planted: 0, caught: 0, plantedIds: [], caughtIds: [] };
+  let attempted = 0;
+  for (const [path, lines] of byFile(new Set(covered))) {
+    if (out.planted >= opts.max || attempted >= opts.attempts) break;
     const abs = join(repo.cwd, path);
     let original: string;
     try {
@@ -260,29 +304,35 @@ async function plantBugs(repo: RepoConfig, runner: Runner, spec: string, filter:
     } catch {
       continue;
     }
-    const bugs = generateMutants({ path, language: repo.language, source: original, lines, max: max - planted });
+    const bugs = generateMutants({ path, language: repo.language, source: original, lines, max: opts.attempts - attempted });
     if (bugs.length === 0) continue;
     try {
       for (const bug of bugs) {
-        if (planted >= max) break;
+        if (out.planted >= opts.max || attempted >= opts.attempts) break;
+        attempted += 1;
         await writeFile(abs, bug.source, "utf8");
         const run = await runner.run(repo, { files: [spec], coverage: false, timeoutMs, caseFilter: filter });
         // A bug the parser rejected says nothing about the test, exactly as in the gate.
         if (!mutantCompiled(run)) continue;
-        planted += 1;
-        if (!run.ok) caught += 1;
+        const id = qualifiedMutantId(path, bug.id);
+        out.planted += 1;
+        out.plantedIds.push(id);
+        if (!run.ok) {
+          out.caught += 1;
+          out.caughtIds.push(id);
+        }
       }
     } finally {
       await writeFile(abs, original, "utf8");
     }
   }
-  return { planted, caught };
+  return out;
 }
 
 export async function runAudit(args: AuditArgs): Promise<AuditReport> {
   const { config, repo, log, deep } = args;
   const started = Date.now();
-  const runner = getRunner(repo.runner);
+  const runner = args.runner ?? getRunner(repo.runner);
   await runner.preflight(repo);
 
   // One whole-suite run: what every other test already reaches, which is the
@@ -342,11 +392,30 @@ export async function runAudit(args: AuditArgs): Promise<AuditReport> {
       // nothing of its own (the redundancy candidates), and for every case under
       // --deep. Anything else is a case already known to be pulling its weight.
       const judge = deep || reasons[i] !== undefined || (covered.size > 0 && unique === 0);
+      // Bugs are asked for MUTANT_ATTEMPT_FACTOR times over, as in the gate, so a
+      // file whose edits mostly fail to compile still fills its slots.
+      const max = config.mutation.max_mutants;
       const bugs = judge
-        ? await plantBugs(repo, runner, spec, named ? one.name : undefined, covered, config.mutation.max_mutants, config.mutation.timeout_ms)
-        : { planted: 0, caught: 0 };
-      const { verdict, flags } = verdictFor({ weakStatic: reasons[i] !== undefined, ...bugs, coveredLines: covered.size, uniqueLines: unique });
-      audited.push({ spec, case: one.name, line: one.line, verdict, flags, reason: reasons[i], ...bugs, coveredLines: covered.size, uniqueLines: unique, durationMs: (measured[i] as { durationMs: number }).durationMs });
+        ? await plantBugs(repo, runner, spec, named ? one.name : undefined, covered, { max, attempts: max * MUTANT_ATTEMPT_FACTOR }, config.mutation.timeout_ms)
+        : undefined;
+      const caught = bugs?.caught ?? 0;
+      const planted = bugs?.planted ?? 0;
+      const { verdict, flags } = verdictFor({ weakStatic: reasons[i] !== undefined, planted, caught, coveredLines: covered.size, uniqueLines: unique });
+      audited.push({
+        spec,
+        case: one.name,
+        line: one.line,
+        verdict,
+        flags,
+        reason: reasons[i],
+        caught,
+        planted,
+        coveredLines: covered.size,
+        uniqueLines: unique,
+        durationMs: (measured[i] as { durationMs: number }).durationMs,
+        covered: sortedKeys(covered),
+        ...(bugs ? { plantedIds: bugs.plantedIds, caughtIds: bugs.caughtIds } : {}),
+      });
     }
   }
 
