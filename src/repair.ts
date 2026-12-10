@@ -51,6 +51,8 @@ export interface RepairArgs<C extends RepairableCandidate = Candidate, R extends
   sharedRounds?: readonly (readonly string[])[];
   /** The candidate as it is returned once accepted. Default: status accepted, plus the unit delta. */
   accepted?: (candidate: C, result: R) => C;
+  /** Verdicts that end the loop at once, unrepaired, under their own status. Default: rule_violation. */
+  stopOn?: readonly string[];
 }
 
 export interface RepairOutcome<C extends RepairableCandidate = Candidate, R extends RepairableResult = GateResult> {
@@ -175,6 +177,8 @@ export async function repairLoop<C extends RepairableCandidate = Candidate, R ex
     return { candidate: accept(candidate, result), result };
   }
 
+  const stops = new Set(args.stopOn ?? ["rule_violation"]);
+
   /** Each group of verdicts shares one repair round. */
   const groups = (args.sharedRounds ?? UNIT_SHARED_ROUNDS).map((g) => new Set(g));
   const used = groups.map(() => false);
@@ -219,13 +223,116 @@ export async function repairLoop<C extends RepairableCandidate = Candidate, R ex
     if (result.status === "accepted") {
       return { candidate: accept(candidate, result), result };
     }
-    if (result.status === "rule_violation") {
-      return { candidate: { ...candidate, status: as("rule_violation"), lastError: result.error }, result };
+    if (stops.has(result.status)) {
+      return { candidate: { ...candidate, status: as(result.status), lastError: result.error }, result };
     }
     candidate = { ...candidate, status: as(result.status), lastError: result.error };
   }
 
   return { candidate: { ...candidate, status: as("frozen"), lastError: result.error }, result };
+}
+
+/**
+ * flaky gets one round; the verdicts that say the rewrite still does not check
+ * what it runs share one, kills_lost among them, since it is the same fault seen
+ * from the original's side.
+ */
+export const REWRITE_SHARED_ROUNDS: readonly (readonly string[])[] = [["flaky"], ["weak_assertions", "tautological", "declaration_snapshot", "kills_lost"]];
+
+/** Verdicts a rewrite is never repaired from: a rule hit, and evidence that went stale under it. */
+export const REWRITE_UNREPAIRED: readonly string[] = ["rule_violation", "tautological", "declaration_snapshot", "os_specific", "source_moved"];
+
+const ONE_CASE = "Return the whole rewritten case, under the same name, in exactly one fenced code block, and nothing else.";
+
+/** A `line N: description` list, or a placeholder when nothing was recorded. */
+const bugList = (bugs: readonly { line: number; description: string }[]): string =>
+  bugs.length > 0 ? bugs.map((b) => `- line ${b.line}: ${b.description}`).join("\n") : "- (no detail recorded)";
+
+/** What rewriteRepairMessage needs of a rewrite candidate. */
+export interface RewriteRepairCandidate {
+  caseName: string;
+  spec: string;
+  /** Planted bugs the original case caught, so kills_lost can name them in words. */
+  originalCaught?: readonly { id: string; line: number; description: string }[];
+}
+
+/** What rewriteRepairMessage needs of a rewrite verdict. */
+export interface RewriteRepairResult {
+  status: string;
+  error?: string;
+  mutation?: { survivors: readonly { line: number; description: string }[]; caughtIds?: readonly string[] };
+}
+
+/**
+ * The user turn for one repair round of a rewritten case. Typed structurally so
+ * this module needs nothing from the rewrite gate.
+ */
+export function rewriteRepairMessage(candidate: RewriteRepairCandidate, result: RewriteRepairResult): string {
+  const error = result.error?.trim();
+  const errorBlock = error ? ["", "```", error, "```"].join("\n") : "";
+
+  switch (result.status) {
+    case "build_failed":
+      return [`That rewrite did not build. The runner said:${errorBlock}`, "", `Fix the cause, not the symptom. ${ONE_CASE}`].join("\n");
+    case "test_failed":
+      return [
+        `That rewrite built but failed. The runner said:${errorBlock}`,
+        "",
+        "The code under test is correct; the case's expectations or setup are wrong. Fix them.",
+        ONE_CASE,
+      ].join("\n");
+    case "flaky":
+      return [
+        `That rewrite passed once and then failed on a repeat run, so it is not deterministic. The failing run said:${errorBlock}`,
+        "",
+        "Remove the source of nondeterminism: ordering assumptions, shared mutable state left behind between runs, real time, randomness without a fixed seed.",
+        ONE_CASE,
+      ].join("\n");
+    case "weak_assertions":
+      return [
+        "That rewrite runs the same lines, but it still passed after each of these changes was made to the code under test:",
+        "",
+        bugList(result.mutation?.survivors ?? []),
+        "",
+        "So it still executes those lines without checking what they do. Assert on the observable result of those lines: the returned value, the raised error, the record that was written, the collaborator that was called. Do not assert on internals the code does not expose.",
+        ONE_CASE,
+      ].join("\n");
+    case "kills_lost": {
+      const caught = new Set(result.mutation?.caughtIds ?? []);
+      const lost = (candidate.originalCaught ?? []).filter((b) => !caught.has(b.id));
+      return [
+        "The original case failed on each of these changes to the code under test, and the rewrite passes with them, so it checks less than the case it replaces:",
+        "",
+        lost.length > 0 ? bugList(lost) : error ? `- ${error}` : "- (no detail recorded)",
+        "",
+        "Keep every check the original made that these changes break, and add to them.",
+        ONE_CASE,
+      ].join("\n");
+    }
+    case "coverage_lost":
+      return [
+        `That rewrite stopped running lines the original ran: ${error ?? "(no detail recorded)"}.`,
+        "",
+        "Keep every call and every input the original made, so every behavior it exercised is still exercised, and add assertions on top.",
+        ONE_CASE,
+      ].join("\n");
+    case "case_renamed":
+      return [
+        `That reply was not one case named "${candidate.caseName}": ${error ?? "the name did not match"}.`,
+        "",
+        `Return exactly one case, named exactly "${candidate.caseName}", character for character. The name is how every later run selects it, so it cannot change, and no other case may come with it.`,
+        ONE_CASE,
+      ].join("\n");
+    case "spec_broken":
+      return [
+        `The rewrite passes alone, but with it in place the rest of ${candidate.spec} fails. The run said:${errorBlock}`,
+        "",
+        "Leave every other case's setup and shared state exactly as it was: do not change what the file declares, and undo anything the case changes before it ends.",
+        ONE_CASE,
+      ].join("\n");
+    default:
+      return ONE_CASE;
+  }
 }
 
 const SPEC_BLOCK = "Return the full corrected spec file in exactly one fenced code block, and nothing else.";
