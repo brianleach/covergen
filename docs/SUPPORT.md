@@ -6,7 +6,8 @@ claim here is backed either by a committed fixture under `fixtures/`, which
 by shape rather than by name.
 
 Audited 2026-09-09. The runner matrix below was re-checked against
-`src/runners/` on 2026-09-14, against the seven shipped runners. The
+`src/runners/` on 2026-09-14, against the seven runners shipped then. The
+`node-test` runner was added afterwards, which makes eight. The
 real-repository rows further down still date from the 2026-09-09 audit.
 
 ## What a repo has to provide
@@ -60,7 +61,7 @@ Read-only dry runs, no writes to any target. Repositories are described by shape
 | Vitest single package with a vendored submodule, no coverage provider | preflight fails with the install hint |
 | Vitest single package app, no coverage provider | preflight fails with the install hint |
 | Repo with no tests at all | preflight fails with the same "no coverage provider" message. Accurate but misleading: the repo has no test runner either, and preflight does not say so |
-| Repo whose suite runs on `node:test` through `tsx` | not configurable: `runner` accepts only the seven names above, and the config error is a raw schema dump |
+| Repo whose suite runs on `node:test` through `tsx` | not configurable at the time of this audit, when `runner` accepted seven names and none of them covered node:test. The `node-test` runner added since targets this shape and has not been re-tried against that repository |
 
 The pattern is worth stating plainly: for Vitest repos, the coverage provider is
 the gate. Four of the five repositories tried were one `npm i -D
@@ -133,7 +134,6 @@ ecosystem's conventions.
 | C#, .NET | coverlet emits lcov natively | runner adapter, xUnit or NUnit idiom pack |
 | PHP (PHPUnit) | Clover XML plus a converter | runner adapter, PHPUnit idiom pack |
 | Elixir (ExUnit) | `excoveralls` lcov reporter | runner adapter, idiom pack |
-| `node:test` | `c8` or `node --experimental-test-coverage` with an lcov reporter | runner adapter, idiom pack |
 | End-to-end runners (Playwright, Cypress) | instrumented builds can emit lcov | out of scope by design: the gate reruns one spec file many times, which an end-to-end suite cannot absorb |
 
 There is no generic `exec` runner. Adding one is the cheapest way to widen the
