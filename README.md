@@ -33,7 +33,7 @@ covergen preflight --repo <name>
 
 covergen generates on your Claude Code subscription by default, so the key is
 needed only with `generator: api` (see "Choosing a generator"). `preflight` is
-offline and says what each runner still needs before covergen can read coverage. The seven idiom packs ship inside the package, so an
+offline and says what each runner still needs before covergen can read coverage. The eight idiom packs ship inside the package, so an
 `idiom_pack: ./idioms/rspec.md` entry works without a copy of this repo: a pack of
 that name next to your own config wins, and covergen falls back to the bundled one.
 
@@ -1185,8 +1185,8 @@ tests before this was made a loud error.
 ## Results so far
 
 Dry runs on 2026-09-02 against six private repos, one target stack per runner,
-one to four target files each, across all four runners that existed then. Seven
-ship today; the three added since are covered by fixtures rather than by a dry run
+one to four target files each, across all four runners that existed then. Eight
+ship today; the four added since are covered by fixtures rather than by a dry run
 against a real repository, which `docs/SUPPORT.md` records row by row. Repo names
 are generic here; the stack and the measured coverage change are the parts that
 matter:

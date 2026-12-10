@@ -1,180 +1,334 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Covergen</title>
-<meta name="description" content="Coverage-gated LLM test generation. Generates candidate tests, keeps only the ones that build, pass repeatedly, strictly raise coverage, pass the repo's own checks, and catch a planted bug.">
+<meta name="description" content="Coverage-gated LLM test generation. Candidate tests are kept only if they read clean, build, pass repeatedly, raise coverage, pass the repo's own checks, and catch a planted bug. The same gate also audits existing tests and generates end to end specs from a live site.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Big+Shoulders+Display:wght@700;900&family=JetBrains+Mono:wght@400;600&family=Public+Sans:wght@400;600;700&display=swap" rel="stylesheet">
 <style>
-:root {
-  color-scheme: light dark;
-  --bg: #ffffff;
-  --panel: #f6f7f9;
-  --border: #d9dde3;
-  --text: #16191d;
-  --muted: #5b6672;
-  --accent: #1a6b3c;
-  --accent-soft: #e8f3ec;
-  --code-bg: #f2f4f7;
-  --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
-}
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #101317;
-    --panel: #171b21;
-    --border: #2a3039;
-    --text: #e6e9ed;
-    --muted: #9aa5b1;
-    --accent: #6cd08f;
-    --accent-soft: #14251b;
-    --code-bg: #1b2028;
-  }
-}
-* { box-sizing: border-box; }
-html { -webkit-text-size-adjust: 100%; }
-body {
-  margin: 0;
-  background: var(--bg);
-  color: var(--text);
-  font: 16px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-}
-.wrap { max-width: 860px; margin: 0 auto; padding: 0 20px 72px; }
-header { padding: 56px 0 8px; }
-h1 { font-size: 2.6rem; line-height: 1.1; margin: 0 0 12px; letter-spacing: -0.02em; }
-.pitch { font-size: 1.2rem; color: var(--text); margin: 0 0 20px; max-width: 46em; }
-.sub { color: var(--muted); margin: 0 0 24px; max-width: 46em; }
-.badges a {
-  display: inline-block;
-  margin: 0 8px 8px 0;
-  padding: 7px 14px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  background: var(--panel);
-  color: var(--text);
-  text-decoration: none;
-  font-size: 0.92rem;
-}
-.badges a:hover { border-color: var(--accent); color: var(--accent); }
-.badges a.primary { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600; }
-h2 {
-  font-size: 1.35rem;
-  margin: 48px 0 14px;
-  padding-top: 20px;
-  border-top: 1px solid var(--border);
-  letter-spacing: -0.01em;
-}
-h3 { font-size: 1rem; margin: 26px 0 8px; }
-p { margin: 0 0 14px; }
-a { color: var(--accent); }
-ol.gates { margin: 0; padding: 0; list-style: none; counter-reset: gate; }
-ol.gates li {
-  counter-increment: gate;
-  position: relative;
-  padding: 12px 0 12px 46px;
-  border-bottom: 1px solid var(--border);
-}
-ol.gates li:last-child { border-bottom: 0; }
-ol.gates li::before {
-  content: counter(gate);
-  position: absolute;
-  left: 0;
-  top: 12px;
-  width: 28px;
-  height: 28px;
-  border-radius: 50%;
-  background: var(--accent-soft);
-  color: var(--accent);
-  border: 1px solid var(--accent);
-  font: 600 0.85rem/26px var(--mono);
-  text-align: center;
-}
-ol.gates b { display: block; }
-ol.gates span { color: var(--muted); font-size: 0.95rem; }
-pre {
-  background: var(--code-bg);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 14px 16px;
-  overflow-x: auto;
-  font: 0.88rem/1.6 var(--mono);
-  margin: 0 0 14px;
-}
-code { font-family: var(--mono); font-size: 0.9em; }
-p code, li code, td code { background: var(--code-bg); border-radius: 4px; padding: 1px 5px; }
-.note { color: var(--muted); font-size: 0.95rem; }
-.tablewrap { overflow-x: auto; }
-table { border-collapse: collapse; width: 100%; font-size: 0.93rem; margin-bottom: 14px; }
-th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
-th { font-size: 0.82rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); font-weight: 600; }
-.pr {
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--panel);
-  padding: 4px 20px 20px;
-  margin-bottom: 14px;
-}
-.pr .prtitle { font-size: 1.05rem; font-weight: 700; margin: 18px 0 12px; }
-.pr .headline { color: var(--accent); font-weight: 600; }
-.pr h4 { font-size: 0.95rem; margin: 22px 0 8px; }
-.pr ul { margin: 0 0 8px; padding-left: 20px; }
-.pr li { margin-bottom: 4px; }
-.pr hr { border: 0; border-top: 1px solid var(--border); margin: 20px 0 14px; }
-.pr table { font-size: 0.85rem; }
-footer {
-  margin-top: 56px;
-  padding-top: 20px;
-  border-top: 1px solid var(--border);
-  color: var(--muted);
-  font-size: 0.9rem;
-}
-@media (max-width: 560px) {
-  header { padding-top: 36px; }
-  h1 { font-size: 2rem; }
-  .pitch { font-size: 1.08rem; }
-  .pr { padding: 4px 14px 16px; }
-}
+:root{/* plan: boom-gate signage. condensed civic caps for display, plain sans for reading, mono for evidence. the one loud place is the hero ledger and its striped arm */
+--bg:#f1f3f5;--surface:#ffffff;--ink:#12171c;--muted:#55606b;--line:#cdd4db;--accent:#f5c518;--on-accent:#12171c;--pass:#17794a;--fail:#b93a2a;--on-sem:#ffffff;--stripe:#12171c;
+--display:"Big Shoulders Display","Roboto Condensed","Arial Narrow",Impact,sans-serif;--body:"Public Sans",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;--mono:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color-scheme:light}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0f1418;--surface:#171d23;--ink:#e9edf0;--muted:#9aa6b1;--line:#2b343d;--accent:#f5c518;--on-accent:#12171c;--pass:#5fcf8a;--fail:#ff8a78;--on-sem:#0f1418;--stripe:#05080a;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#0f1418;--surface:#171d23;--ink:#e9edf0;--muted:#9aa6b1;--line:#2b343d;--accent:#f5c518;--on-accent:#12171c;--pass:#5fcf8a;--fail:#ff8a78;--on-sem:#0f1418;--stripe:#05080a;color-scheme:dark}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 var(--body)}
+.wrap{max-width:1040px;margin:0 auto;padding:0 20px 80px}
+a{color:var(--ink);text-decoration:underline;text-decoration-color:var(--accent);text-decoration-thickness:2px;text-underline-offset:3px}
+a:hover{background:var(--accent);color:var(--on-accent)}
+a:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+code,pre{font-family:var(--mono)}
+p code,li code,td code,dd code{font-size:.86em;background:var(--surface);border:1px solid var(--line);border-radius:3px;padding:0 4px;white-space:nowrap}
+h2{font:900 2rem/1 var(--display);text-transform:uppercase;letter-spacing:.015em;margin:72px 0 16px;text-wrap:balance}
+h3{font:700 1rem/1.3 var(--body);margin:28px 0 8px}
+p{margin:0 0 14px;max-width:68ch}
+pre{background:var(--surface);border:1px solid var(--line);border-radius:4px;padding:14px 16px;margin:0 0 14px;overflow-x:auto;font-size:.84rem;line-height:1.6}
+.small{color:var(--muted);font-size:.92rem}
+.tablewrap{overflow-x:auto;margin:0 0 14px}
+table{border-collapse:collapse;width:100%;font-size:.92rem;font-variant-numeric:tabular-nums}
+th,td{text-align:left;padding:9px 14px 9px 0;border-bottom:1px solid var(--line);vertical-align:top}
+th{font:600 .74rem/1.3 var(--mono);text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
 </style>
 </head>
 <body>
 <div class="wrap">
 
-<header>
-  <h1>Covergen</h1>
-  <p class="pitch">Coverage-gated LLM test generation. It points at a repo, finds the uncovered
-  lines, asks Claude for candidate tests, and keeps only the candidates that survive a gate.
-  Everything else is discarded automatically.</p>
-  <p class="sub">No model ever runs in CI. Generated tests are committed and reviewed like any
-  other code. The design follows the published work on Uber AutoCover (ICSE-SEIP 2026),
-  Meta TestGen-LLM, and CoverUp.</p>
-  <p class="badges">
-    <a class="primary" href="https://github.com/brianleach/covergen">GitHub</a>
-    <a href="https://www.npmjs.com/package/covergen">npm</a>
-    <a href="https://github.com/brianleach/covergen/blob/main/docs/DESIGN.md">Design notes</a>
-    <a href="https://github.com/brianleach/covergen/blob/main/docs/SUPPORT.md">Support matrix</a>
-    <a href="https://github.com/brianleach/covergen/blob/main/LICENSE">MIT license</a>
-  </p>
+<style>
+.hero{display:grid;grid-template-columns:minmax(0,1fr);gap:36px;padding:44px 0 36px;align-items:end}
+@media (min-width:920px){.hero{grid-template-columns:minmax(0,1fr) minmax(0,470px);gap:48px}}
+.mark{font:600 1rem/1 var(--mono);margin:0 0 26px;display:flex;align-items:center;gap:10px}
+.mark::before{content:"";width:16px;height:16px;background:repeating-linear-gradient(-45deg,var(--accent) 0 4px,var(--stripe) 4px 8px)}
+.thesis{font:900 clamp(2.9rem,7vw,4.9rem)/.93 var(--display);text-transform:uppercase;letter-spacing:.005em;margin:0 0 22px;max-width:11em;text-wrap:balance}
+.thesis mark{background:var(--accent);color:var(--on-accent);padding:0 .1em}
+.lede{font-size:1.1rem;max-width:34em}
+.links{display:flex;flex-wrap:wrap;gap:8px 18px;margin:20px 0 14px;font-weight:600}
+.status{font:400 .78rem/1.5 var(--mono);color:var(--muted);margin:0}
+.ledger{margin:0;background:var(--surface);border:1px solid var(--line);border-top:4px solid var(--ink);padding:16px 18px 14px}
+.ledger h2{font:600 .74rem/1.3 var(--mono);letter-spacing:.06em;margin:0 0 10px;color:var(--muted)}
+.row{display:grid;grid-template-columns:minmax(0,1fr) repeat(6,22px) minmax(8.6rem,auto);gap:4px 6px;align-items:center;padding:9px 0;border-top:1px solid var(--line)}
+.row.head{border-top:0;padding:0 0 6px;font:600 .72rem/1 var(--mono);color:var(--muted)}
+.row.head span{text-align:center}.row.head .who,.row.head .verdict{text-align:left;font-weight:400;color:var(--muted)}
+.who{font:600 .86rem/1.3 var(--mono);overflow-wrap:anywhere}
+.note{grid-column:1/-1;color:var(--muted);font-size:.84rem;line-height:1.35}
+.pip{width:22px;height:22px;border-radius:3px;display:grid;place-items:center;font:600 .78rem/1 var(--mono);animation:pip .36s cubic-bezier(.2,.8,.2,1) backwards;animation-delay:calc(var(--r,0)*.2s + var(--i,0)*.07s)}
+.pip.ok{background:var(--pass);color:var(--on-sem)}.pip.ok::before{content:"\2713"}
+.pip.no{background:var(--fail);color:var(--on-sem)}.pip.no::before{content:"\2715"}
+.pip.na{border:1px dashed var(--line)}
+.row>.pip:nth-child(3){--i:1}.row>.pip:nth-child(4){--i:2}.row>.pip:nth-child(5){--i:3}.row>.pip:nth-child(6){--i:4}.row>.pip:nth-child(7){--i:5}
+@keyframes pip{from{opacity:.12;transform:scale(.55)}}
+.verdict{font:600 .74rem/1.2 var(--mono);color:var(--fail);padding-left:6px}
+.verdict.in{font:900 1.05rem/1 var(--display);letter-spacing:.06em;color:var(--pass)}
+.ledger figcaption{border-top:1px solid var(--line);padding-top:10px;color:var(--muted);font-size:.82rem;line-height:1.45}
+@media (max-width:520px){.row{grid-template-columns:repeat(6,22px) minmax(0,1fr)}.who{grid-column:1/-1}.row.head .who{display:none}.verdict{text-align:right}.row.head .verdict{text-align:right}}
+.boom{height:14px;background:repeating-linear-gradient(-45deg,var(--accent) 0 16px,var(--stripe) 16px 32px);border-radius:2px}
+</style>
+<header class="hero">
+  <div>
+    <h1 class="mark">covergen</h1>
+    <p class="thesis">Generated tests have to <mark>catch a bug</mark> to get in.</p>
+    <p class="lede">Covergen points at a repo, finds the uncovered lines, asks a model for candidate tests, and runs each one through a gate. A candidate that cannot notice a deliberately broken line is discarded, however much coverage it adds. No model ever runs in CI. What survives is committed and reviewed like any other code.</p>
+    <nav class="links" aria-label="Project links">
+      <a href="https://github.com/brianleach/covergen">GitHub</a>
+      <a href="https://www.npmjs.com/package/covergen">npm</a>
+      <a href="https://github.com/brianleach/covergen/blob/main/docs/DESIGN.md">Design notes</a>
+      <a href="https://github.com/brianleach/covergen/blob/main/docs/DECISIONS.md">Decisions</a>
+      <a href="https://github.com/brianleach/covergen/blob/main/docs/SUPPORT.md">Support matrix</a>
+    </nav>
+    <p class="status">MIT licensed. Public since Sep 14, 2026. This page describes main as of Dec 9, 2026.</p>
+  </div>
+  <figure class="ledger">
+    <h2>ONE RUN, FIVE CANDIDATES, SIX CHECKS</h2>
+    <div class="row head"><span class="who">candidate</span><span>1</span><span>2</span><span>3</span><span>4</span><span>5</span><span>6</span><span class="verdict">verdict</span></div>
+    <div class="row" style="--r:0" role="group" aria-label="withRetry passed all six checks and was accepted">
+      <span class="who">withRetry</span><span class="pip ok"></span><span class="pip ok"></span><span class="pip ok"></span><span class="pip ok"></span><span class="pip ok"></span><span class="pip ok"></span><span class="verdict in">ACCEPTED</span>
+      <span class="note">5 lines newly covered, caught 4 of 5 planted bugs</span>
+    </div>
+    <div class="row" style="--r:1" role="group" aria-label="parseWindow passed all six checks and was accepted">
+      <span class="who">parseWindow</span><span class="pip ok"></span><span class="pip ok"></span><span class="pip ok"></span><span class="pip ok"></span><span class="pip ok"></span><span class="pip ok"></span><span class="verdict in">ACCEPTED</span>
+      <span class="note">4 lines newly covered, caught 3 of 4 planted bugs</span>
+    </div>
+    <div class="row" style="--r:2" role="group" aria-label="formatWindow failed check 6 and was rejected for weak assertions">
+      <span class="who">formatWindow</span><span class="pip ok"></span><span class="pip ok"></span><span class="pip ok"></span><span class="pip ok"></span><span class="pip ok"></span><span class="pip no"></span><span class="verdict">weak_assertions</span>
+      <span class="note">raised coverage, then kept passing with both planted bugs in place</span>
+    </div>
+    <div class="row" style="--r:3" role="group" aria-label="clampWindow failed check 4 and was rejected for no coverage gain">
+      <span class="who">clampWindow</span><span class="pip ok"></span><span class="pip ok"></span><span class="pip ok"></span><span class="pip no"></span><span class="pip na"></span><span class="pip na"></span><span class="verdict">no_coverage_gain</span>
+      <span class="note">passed, but covered no line the suite had not already reached</span>
+    </div>
+    <div class="row" style="--r:4" role="group" aria-label="nextRunAt failed check 3 and was rejected as flaky">
+      <span class="who">nextRunAt</span><span class="pip ok"></span><span class="pip ok"></span><span class="pip no"></span><span class="pip na"></span><span class="pip na"></span><span class="pip na"></span><span class="verdict">flaky</span>
+      <span class="note">passed 2 of 3 consecutive runs</span>
+    </div>
+    <figcaption>An illustrative run. Symbol names are synthetic. The six checks are numbered below.</figcaption>
+  </figure>
 </header>
+<div class="boom" aria-hidden="true"></div>
 
-<h2>The gate</h2>
-<p>A generated test is worth nothing if it only moves a percentage. Every candidate has to pass
-all five of these before it is written to a spec file:</p>
-<ol class="gates">
-  <li><b>It builds.</b><span>A candidate that does not compile or load is dropped before it costs a test run.</span></li>
-  <li><b>It passes k times in a row.</b><span>Default <code>gate.k</code> is 3 consecutive runs, so a test that only passes sometimes is rejected as flaky rather than merged.</span></li>
-  <li><b>It strictly raises line coverage.</b><span>Measured against a baseline of the repo's own suite. A candidate that covers nothing new is rejected, however good it looks.</span></li>
-  <li><b>It passes the repo's own checks.</b><span>Whatever the project already gates on, lint, type checks, or any other validate command, runs against the new test too.</span></li>
-  <li><b>It catches a planted bug.</b><span>Covergen breaks the lines the test just covered, one change at a time, and the test has to notice at least one of them. This is the gate that separates a real test from an assertion that passes whatever the code did.</span></li>
-</ol>
+<style>
+.gates{list-style:none;margin:0 0 18px;padding:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:0 36px;counter-reset:g}
+.gates li{counter-increment:g;display:grid;grid-template-columns:34px minmax(0,1fr);align-content:start;gap:2px 12px;padding:14px 0;border-top:1px solid var(--line)}
+.gates li::before{content:counter(g);font:900 1.9rem/1 var(--display);grid-row:span 2}
+.gates b{font-weight:700}
+.gates span{color:var(--muted);font-size:.94rem;line-height:1.5}
+</style>
+<section>
+  <h2>The six checks</h2>
+  <p>A generated test is worth nothing if it only moves a percentage. Each candidate goes through these in order, and the first failure ends it.</p>
+  <ol class="gates">
+    <li><b>It reads clean.</b><span>Nine rules run on the text before anything executes: no sleeps, no real network, no real clock, no skipped tests, no tautologies, no snapshot-only tests, nothing that assumes one operating system.</span></li>
+    <li><b>It builds.</b><span>A candidate that does not compile or load is dropped before it costs a test run.</span></li>
+    <li><b>It passes three times in a row.</b><span><code>gate.k</code> defaults to 3. Passing once but not k times is recorded as <code>flaky</code>, never merged.</span></li>
+    <li><b>It covers a line nothing covered, and loses none.</b><span>Gain is measured against the whole suite. Loss is measured against a run of the same spec file taken before the splice.</span></li>
+    <li><b>It passes the repo's own checks.</b><span>Whatever the project already gates on (typecheck, lint, any <code>validate</code> command) runs with the new test in place.</span></li>
+    <li><b>It catches a planted bug.</b><span>Covergen breaks the lines the test just covered, one small edit at a time, up to five. By default the test has to catch at least one, and 60% of those tried.</span></li>
+  </ol>
+  <p>A failed candidate gets up to three repair rounds in the same chat. After that its hash is frozen and it is never generated again, so a chronic non-improver costs tokens once. Each accepted test raises the bar for the next one in the run, so two tests for the same lines cannot both land.</p>
+</section>
 
-<h2>Install and first run</h2>
-<pre>npm i -g covergen
-covergen --help</pre>
-<p class="note">Node 22 or newer. Generation runs on a Claude subscription by default, so no API key
-is needed until you switch to <code>generator: api</code>.</p>
+<style>
+.modes{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));gap:16px;margin:22px 0 26px}
+.mode{background:var(--surface);border:1px solid var(--line);border-top:4px solid var(--ink);padding:16px 18px 6px;min-width:0}
+.mode h3{font:900 1.6rem/1 var(--display);text-transform:uppercase;letter-spacing:.03em;margin:0 0 10px}
+.mode pre{background:var(--bg);font-size:.78rem;padding:8px 10px;margin:0 0 12px}
+.mode dl{margin:0}
+.mode dt{font:600 .7rem/1.3 var(--mono);text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin-top:10px}
+.mode dd{margin:2px 0 10px;font-size:.93rem;line-height:1.5}
+.tag{font:600 .66rem/1 var(--mono);text-transform:uppercase;letter-spacing:.05em;background:var(--accent);color:var(--on-accent);padding:3px 5px;border-radius:2px;vertical-align:middle;white-space:nowrap}
+</style>
+<section>
+  <h2>One gate, three directions</h2>
+  <p>The first release only wrote unit tests. The same idea now points two more ways: at the tests a repo already has, and at the user flows of a running site.</p>
+  <div class="modes">
+    <article class="mode">
+      <h3>Generate</h3>
+      <pre>covergen sweep --repo api --pr</pre>
+      <dl>
+        <dt>Points at</dt><dd>Uncovered lines in your source, ranked by what a regression there would cost.</dd>
+        <dt>Evidence</dt><dd>The lcov your own test runner writes. Covergen instruments nothing itself.</dd>
+        <dt>Has to prove</dt><dd>The new test fails when a line it covers is broken.</dd>
+        <dt>Leaves behind</dt><dd>Spec files, and with <code>--pr</code> a draft pull request carrying the evidence.</dd>
+      </dl>
+    </article>
+    <article class="mode">
+      <h3>Audit <span class="tag">main</span></h3>
+      <pre>covergen audit --repo api</pre>
+      <dl>
+        <dt>Points at</dt><dd>Every test case already in the suite. No model is called.</dd>
+        <dt>Evidence</dt><dd>Each flagged case runs alone with coverage, then again with bugs planted on its lines.</dd>
+        <dt>Has to prove</dt><dd>Nothing, by default: it reports <code>keeps</code>, <code>weak_static</code>, <code>weak_dynamic</code> or <code>redundant</code> per case.</dd>
+        <dt>Leaves behind</dt><dd>A report. With <code>--pr</code>, a draft pull request proposing the cuts.</dd>
+      </dl>
+    </article>
+    <article class="mode">
+      <h3>Explore <span class="tag">main</span></h3>
+      <pre>covergen explore --repo web</pre>
+      <dl>
+        <dt>Points at</dt><dd>User flows on a live site that no Playwright spec covers.</dd>
+        <dt>Evidence</dt><dd>A read-only crawl of routes and their role-and-name elements, matched against the specs that exist.</dd>
+        <dt>Has to prove</dt><dd>The spec passes three times against the live target, and fails once its main action is commented out.</dd>
+        <dt>Leaves behind</dt><dd>New spec files. It never pushes, branches or opens a pull request itself.</dd>
+      </dl>
+    </article>
+  </div>
 
-<h3>Point it at a repo</h3>
-<p>Write a <code>covergen.yaml</code> next to the repos you want covered. One entry per repo:</p>
-<pre>generator: claude-code     # a Claude subscription, the default
+  <h3>What audit will not cut</h3>
+  <p>Two rules bound a removal and neither has an override. A case that catches even one planted bug is never proposed, whatever its coverage. A case that is the only coverage of any line is never proposed, whatever it asserts: the pull request lists it as a case to repair instead.</p>
+  <p>Before anything is cut, each proposed case runs alone again against every bug that can be planted on its lines. The full suite then runs with coverage before the cut and after it. Unless the second run passes and covers every line the first one did, compared as sets of lines, every file is put back and nothing is opened.</p>
+
+  <h3>How explore stays safe on a live site</h3>
+  <p>The crawl navigates, reads the rendered page and follows same-origin links. It never clicks, fills or submits, and the page ceiling has no unlimited setting. Writes are opt in per route, for a deployment you have marked disposable. The session is yours: you log in once by hand, save a Playwright storage state outside the repo, and the config names only the environment variable that holds its path. A spec containing anything shaped like an email, password, cookie or token is refused before it is written.</p>
+  <p>Flows are ranked so checkout outranks a busy settings page:</p>
+  <pre>value = (1 + 2*entry + 2*writes + 3*money + 2*auth) * sqrt(1 + elements)</pre>
+  <p class="small">Seven named refusals guard the end to end gate: <code>flaky</code>, <code>no_assertion</code>, <code>action_removable</code>, <code>mutation_not_allowed</code>, <code>credential_in_spec</code>, <code>off_site</code> and <code>duplicate_flow</code>. The action-removal check is the one that catches a spec which only proves the page loaded.</p>
+</section>
+
+<style>
+.pr{background:var(--surface);border:1px solid var(--line);padding:0 20px 18px;margin:18px 0 14px}
+.pr .bar{margin:0 -20px 16px;padding:8px 20px;border-bottom:1px solid var(--line);font:600 .74rem/1.3 var(--mono);letter-spacing:.06em;color:var(--muted);display:flex;flex-wrap:wrap;gap:6px 14px;justify-content:space-between;max-width:none}
+.pr .title{font-weight:700;font-size:1.05rem;margin:0 0 10px}
+.pr .headline{font-weight:700;border-left:6px solid var(--accent);padding-left:10px}
+.pr h4{font:700 .95rem/1.3 var(--body);margin:20px 0 8px}
+.pr ul{margin:0 0 8px;padding-left:20px}
+.pr li{margin-bottom:3px}
+.pr table{font-size:.84rem}
+.pr .foot{border-top:1px solid var(--line);padding-top:12px;margin:16px 0 0}
+</style>
+<section>
+  <h2>The pull request is the audit trail</h2>
+  <p>Every number in the body comes from a real gate run. The report opens with the planted-bug score, above the coverage numbers, and it lists the candidates that were turned away along with the exact bugs they let through. This is the same illustrative run as the ledger above.</p>
+  <div class="pr">
+    <p class="bar"><span>DRAFT PULL REQUEST</span><span>branch covergen/20261209-k4x2</span></p>
+    <p class="title">covergen: 2 tests accepted in node-api</p>
+    <p class="headline">Tests that catch regressions: caught 7 of 9 planted bugs (78%).</p>
+    <p>3 source files targeted, 5 candidates generated, 2 accepted in 412.6s.<br>Line coverage over the repo's sources: 61.4% before, 68.2% after.</p>
+    <h4>Accepted tests</h4>
+    <div class="tablewrap">
+    <table>
+      <thead><tr><th>Spec</th><th>Symbol</th><th>Lines newly covered</th><th>Before</th><th>After</th><th>Planted bugs caught</th><th>Assertions</th></tr></thead>
+      <tbody>
+        <tr><td><code>src/__tests__/retry.test.ts</code></td><td><code>withRetry</code></td><td>5 (22, 23, 24, 25, 26)</td><td>41.2%</td><td>76.5%</td><td>4/5</td><td>toBe, toThrow, toHaveBeenCalledTimes</td></tr>
+        <tr><td><code>src/__tests__/parse-window.test.ts</code></td><td><code>parseWindow</code></td><td>4 (14, 15, 16, 17)</td><td>52.0%</td><td>84.0%</td><td>3/4</td><td>toEqual, toThrow</td></tr>
+      </tbody>
+    </table>
+    </div>
+    <h4>Rejected candidates</h4>
+    <ul>
+      <li><b>weak assertions</b> (1): <code>formatWindow</code> in <code>src/__tests__/format-window.test.ts</code>
+        <ul>
+          <li>survived: line 48, comparison <code>&gt;=</code> replaced with <code>&gt;</code></li>
+          <li>survived: line 51, return value replaced with null</li>
+        </ul>
+      </li>
+      <li><b>no coverage gain</b> (1): <code>clampWindow</code> in <code>src/__tests__/clamp-window.test.ts</code></li>
+      <li><b>flaky</b> (1): <code>nextRunAt</code> in <code>src/__tests__/next-run-at.test.ts</code></li>
+    </ul>
+    <h4>Token usage</h4>
+    <p>input 184,320, output 12,905, cache read 921,600, cache write 24,110<br>billed to a Claude subscription (generator: claude-code), no dollar figure</p>
+    <p class="foot small">Every test in this PR was generated by a model and kept only because it passed the gate. No model runs in CI. Review these tests as you would any hand-written code: check that the assertions describe intended behavior and not just current behavior.</p>
+  </div>
+</section>
+
+<section>
+  <h2>What it aims at</h2>
+  <p>Coverage is the instrument, not the goal. The goal is a suite that fails when the code breaks, so covergen would rather add five tests that catch planted bugs than fifty that pad a percentage. Targets are ranked before any token is spent:</p>
+  <pre>score = sqrt(uncovered) * branchWeight * churnWeight * importWeight</pre>
+  <p>Size sits under a square root, so a small, branchy, frequently changed module that many files import outranks a large flat one. A schema or a constant table scores near zero however red it is. <code>covergen baseline --repo api --top 20</code> prints the ranking with its components, so the file at the top can be argued with.</p>
+</section>
+
+<style>
+.facts{list-style:none;margin:0 0 14px;padding:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:0 36px}
+.facts li{padding:12px 0;border-top:1px solid var(--line);font-size:.95rem;line-height:1.5}
+.facts b{display:block}
+</style>
+<section>
+  <h2>Running it while you sleep</h2>
+  <p>Generation is a local, human-started step or a local scheduled job. The unattended mode is built so the morning finds draft pull requests, not dirty checkouts.</p>
+  <pre>covergen sweep --all --limit 5 --max-minutes 240 --pr --report .covergen/logs/sweep.json</pre>
+  <ul class="facts">
+    <li><b>Two run-wide ceilings.</b>Wall clock (300 minutes by default) and tokens (off by default). When one is reached the candidate in flight finishes, the rest is skipped, and every report says so.</li>
+    <li><b>Draft PRs on a <code>covergen/</code> branch.</b>Only the spec files it wrote are committed. A dirty checkout is skipped before the run, and the default branch is never a push target.</li>
+    <li><b>Reviewable parts.</b>More than 600 lines of accepted spec becomes several PRs. They are not stacked, so any part can merge alone and in any order.</li>
+    <li><b>Proved on a known base.</b>The checkout is fast-forwarded first and the PR is cut from that commit. If the default branch moved during the run, the accepted specs are re-run on the newer commit and the body reports the result.</li>
+    <li><b>No file twice.</b>Files already covered by an open covergen PR are left off tonight's list, so two nights do not spend tokens on the same gap.</li>
+    <li><b>A killed run keeps its work.</b><code>covergen pr --from &lt;journal&gt;</code> opens the PR an interrupted run never opened, from its journal alone.</li>
+  </ul>
+</section>
+
+<section>
+  <h2>Which model writes the tests</h2>
+  <div class="tablewrap">
+  <table>
+    <thead><tr><th>Generator</th><th>Runs on</th><th>Billing</th><th>Notes</th></tr></thead>
+    <tbody>
+      <tr><td><code>claude-code</code></td><td><code>claude -p</code> on the machine's own Claude Code login</td><td>Claude subscription. Tokens reported, no dollar figure</td><td>The default. One candidate in flight at a time, with a per-sweep token guard</td></tr>
+      <tr><td><code>api</code></td><td>The Anthropic Messages API</td><td>Per token, on your key</td><td>The backup. A preflight failure never switches billing for you</td></tr>
+      <tr><td><code>openai-compatible</code> <span class="tag">main</span></td><td>A local chat endpoint, built against Ollama's</td><td>$0.00</td><td>Same prompt as the Claude backends. No prompt cache</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p>The subscription backend runs its child process with no tools, no MCP servers and no settings files, in an empty scratch directory, so a target repo's hooks and instructions never reach the generator.</p>
+  <p><code>covergen compare</code> runs the same files once per backend, every run a dry run, and reports candidates generated, built, passed and accepted for each. The bar for a local model was fixed before any was trained and is printed at the top of every report: an acceptance rate within 5 percentage points of the Claude path on the same targets, at zero API cost.</p>
+</section>
+
+<section>
+  <h2>Runners</h2>
+  <p>Covergen runs the repo's own test runner and reads the lcov that runner writes. Each row is backed by a committed fixture the test suite runs. <code>covergen preflight</code> is offline, answers in about a second, and says what a repo is missing before a token is spent.</p>
+  <div class="tablewrap">
+  <table>
+    <thead><tr><th>Runner</th><th>Language</th><th>Status</th><th>Known gap</th></tr></thead>
+    <tbody>
+      <tr><td><code>vitest</code></td><td>TypeScript, ESM</td><td>works</td><td>Monorepos supported. Component targets need a DOM environment installed</td></tr>
+      <tr><td><code>jest</code></td><td>JavaScript, CommonJS</td><td>works</td><td>Proven on plain CommonJS. A repo with a transform pipeline is untried</td></tr>
+      <tr><td><code>bun</code></td><td>TypeScript, ESM</td><td>works</td><td>No whole-project baseline: a source file no test loads is missing from the map, not reported at zero</td></tr>
+      <tr><td><code>node-test</code> <span class="tag">main</span></td><td>TypeScript on node:test via tsx</td><td>works</td><td>Needs Node 22. Same baseline gap as bun</td></tr>
+      <tr><td><code>pytest</code></td><td>Python</td><td>works</td><td>Coverage cannot be narrowed to one file, so a gate run measures the whole package</td></tr>
+      <tr><td><code>go</code></td><td>Go</td><td>works</td><td>Statement coverage projected onto lines. Tests are selected by package. The gate runs under <code>-race</code></td></tr>
+      <tr><td><code>cargo</code></td><td>Rust</td><td>works</td><td>Tests are selected by crate, and <code>#[cfg(test)]</code> lines are stripped from the lcov to keep the gate honest</td></tr>
+      <tr><td><code>rspec</code></td><td>Ruby</td><td>works</td><td>Needs the SimpleCov opt-in that <code>preflight</code> prints. Its fixture is skipped on a machine without an installed bundle</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p class="small">Java and Kotlin, C#, PHP and Elixir are not supported yet. For each, the coverage data is not the problem: what is missing is a runner adapter of about a hundred lines plus an idiom pack so generated tests match the ecosystem's conventions.</p>
+</section>
+
+<section>
+  <h2>Measured so far</h2>
+  <p>Dry runs on Sep 2, 2026 against six private repos, one to four target files each. Repo names are generic. The stack and the measured change are the parts that matter. Every accepted test was re-run by hand and passed its repo's typecheck and lint.</p>
+  <div class="tablewrap">
+  <table>
+    <thead><tr><th>Repo</th><th>Runner</th><th>Example target</th><th>File coverage before</th><th>After</th></tr></thead>
+    <tbody>
+      <tr><td>mobile-app</td><td>Jest</td><td>a map screen</td><td>0%</td><td>100%</td></tr>
+      <tr><td>node-api</td><td>Vitest</td><td>an admin list component, new spec file</td><td>17.2%</td><td>100%</td></tr>
+      <tr><td>react-app</td><td>bun test</td><td>a payment-availability helper, one typecheck repair round</td><td>50.0%</td><td>93.8%</td></tr>
+      <tr><td>next-app</td><td>Vitest</td><td>a prompt-building module, four accepted candidates</td><td>87.0%</td><td>97.4%</td></tr>
+      <tr><td>rails-monolith</td><td>RSpec</td><td>an order state-change service</td><td>91.7%</td><td>100%</td></tr>
+      <tr><td>rails-api</td><td>RSpec</td><td>a service object's API client method</td><td>94.4%</td><td>100%</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p>One real run the next day, <code>sweep --repo rails-api --limit 10</code>: 10 files targeted, 5 candidates generated, 5 accepted, 556 seconds including a cached whole-suite baseline. It wrote three new specs and extended a fourth, each taking its source file to 100%.</p>
+  <p class="small">The runners added since then (pytest, go, cargo, node-test) are covered by committed fixtures, not yet by a run against a real repository. Audit and explore have no published real-repo numbers yet.</p>
+</section>
+
+<section>
+  <h2>Install</h2>
+  <pre>npm i -g covergen          # 0.1.0, published Sep 14, 2026. Node 22 or newer
+covergen preflight --repo &lt;name&gt;</pre>
+  <p>The npm release carries the unit gate, <code>run</code>, <code>sweep</code>, draft PRs and seven runners. Everything tagged <span class="tag">main</span> on this page landed after it and runs from a checkout for now:</p>
+  <pre>git clone https://github.com/brianleach/covergen &amp;&amp; cd covergen
+npm install
+npm run dev -- preflight --repo covergen --config covergen.covergen.example.yaml
+npm run dev -- audit     --repo covergen --config covergen.covergen.example.yaml
+npm run demo:explore       # no key, no model, no live site; needs a Chromium for Playwright</pre>
+  <p class="small">The bundled config points covergen at its own source, so <code>preflight</code>, <code>baseline</code> and <code>audit</code> work before you have any credentials. Generation runs on a Claude subscription by default, so an API key is needed only with <code>generator: api</code>.</p>
+  <h3>Point it at your own repo</h3>
+  <pre>generator: claude-code     # a Claude subscription, the default
 gate:
   k: 3                     # consecutive passing runs required
 mutation:
@@ -184,99 +338,46 @@ repos:
   - name: node-api
     root: ../node-api
     runner: vitest
-    sources: ["src/**/*.ts"]</pre>
+    sources: ["src/**/*.ts"]
+    validate: [["npm", "run", "typecheck"]]</pre>
+</section>
 
-<h3>Check the ground before spending a token</h3>
-<pre>covergen preflight --repo node-api</pre>
-<p class="note"><code>preflight</code> is offline and answers in about a second: it says whether the
-repo can produce lcov at all, and what is missing when it cannot. Then
-<code>covergen sweep --repo node-api --pr</code> generates, gates, and opens a draft pull request
-with whatever survived.</p>
-
-<h2>What a generated pull request looks like</h2>
-<p>Every number in the body comes from a real gate run, so the pull request is the audit trail a
-reviewer reads before approving. Rejected candidates are listed too, with the bugs they let
-through. Example, file names synthetic:</p>
-
-<div class="pr">
-  <p class="prtitle">covergen: 2 tests accepted in node-api</p>
-  <p class="headline">Tests that catch regressions: caught 7 of 9 planted bugs (78%).</p>
-  <p>3 source files targeted, 5 candidates generated, 2 accepted in 412.6s.<br>
-  Line coverage over the repo's sources: 61.4% before, 68.2% after.</p>
-
-  <h4>Accepted tests</h4>
-  <div class="tablewrap">
-  <table>
-    <thead><tr><th>Spec</th><th>Symbol</th><th>Lines newly covered</th><th>Before</th><th>After</th><th>Planted bugs caught</th><th>Assertions</th></tr></thead>
-    <tbody>
-      <tr><td><code>src/__tests__/retry.test.ts</code></td><td><code>withRetry</code></td><td>5 (22, 23, 24, 25, 26)</td><td>41.2%</td><td>76.5%</td><td>4/5</td><td>toBe, toThrow, toHaveBeenCalledTimes</td></tr>
-      <tr><td><code>src/__tests__/parse-window.test.ts</code></td><td><code>parseWindow</code></td><td>4 (14, 15, 16, 17)</td><td>52.0%</td><td>84.0%</td><td>3/4</td><td>toEqual, toThrow</td></tr>
-    </tbody>
-  </table>
-  </div>
-
-  <h4>Rejected candidates</h4>
-  <ul>
-    <li><b>weak assertions</b> (2)
-      <ul>
-        <li><code>formatWindow</code> in <code>src/__tests__/format-window.test.ts</code>
-          <ul>
-            <li>survived: line 48, comparison <code>&gt;=</code> replaced with <code>&gt;</code></li>
-            <li>survived: line 51, return value replaced with null</li>
-          </ul>
-        </li>
-      </ul>
-    </li>
-    <li><b>no coverage gain</b> (1)
-      <ul><li><code>clampWindow</code> in <code>src/__tests__/clamp-window.test.ts</code></li></ul>
-    </li>
+<section>
+  <h2>What the gate does not prove</h2>
+  <p>The gate proves a test runs the code and notices when it breaks. It does not prove the test describes the behavior you want. A test that pins a bug will block the fix, so the last check is a person:</p>
+  <ul class="facts">
+    <li><b>Read the assertions.</b>They should pin intended behavior, not whatever the code does today.</li>
+    <li><b>Check what is mocked.</b>Mocks should stand in for collaborators, not for the thing under test.</li>
+    <li><b>Read the planted-bugs column.</b>1 of 5 caught is a weaker signal than 5 of 5.</li>
   </ul>
+</section>
 
-  <h4>Token usage</h4>
-  <p>input 184,320, output 12,905, cache read 921,600, cache write 24,110<br>
-  billed to a Claude subscription (generator: claude-code), no dollar figure</p>
-
-  <hr>
-  <p class="note">Every test in this PR was generated by a model and kept only because it built,
-  passed the gate repeatedly, and strictly raised line coverage. No model runs in CI. Review these
-  tests exactly as you would any hand-written code: check that the assertions describe intended
-  behavior and not just current behavior.</p>
-</div>
-
-<h2>Runners</h2>
-<p>Covergen never instruments anything itself. It runs the repo's own test runner and reads the
-lcov that runner writes. Each row below is backed by a committed fixture the test suite runs, or
-by a read-only dry run against a real repository. The full evidence, including what each repo has
-to install first, is in the <a href="https://github.com/brianleach/covergen/blob/main/docs/SUPPORT.md">support matrix</a>.</p>
-<div class="tablewrap">
-<table>
-  <thead><tr><th>Runner</th><th>Language</th><th>Status</th><th>Known gap</th></tr></thead>
-  <tbody>
-    <tr><td><code>vitest</code></td><td>TypeScript, ESM</td><td>works</td><td>Monorepos supported. Component targets need a DOM environment installed</td></tr>
-    <tr><td><code>jest</code></td><td>JavaScript, CommonJS</td><td>works</td><td>Proven on plain CommonJS; a repo with a transform pipeline is untried</td></tr>
-    <tr><td><code>bun</code></td><td>TypeScript, ESM</td><td>works</td><td>No whole-project baseline: a source file no test loads is missing from the map rather than reported at zero</td></tr>
-    <tr><td><code>pytest</code></td><td>Python</td><td>works</td><td>Coverage cannot be narrowed to one file, so a gate run measures the whole package</td></tr>
-    <tr><td><code>go</code></td><td>Go</td><td>works</td><td>Statement coverage projected onto lines; tests are selected by package</td></tr>
-    <tr><td><code>cargo</code></td><td>Rust</td><td>works</td><td>Tests are selected by crate, and <code>#[cfg(test)]</code> lines are stripped from the lcov to keep the gate honest</td></tr>
-    <tr><td><code>rspec</code></td><td>Ruby</td><td>unproven in this environment</td><td>Needs the SimpleCov opt-in that <code>preflight</code> prints; the fixture is skipped on a machine without a bundle</td></tr>
-  </tbody>
-</table>
-</div>
-<p class="note">Java, C#, PHP, Elixir and <code>node:test</code> are not supported yet. For each of
-them the coverage data is not the problem: what is missing is a runner adapter of about a hundred
-lines plus an idiom pack so generated tests match the ecosystem's conventions.</p>
-
-<h2>Read more</h2>
-<ul>
-  <li><a href="https://github.com/brianleach/covergen">Source on GitHub</a></li>
-  <li><a href="https://www.npmjs.com/package/covergen">Covergen on npm</a></li>
-  <li><a href="https://github.com/brianleach/covergen/blob/main/docs/DESIGN.md">Design notes</a>, how the pipeline and the gate are put together</li>
-  <li><a href="https://github.com/brianleach/covergen/blob/main/docs/SUPPORT.md">Support matrix</a>, what runs where and the evidence behind each claim</li>
-  <li><a href="https://github.com/brianleach/covergen/blob/main/LICENSE">LICENSE</a></li>
-</ul>
+<style>
+.log{list-style:none;margin:0;padding:0}
+.log li{display:grid;grid-template-columns:7.2rem minmax(0,1fr);gap:4px 16px;padding:11px 0;border-top:1px solid var(--line);font-size:.95rem;line-height:1.5}
+.log time{font:600 .78rem/1.9 var(--mono);color:var(--muted)}
+.log .prs{font:400 .78rem/1.5 var(--mono);color:var(--muted)}
+.log .prs a{color:var(--muted)}.log .prs a:hover{color:var(--on-accent)}
+@media (max-width:520px){.log li{grid-template-columns:minmax(0,1fr)}}
+footer{margin-top:72px;padding-top:18px;border-top:4px solid var(--ink);color:var(--muted);font-size:.9rem}
+footer p{max-width:none}
+</style>
+<section>
+  <h2>Since the first release</h2>
+  <ol class="log">
+    <li><time datetime="2026-09-14">Sep 14</time><div>Initial public release: the gate, <code>run</code>, <code>sweep</code>, seven runners, npm 0.1.0.</div></li>
+    <li><time datetime="2026-09-15">Sep 14 to 16</time><div>Oversized sweeps split into part PRs. Sweeps run on a fresh base and cut the PR from that commit. Files with an open covergen PR are left alone. The Go gate runs under <code>-race</code>, and tests that assume one operating system are rejected. <span class="prs"><a href="https://github.com/brianleach/covergen/pull/2">#2</a> <a href="https://github.com/brianleach/covergen/pull/3">#3</a> <a href="https://github.com/brianleach/covergen/pull/4">#4</a> <a href="https://github.com/brianleach/covergen/pull/5">#5</a></span></div></li>
+    <li><time datetime="2026-09-19">Sep 17 to 19</time><div>Explore mode starts as a design, a spec scanner and a read-only crawl. Audit arrives: runners can select a single test case, existing tests are judged, and the ones that catch nothing can be proposed for removal. <span class="prs"><a href="https://github.com/brianleach/covergen/pull/7">#7</a> <a href="https://github.com/brianleach/covergen/pull/8">#8</a> <a href="https://github.com/brianleach/covergen/pull/10">#10</a> <a href="https://github.com/brianleach/covergen/pull/11">#11</a> <a href="https://github.com/brianleach/covergen/pull/12">#12</a></span></div></li>
+    <li><time datetime="2026-09-25">Sep 21 to 25</time><div>A killed run's PR can be opened from its journal. Coverage is reported over the files a repo declares as sources. Python unittest targets, narrower bun coverage, the node-test runner, and re-running accepted specs when the base moved. <span class="prs"><a href="https://github.com/brianleach/covergen/pull/13">#13</a> <a href="https://github.com/brianleach/covergen/pull/15">#15</a> <a href="https://github.com/brianleach/covergen/pull/17">#17</a> <a href="https://github.com/brianleach/covergen/pull/18">#18</a> <a href="https://github.com/brianleach/covergen/pull/19">#19</a> <a href="https://github.com/brianleach/covergen/pull/20">#20</a></span></div></li>
+    <li><time datetime="2026-10-12">Oct 11 to 12</time><div>A training corpus builder for Vitest test and source pairs, a local generator backend for OpenAI-compatible endpoints, and <code>compare</code>. <span class="prs"><a href="https://github.com/brianleach/covergen/pull/22">#22</a> <a href="https://github.com/brianleach/covergen/pull/23">#23</a> <a href="https://github.com/brianleach/covergen/pull/24">#24</a></span></div></li>
+    <li><time datetime="2026-12-01">Nov 25 to Dec 1</time><div>Explore generates: accessible names, seeded routes and a session check, flow prompts, the end to end gate with its action-removal check, a shared repair loop, journals with the flow map, and a demo that needs no key. <span class="prs"><a href="https://github.com/brianleach/covergen/pull/32">#32</a> <a href="https://github.com/brianleach/covergen/pull/33">#33</a> <a href="https://github.com/brianleach/covergen/pull/34">#34</a> <a href="https://github.com/brianleach/covergen/pull/35">#35</a> <a href="https://github.com/brianleach/covergen/pull/36">#36</a> <a href="https://github.com/brianleach/covergen/pull/37">#37</a> <a href="https://github.com/brianleach/covergen/pull/38">#38</a> <a href="https://github.com/brianleach/covergen/pull/40">#40</a></span></div></li>
+    <li><time datetime="2026-12-09">Dec 9</time><div>Audit records the evidence behind each verdict and proves a removal by line sets and a kill re-check. <span class="prs"><a href="https://github.com/brianleach/covergen/pull/41">#41</a></span></div></li>
+  </ol>
+</section>
 
 <footer>
-  MIT licensed. Brian Leach.
+  <p>MIT licensed. Built by <a href="https://github.com/brianleach">Brian Leach</a>. Source at <a href="https://github.com/brianleach/covergen">github.com/brianleach/covergen</a>.</p>
+  <p>The design follows published work on Meta's TestGen-LLM (<a href="https://arxiv.org/abs/2402.09171">arXiv:2402.09171</a>), CoverUp (<a href="https://arxiv.org/abs/2403.16218">arXiv:2403.16218</a>) and Uber's AutoCover (ICSE-SEIP 2026).</p>
 </footer>
 
 </div>
