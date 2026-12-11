@@ -84,7 +84,7 @@ covergen sweep     (--repo <name> | --all) [--pr] [--changed-since <ref>] [--lim
 covergen preflight --repo <name> [--deep]
 covergen baseline  --repo <name> [--top <n>] [--scope <sources|all>]
 covergen audit     --repo <name> [--limit <n>] [--report <path>] [--deep] [--pr]
-                   [--min-savings-ms <n>]
+                   [--min-savings-ms <n>] [--fix] [--max-fixes <n>] [--resume <journal>]
 covergen pr        --from <journal> [--pr-max-lines <n>]
 covergen explore   --repo <name> [--dry-run] [--limit <n>] [--max-pages <n>] [--show-prompt]
 covergen compare   --repo <name> --file <rel...> [--generators <list>] [--seed <n>] [--out <path>] [--fast]
@@ -188,7 +188,8 @@ the `sweep` stdout summary and the JSON report's `repos[].coverage` all carry.
 `audit` points the same gate at the tests the repo already has. On its own it
 writes a report and changes nothing: no test is edited or deleted, no PR is
 opened, and no model is called. `--pr` is the go-ahead that turns the report into
-a deletion proposal, the same rule `sweep --pr` follows.
+a deletion proposal, the same rule `sweep --pr` follows. `--fix` is the one mode
+that edits the checkout and the one that calls a model (see below).
 
 | Flag | Meaning |
 |---|---|
@@ -198,6 +199,9 @@ a deletion proposal, the same rule `sweep --pr` follows.
 | `--deep` | Plant bugs against every case, not only the ones the static pass flagged |
 | `--pr` | Cut the cases that catch nothing and cover nothing unique, and open a draft PR proposing it |
 | `--min-savings-ms <n>` | Leave a case alone unless cutting it gives back at least this many ms per run |
+| `--fix` | Rewrite the weak cases and remove the redundant ones in the checkout. Calls the generator backend; opens no PR. Not combinable with `--pr` |
+| `--max-fixes <n>` | With `--fix`, rewrite at most this many cases per run (default 10), counted across a resume |
+| `--resume <journal>` | Finish an `--fix` run a signal or a crash stopped, from its journal, without auditing again. Implies `--fix` |
 
 The unit of judgment is the test case (an `it`/`test` block, a Go `TestXxx`, a
 pytest function), not the file; file totals are derived from it. vitest, jest,
@@ -262,6 +266,32 @@ and nothing is opened. The draft PR carries the evidence per case: the verdict,
 the planted bugs it did not catch in the audit and on the re-check, the lines
 nothing else covers (always zero), and the seconds each full run gets back. A
 human reviews it like any other code change.
+
+`--fix` acts on the report in the working tree, in report order. A weak case
+that is not removable, the "repair these instead" cases included, is rewritten
+when the report carries its evidence and its block can be bounded: Claude writes
+a replacement under the same name, and the rewrite gate keeps it only if it
+passes k times, keeps its spec file passing, covers every line the original
+covered, still catches every planted bug the original caught and catches
+strictly more. An accepted rewrite is written in place; a refused one leaves the
+file as it was. After the rewrites, the removable cases go through the same
+re-check, cut and suite comparison as `--pr`, on the tree the rewrites left, and
+a cut that is not proven is put back. Nothing is branched, pushed or opened: the
+PR is a separate, explicit step, `covergen pr --from <journal>`.
+
+What it spends: plain `audit` and `--pr` call no model. `--fix` calls the
+generator backend once per rewrite plus up to `gate.max_repair_rounds` repairs,
+at most `--max-fixes` rewrites per run, under the run-wide ceilings
+`sweep.max_tokens_per_run` and `sweep.max_minutes`, checked between cases. A
+ceiling stops it cleanly, with the rewrites so far on disk and the removals
+skipped. The journal at `<state dir>/runs/<id>.json` is rewritten after every
+decision and names the JSON report the run decided from (written next to it as
+`<id>.audit.json`). On SIGINT or SIGTERM the spec and sources in flight are put
+back, the rewrites already written stay, and the command prints the
+`--resume` line; a resume refuses a journal whose specs changed since the run
+wrote them. `--fix` exits `0` when it rewrote or removed at least one case, `2`
+when it made no change, `130` on a signal, and `1` on dirty specs or a refused
+resume.
 
 Exit codes: `0` at least one test was accepted, `2` nothing was accepted (a
 normal outcome, not an error), `1` something broke, `130` a signal stopped the run

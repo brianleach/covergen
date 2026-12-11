@@ -14,7 +14,8 @@ import { dirname, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Command } from "commander";
 import { EXIT_ABORTED } from "./abort.js";
-import { auditMarkdown, runAudit, writeAudit, writeAuditJson } from "./audit.js";
+import { auditMarkdown, runAudit, writeAudit, writeAuditJson, type AuditReport } from "./audit.js";
+import { AuditFixRefused, auditFixLines, fixesMade, runAuditFix, type AuditFixSummary } from "./audit-fix.js";
 import { claudeExec, preflightClaudeCode } from "./claude-code.js";
 import { compareReport, gitTreeState, runComparison } from "./compare.js";
 import { findRepo, generatorBackend, loadConfig, stateDirFor, type Config } from "./config.js";
@@ -44,6 +45,7 @@ export const EXIT_NONE_ACCEPTED = 2;
 const DEFAULT_CONFIG = "./covergen.yaml";
 const DEFAULT_SWEEP_LIMIT = 10;
 const MAX_EXPLORE_SPECS = 20;
+const DEFAULT_MAX_FIXES = 10;
 
 interface GlobalOpts {
   config: string;
@@ -159,6 +161,102 @@ export function exploreOutput(summary: ExploreSummary): string {
 export function exploreExitCode(summary: ExploreSummary): number {
   if (summary.aborted) return EXIT_ABORTED;
   return summary.written.length > 0 ? EXIT_OK : EXIT_NONE_ACCEPTED;
+}
+
+export interface AuditOpts {
+  repo: string;
+  limit: string;
+  report?: string;
+  deep: boolean;
+  pr: boolean;
+  minSavingsMs: string;
+  fix?: boolean;
+  maxFixes?: string;
+  resume?: string;
+}
+
+/**
+ * `covergen audit`. Plain and --pr are as they always were; --fix (or --resume)
+ * is the only mode that edits the checkout or calls a model.
+ */
+export async function auditCommand(args: {
+  config: Config;
+  repo: RepoConfig;
+  log: Logger;
+  apiKey?: string;
+  opts: AuditOpts;
+  audit?: typeof runAudit;
+  removal?: typeof runRemoval;
+  fix?: typeof runAuditFix;
+  out?: (text: string) => void;
+  err?: (text: string) => void;
+}): Promise<number> {
+  const { config, repo, log, opts } = args;
+  const out = args.out ?? ((text: string) => process.stdout.write(text));
+  const err = args.err ?? ((text: string) => process.stderr.write(text));
+  const fixing = opts.fix === true || opts.resume !== undefined;
+  if (fixing && opts.pr) {
+    err("--fix does not open a PR: run it, then open the PR with covergen pr --from <journal>.\n");
+    return EXIT_ERROR;
+  }
+  const maxFixes = parseCeiling(opts.maxFixes, "--max-fixes", DEFAULT_MAX_FIXES);
+
+  let report: AuditReport | undefined;
+  if (opts.resume === undefined) {
+    const parsed = Number.parseInt(opts.limit, 10);
+    report = await (args.audit ?? runAudit)({
+      config,
+      repo,
+      log,
+      deep: opts.deep,
+      limit: Number.isFinite(parsed) && parsed > 0 ? parsed : 0,
+      limits: createLimits({ maxMinutes: config.sweep.max_minutes }),
+    });
+    const markdown = auditMarkdown(report);
+    const path = await writeAudit(config, repo, markdown);
+    if (opts.report) await writeAuditJson(opts.report, report);
+    out(markdown);
+    out(`\nWritten to ${path}\n`);
+  }
+
+  if (fixing) {
+    let summary: AuditFixSummary;
+    try {
+      summary = await (args.fix ?? runAuditFix)({
+        config,
+        repo,
+        log,
+        report,
+        apiKey: args.apiKey,
+        limits: createLimits({ maxTokens: config.sweep.max_tokens_per_run, maxMinutes: config.sweep.max_minutes }),
+        maxFixes,
+        resume: opts.resume === undefined ? undefined : resolve(opts.resume),
+      });
+    } catch (e) {
+      if (!(e instanceof AuditFixRefused)) throw e;
+      err(`${e.message}\n`);
+      return EXIT_ERROR;
+    }
+    out(auditFixLines(summary));
+    if (summary.aborted) {
+      const written = summary.rewritten.filter((e) => e.status === "accepted").length;
+      out(resumeNote(written, summary.journal, summary.aborted));
+      out(`Finish the run with: covergen audit --repo ${repo.name} --resume ${summary.journal}\n`);
+      return EXIT_ABORTED;
+    }
+    return fixesMade(summary) > 0 ? EXIT_OK : EXIT_NONE_ACCEPTED;
+  }
+
+  if (opts.pr && report) {
+    const savings = Number.parseInt(opts.minSavingsMs, 10);
+    const outcome = await (args.removal ?? runRemoval)({ config, repo, log, report, minSavingsMs: Number.isFinite(savings) && savings > 0 ? savings : 0 });
+    const said = outcome.status === "opened" ? outcome.urls.join(", ") : (outcome.reason ?? outcome.status);
+    out(`Removal PR: ${said}\n`);
+    for (const k of outcome.kept) out(`${k.reason}: ${k.candidate.spec}:${k.candidate.line} ${k.candidate.case}\n`);
+  }
+  // Nothing flagged is the good outcome and still not a finding, so it takes
+  // the same exit code an empty run does.
+  return report && report.totals.cases > report.totals.keeps ? EXIT_OK : EXIT_NONE_ACCEPTED;
 }
 
 export async function exploreCommand(args: {
@@ -446,33 +544,12 @@ export function buildProgram(): Command {
     .option("--deep", "plant bugs against every case, not only the ones the static pass flagged", false)
     .option("--pr", "open a draft PR proposing the removal of the cases that catch nothing and cover nothing unique", false)
     .option("--min-savings-ms <n>", "leave a case alone unless cutting it gives back at least this many ms per run", "0")
-    .action(async (opts: { repo: string; limit: string; report?: string; deep: boolean; pr: boolean; minSavingsMs: string }) => {
-      const { config, log } = context(program);
-      const repo = findRepo(config, opts.repo);
-      const parsed = Number.parseInt(opts.limit, 10);
-      const report = await runAudit({
-        config,
-        repo,
-        log,
-        deep: opts.deep,
-        limit: Number.isFinite(parsed) && parsed > 0 ? parsed : 0,
-        limits: createLimits({ maxMinutes: config.sweep.max_minutes }),
-      });
-      const markdown = auditMarkdown(report);
-      const path = await writeAudit(config, repo, markdown);
-      if (opts.report) await writeAuditJson(opts.report, report);
-      process.stdout.write(markdown);
-      process.stdout.write(`\nWritten to ${path}\n`);
-      if (opts.pr) {
-        const savings = Number.parseInt(opts.minSavingsMs, 10);
-        const outcome = await runRemoval({ config, repo, log, report, minSavingsMs: Number.isFinite(savings) && savings > 0 ? savings : 0 });
-        const said = outcome.status === "opened" ? outcome.urls.join(", ") : (outcome.reason ?? outcome.status);
-        process.stdout.write(`Removal PR: ${said}\n`);
-        for (const k of outcome.kept) process.stdout.write(`${k.reason}: ${k.candidate.spec}:${k.candidate.line} ${k.candidate.case}\n`);
-      }
-      // Nothing flagged is the good outcome and still not a finding, so it takes
-      // the same exit code an empty run does.
-      process.exitCode = report.totals.cases > report.totals.keeps ? EXIT_OK : EXIT_NONE_ACCEPTED;
+    .option("--fix", "rewrite the weak cases and remove the redundant ones in the checkout; calls the generator backend, opens no PR", false)
+    .option("--max-fixes <n>", "with --fix, rewrite at most this many cases per run", String(DEFAULT_MAX_FIXES))
+    .option("--resume <journal>", "finish an audit --fix run from its journal, without auditing again (implies --fix)")
+    .action(async (opts: AuditOpts) => {
+      const { config, log, apiKey } = context(program);
+      process.exitCode = await auditCommand({ config, repo: findRepo(config, opts.repo), log, apiKey, opts });
     });
 
   program

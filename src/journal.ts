@@ -98,6 +98,33 @@ export interface RemovalEntry {
   coverage?: "superset";
 }
 
+/**
+ * One weak case `audit --fix` tried to rewrite, with the audit's evidence before
+ * and the gate's after. `line` is where the case opened in the file as it stood
+ * when the rewrite ran, which an earlier rewrite in the same file may have moved.
+ */
+export interface RewriteEntry {
+  /** Spec path relative to repo.cwd. */
+  spec: string;
+  case: string;
+  line: number;
+  flagsBefore: string[];
+  reasonBefore?: string;
+  /** accepted, frozen, or the gate verdict that stopped it without repair. */
+  status: string;
+  attempts: number;
+  caughtBefore: number;
+  plantedBefore: number;
+  caughtAfter?: number;
+  plantedAfter?: number;
+  survivorsAfter?: number;
+  coveredBefore: number;
+  coveredAfter?: number;
+  /** Runs in a row the accepted rewrite passed alone, the gate's k. */
+  passes?: number;
+  reason?: string;
+}
+
 export interface RunJournal {
   version: number;
   id: string;
@@ -119,7 +146,16 @@ export interface RunJournal {
   /** Total tokens charged so far, across generator and repairer. */
   tokens: number;
   /** Absent means unit, which is every journal written before explore had one. */
-  kind?: "unit" | "explore";
+  kind?: "unit" | "explore" | "audit";
+  /** Audit only: the JSON audit report the run decided from, under the state directory. */
+  auditReport?: string;
+  /** Audit only: every weak case the run decided, in the order it decided them. */
+  rewritten?: RewriteEntry[];
+  /**
+   * Audit only: each spec the run changed, hashed as the run left it, or null
+   * for a file the cut deleted. What `--resume` checks for drift.
+   */
+  specHashes?: Record<string, string | null>;
   /** Explore only: every route crawled, ranked, capped at max_pages. */
   flowMap?: FlowMapEntry[];
   /** Explore only: flows the gate refused, after repair. */
@@ -205,6 +241,22 @@ export async function driftedSpecs(cwd: string, journal: RunJournal): Promise<st
     const now = await specFileHash(cwd, spec);
     if (now === undefined) out.push(`${spec} is gone from the checkout`);
     else if (entry.specHash && now !== entry.specHash) out.push(`${spec} has changed since the run wrote it`);
+  }
+  return out;
+}
+
+/**
+ * Why each spec an audit journal changed can no longer be trusted, empty when
+ * they all can. A spec the run deleted has to still be gone.
+ */
+export async function driftedAuditSpecs(cwd: string, journal: RunJournal): Promise<string[]> {
+  const out: string[] = [];
+  for (const [spec, hash] of Object.entries(journal.specHashes ?? {})) {
+    const now = await specFileHash(cwd, spec);
+    if (hash === null) {
+      if (now !== undefined) out.push(`${spec} is back in the checkout since the run deleted it`);
+    } else if (now === undefined) out.push(`${spec} is gone from the checkout`);
+    else if (now !== hash) out.push(`${spec} has changed since the run wrote it`);
   }
   return out;
 }

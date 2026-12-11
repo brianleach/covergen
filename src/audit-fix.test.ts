@@ -1,0 +1,534 @@
+/**
+ * audit --fix end to end on a temp copy of the audit fixture, with no model, no
+ * toolchain, no git and no gh. A scripted generator returns canned rewrites in
+ * order, a stub runner lists cases with the real case lister and decides each
+ * run by which rewrite sits in the spec file at that moment (running the
+ * fixture's source as it stands, a planted bug included, against that
+ * rewrite's assertions), a fake command executor stands in for git, and a fake
+ * signal source delivers the abort. What is real is the plan, the rewrite gate,
+ * the repair loop, the writes, the removal proof, the journal and every restore.
+ */
+
+import { cp, mkdir, mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { describe, expect, it } from "vitest";
+import { watchForAbort, type SignalSource } from "./abort.js";
+import type { AuditReport, AuditedCase } from "./audit.js";
+import { AuditFixRefused, auditFixLines, planFixes, runAuditFix, type AuditFixSummary } from "./audit-fix.js";
+import { auditCommand, EXIT_ERROR, EXIT_NONE_ACCEPTED, EXIT_OK, type AuditOpts } from "./cli.js";
+import { auditMarkdown } from "./audit.js";
+import { loadConfig, stateDirFor, type Config } from "./config.js";
+import type { GitExecResult } from "./git.js";
+import { journalPath, newJournal, readJournal, writeJournal, type RunJournal } from "./journal.js";
+import { createLimits } from "./limits.js";
+import { createLogger } from "./logger.js";
+import type { CmdExec } from "./pr.js";
+import type { RemovalOutcome } from "./removal.js";
+import { casesIn, jsCases } from "./runners/cases.js";
+import type { PromptBlocks, PromptMessage, RepoConfig, RunResult, Runner } from "./types.js";
+
+const log = createLogger({ level: "silent" });
+const FIXTURES = resolve(import.meta.dirname, "..", "fixtures");
+const baseConfig = loadConfig(join(FIXTURES, "covergen.fixtures.yaml"));
+const SPEC = "src/rates.test.ts";
+const SOURCE = "src/rates.ts";
+const HIGH = "handles a high amount";
+const EXPORTS = "exports the rate helpers";
+const REDUNDANT = "leaves its arguments alone";
+
+const one = (over: Partial<AuditedCase>): AuditedCase => ({
+  spec: SPEC,
+  case: "adds the rate and rounds",
+  line: 13,
+  verdict: "keeps",
+  flags: [],
+  caught: 0,
+  planted: 0,
+  coveredLines: 0,
+  uniqueLines: 0,
+  durationMs: 0,
+  ...over,
+});
+
+/** The four cases of fixtures/audit-vitest with the evidence brief 54's audit records. */
+const keeps = one({ caught: 1, planted: 2, coveredLines: 2, durationMs: 400, covered: ["src/rates.ts:2", "src/rates.ts:3"], plantedIds: ["src/rates.ts#m3-numeric", "src/rates.ts#m3-return"], caughtIds: ["src/rates.ts#m3-numeric"] });
+const redundant = one({ case: REDUNDANT, line: 19, verdict: "redundant", flags: ["weak_dynamic", "redundant"], planted: 2, coveredLines: 2, durationMs: 300, covered: ["src/rates.ts:2", "src/rates.ts:3"], plantedIds: ["src/rates.ts#m3-numeric", "src/rates.ts#m3-return"], caughtIds: [] });
+const onlyCoverage = one({
+  case: HIGH,
+  line: 26,
+  verdict: "weak_dynamic",
+  flags: ["weak_static", "weak_dynamic"],
+  reason: "no-tautology: asserts a literal",
+  planted: 4,
+  coveredLines: 2,
+  uniqueLines: 2,
+  durationMs: 200,
+  covered: ["src/rates.ts:8", "src/rates.ts:9"],
+  plantedIds: ["src/rates.ts#m8-relational", "src/rates.ts#m8-condition", "src/rates.ts#m8-numeric", "src/rates.ts#m9-return"],
+  caughtIds: [],
+});
+const declaration = one({ case: EXPORTS, line: 32, verdict: "weak_static", flags: ["weak_static"], reason: "behavioral-evidence: never calls the code", durationMs: 100, covered: [], plantedIds: [], caughtIds: [] });
+
+const report = (cases: AuditedCase[] = [keeps, redundant, onlyCoverage, declaration], granularity: "case" | "spec" = "case"): AuditReport => ({
+  startedAt: "2026-12-08T00:00:00.000Z",
+  endedAt: "2026-12-08T00:00:10.000Z",
+  durationMs: 10_000,
+  deep: false,
+  totals: { cases: 4, keeps: 1, weakStatic: 2, weakDynamic: 2, redundant: 1, planted: 8, caught: 1, wastedMs: 600 },
+  repos: [{ repo: "audit-vitest", runner: "vitest", granularity, specs: 1, suiteLines: 5, auditedCases: cases, slowestSpecs: [] }],
+});
+
+type Rates = { tierFor: (n: number) => unknown; applyRate: (a: number, r: number) => unknown };
+
+/** A rewrite the generator can return, and how the stub runner judges it. */
+interface Known {
+  name: string;
+  code: string;
+  check: (m: Rates) => void;
+  lines: number[];
+  caseRuns?: Partial<RunResult>[];
+}
+
+/** Five lines in place of four, so every later case in the file moves down one. */
+const highRewrite: Known = {
+  name: HIGH,
+  code: `it("${HIGH}", () => {\n  const high = tierFor(5000);\n  expect(high).toBe("high");\n  expect(tierFor(1000)).toBe("standard");\n});`,
+  check: (m) => {
+    if (m.tierFor(5000) !== "high") throw new Error("AssertionError: expected 'high'");
+    if (m.tierFor(1000) !== "standard") throw new Error("AssertionError: expected 'standard'");
+  },
+  lines: [8, 9, 11],
+};
+
+const exportsRewrite: Known = {
+  name: EXPORTS,
+  code: `it("${EXPORTS}", () => {\n  expect(applyRate(200, 0.5)).toBe(300);\n});`,
+  check: (m) => {
+    if (m.applyRate(200, 0.5) !== 300) throw new Error("AssertionError: expected 300");
+  },
+  lines: [2, 3],
+};
+
+const failingHigh: Known = {
+  name: HIGH,
+  code: `it("${HIGH}", () => {\n  expect(tierFor(5000)).toBe("nope");\n});`,
+  check: () => undefined,
+  lines: [8, 9],
+  caseRuns: [{ ok: false, exitCode: 1, stderr: "AssertionError: expected 'high' to be 'nope'" }],
+};
+
+const KNOWN = [highRewrite, exportsRewrite, failingHigh];
+const marker = (k: Known): string => k.code.split("\n")[1] as string;
+const ALL = [2, 3, 8, 9, 11];
+
+function load(source: string): Rates {
+  const js = source.replace(/^export /gm, "").replace(/\): \w+ \{/g, ") {").replace(/: number/g, "");
+  return new Function(`${js}\nreturn { tierFor, applyRate };`)() as Rates;
+}
+
+async function checkout(): Promise<RepoConfig> {
+  const dir = await mkdtemp(join(tmpdir(), "covergen-audit-fix-"));
+  await cp(join(FIXTURES, "audit-vitest"), dir, { recursive: true });
+  const repo = baseConfig.repos.find((r) => r.name === "audit-vitest") as RepoConfig;
+  return { ...repo, root: dir, cwd: dir };
+}
+
+const ok = (over: Partial<RunResult> = {}): RunResult => ({ ok: true, exitCode: 0, stdout: "", stderr: "", durationMs: 10, ...over });
+
+async function lcov(dir: string, lines: number[]): Promise<string> {
+  const path = join(dir, "coverage", "lcov.info");
+  await mkdir(join(dir, "coverage"), { recursive: true });
+  await writeFile(path, [`SF:${SOURCE}`, ...lines.map((n) => `DA:${n},1`), "end_of_record", ""].join("\n"), "utf8");
+  return path;
+}
+
+/**
+ * Whole-suite coverage runs cover ALL. A one-case run judges whichever known
+ * rewrite of that case is in the spec; a case with none in the spec is an
+ * original one, which covers lines 2 and 3 and notices no planted bug.
+ */
+function stubRunner(repo: RepoConfig, pristine: string): Runner {
+  let index = 0;
+  return {
+    name: "vitest",
+    preflight: async () => undefined,
+    listCases: (r, spec) => casesIn(r, spec, jsCases),
+    run: async (_repo, opts) => {
+      if (opts.coverage && opts.files.length === 0) return ok({ lcovPath: await lcov(repo.cwd, ALL) });
+      if (!opts.caseFilter) return ok();
+      const spec = await readFile(join(repo.cwd, SPEC), "utf8");
+      const known = KNOWN.find((k) => k.name === opts.caseFilter && spec.includes(marker(k)));
+      const source = await readFile(join(repo.cwd, SOURCE), "utf8");
+      if (!known) return opts.coverage ? ok({ lcovPath: await lcov(repo.cwd, [2, 3]) }) : ok();
+      if (source !== pristine) {
+        try {
+          known.check(load(source));
+          return ok();
+        } catch (e) {
+          return ok({ ok: false, exitCode: 1, stderr: String(e) });
+        }
+      }
+      if (opts.coverage) index = 0;
+      const over = known.caseRuns?.[index];
+      index += 1;
+      if (!opts.coverage) return ok(over);
+      return ok({ lcovPath: await lcov(repo.cwd, known.lines), ...over });
+    },
+    specPathFor: (_repo, rel) => rel,
+  };
+}
+
+function scriptedGenerator(replies: string[], onCall?: (n: number) => void) {
+  let calls = 0;
+  const generator = {
+    continueChat: async (_history: PromptMessage[], _message: string, _system?: Pick<PromptBlocks, "stable" | "semiStable">) => {
+      calls += 1;
+      onCall?.(calls);
+      const reply = replies[calls - 1];
+      if (reply === undefined) throw new Error(`no scripted reply for call ${calls}`);
+      return `\`\`\`ts\n${reply}\n\`\`\``;
+    },
+    usage: () => ({ input: 100 * calls, output: 10 * calls, cacheRead: 0, cacheWrite: 0 }),
+  };
+  return { generator, calls: () => calls };
+}
+
+function fakeSignals(): SignalSource & { fire: (s: NodeJS.Signals) => void } {
+  const handlers = new Map<NodeJS.Signals, (s: NodeJS.Signals) => void>();
+  return {
+    on: (s, h) => handlers.set(s, h),
+    off: (s) => handlers.delete(s),
+    fire: (s) => handlers.get(s)?.(s),
+  };
+}
+
+const clean = async (): Promise<GitExecResult> => ({ stdout: "", stderr: "", exitCode: 0 });
+
+interface Opts {
+  repo?: RepoConfig;
+  replies?: string[];
+  report?: AuditReport;
+  maxFixes?: number;
+  maxRounds?: number;
+  limits?: ReturnType<typeof createLimits>;
+  exec?: CmdExec;
+  abortOnCall?: number;
+  resume?: string;
+}
+
+async function fix(opts: Opts = {}) {
+  const repo = opts.repo ?? (await checkout());
+  const pristine = await readFile(join(repo.cwd, SOURCE), "utf8");
+  const config: Config = { ...baseConfig, gate: { ...baseConfig.gate, max_repair_rounds: opts.maxRounds ?? 3 } };
+  const signals = fakeSignals();
+  const { generator, calls } = scriptedGenerator(opts.replies ?? [highRewrite.code, exportsRewrite.code], (n) => {
+    if (n === opts.abortOnCall) signals.fire("SIGINT");
+  });
+  const summary = await runAuditFix({
+    config,
+    repo,
+    log,
+    report: opts.resume ? undefined : (opts.report ?? report()),
+    limits: opts.limits ?? createLimits({}),
+    maxFixes: opts.maxFixes ?? 10,
+    generators: { generator: generator as never, repairer: generator as never },
+    runner: stubRunner(repo, pristine),
+    exec: opts.exec ?? clean,
+    abort: watchForAbort(signals),
+    resume: opts.resume,
+  });
+  return { repo, summary, calls: calls(), spec: await readFile(join(repo.cwd, SPEC), "utf8"), source: await readFile(join(repo.cwd, SOURCE), "utf8"), pristine };
+}
+
+const journalOf = async (s: AuditFixSummary): Promise<RunJournal> => readJournal(s.journal);
+const fixtureSpec = (): Promise<string> => readFile(join(FIXTURES, "audit-vitest", SPEC), "utf8");
+
+describe("planFixes", () => {
+  it("removes the redundant case, rewrites both weak ones and leaves the kept one", async () => {
+    const plan = planFixes(report(), new Map([[SPEC, await fixtureSpec()]]));
+    expect(plan.remove.map((c) => [c.case, c.start, c.end])).toEqual([[REDUNDANT, 19, 23]]);
+    expect(plan.rewrite.map((c) => [c.case, c.start, c.end])).toEqual([
+      [HIGH, 26, 29],
+      [EXPORTS, 32, 34],
+    ]);
+    expect(plan.untouched.map((u) => [u.case.case, u.reason])).toEqual([["adds the rate and rounds", "keeps"]]);
+  });
+
+  it("touches nothing at spec granularity", async () => {
+    const plan = planFixes(report(undefined, "spec"), new Map([[SPEC, await fixtureSpec()]]));
+    expect(plan.rewrite).toEqual([]);
+    expect(plan.remove).toEqual([]);
+    expect(new Set(plan.untouched.map((u) => u.reason))).toEqual(new Set(["spec granularity"]));
+  });
+
+  it("asks for a fresh audit when the evidence is missing, and says so when the block cannot be bounded", async () => {
+    const { covered: _c, ...noEvidence } = onlyCoverage;
+    const plan = planFixes(report([noEvidence as AuditedCase, { ...declaration, line: 2 }]), new Map([[SPEC, await fixtureSpec()]]));
+    expect(plan.untouched.map((u) => [u.case.case, u.reason])).toEqual([
+      [HIGH, "no evidence, re-run the audit"],
+      [EXPORTS, "no span"],
+    ]);
+  });
+});
+
+describe("runAuditFix", () => {
+  it("rewrites both weak cases in place, the second at its shifted lines, then removes the redundant one", async () => {
+    const r = await fix();
+    expect(r.summary.status).toBe("finished");
+    expect(r.summary.rewritten.map((e) => [e.case, e.line, e.status])).toEqual([
+      [HIGH, 26, "accepted"],
+      // One line down: the first rewrite is five lines where the case was four.
+      [EXPORTS, 33, "accepted"],
+    ]);
+    expect(r.summary.removed.map((e) => [e.case, e.startLine, e.coverage])).toEqual([[REDUNDANT, 19, "superset"]]);
+    expect(r.spec).toContain(highRewrite.code.split("\n").map((l) => `  ${l}`).join("\n"));
+    expect(r.spec).toContain(exportsRewrite.code.split("\n").map((l) => `  ${l}`).join("\n"));
+    expect(r.spec).not.toContain(REDUNDANT);
+    expect(r.spec).not.toContain("expect(true).toBe(true)");
+    expect(r.spec).not.toContain("Object.keys(rates)");
+    expect(r.source).toBe(r.pristine);
+    const cases = (await casesIn(r.repo, SPEC, jsCases)).map((c) => c.name);
+    expect(cases).toEqual(["adds the rate and rounds", HIGH, EXPORTS]);
+
+    const journal = await journalOf(r.summary);
+    expect(journal.kind).toBe("audit");
+    expect(journal.status).toBe("finished");
+    expect(journal.auditReport).toBe(join(stateDirFor(baseConfig, r.repo), "runs", `${journal.id}.audit.json`));
+    expect(JSON.parse(await readFile(journal.auditReport as string, "utf8"))).toEqual(report());
+    expect(Object.keys(journal.specHashes ?? {})).toEqual([SPEC]);
+    expect(journal.rewritten?.[0]).toMatchObject({ flagsBefore: ["weak_static", "weak_dynamic"], reasonBefore: "no-tautology: asserts a literal", caughtBefore: 0, plantedBefore: 4, coveredBefore: 2, coveredAfter: 3, passes: 3, attempts: 1 });
+    expect(journal.rewritten?.[0]?.caughtAfter).toBeGreaterThan(0);
+    expect(journal.tokens).toBe(220);
+
+    const lines = auditFixLines(r.summary);
+    expect(lines).toMatch(new RegExp(`^rewritten ${SPEC}:26 "${HIGH}": caught 0 of 4 -> \\d+ of \\d+, passes 3 of 3$`, "m"));
+    expect(lines).toContain(`removed ${SPEC}:19 "${REDUNDANT}": caught 0 of 2 on the re-check, no covered line lost`);
+    expect(lines).toContain(`covergen pr --from ${r.summary.journal}`);
+  });
+
+  it("leaves a frozen rewrite's file byte-identical and records the verdict", async () => {
+    const before = await fixtureSpec();
+    const r = await fix({ replies: [failingHigh.code, failingHigh.code], maxRounds: 1, maxFixes: 1, report: report([keeps, onlyCoverage, declaration]) });
+    expect(r.spec).toBe(before);
+    expect(r.summary.rewritten).toEqual([expect.objectContaining({ case: HIGH, status: "frozen", reason: "test_failed", attempts: 2 })]);
+    expect(r.summary.capped).toBe(true);
+    expect(r.summary.removed).toEqual([]);
+    const journal = await journalOf(r.summary);
+    expect(journal.specHashes).toEqual({});
+    expect(journal.rewritten?.[0]?.status).toBe("frozen");
+    expect(auditFixLines(r.summary)).toContain(`frozen ${SPEC}:26 "${HIGH}": test_failed after 2 rounds`);
+  });
+
+  it("refuses up front when a planned spec has uncommitted edits, and writes nothing", async () => {
+    const repo = await checkout();
+    const dirty = async (_c: string, args: string[]): Promise<GitExecResult> => ({ stdout: args.includes("status") ? ` M ${SPEC}\n` : "", stderr: "", exitCode: 0 });
+    await expect(fix({ repo, exec: dirty })).rejects.toThrow(new AuditFixRefused(`uncommitted changes on ${SPEC}: commit or stash them and run the audit again`));
+    expect(existsSync(join(stateDirFor(baseConfig, repo), "runs"))).toBe(false);
+    expect(await readFile(join(repo.cwd, SPEC), "utf8")).toBe(await fixtureSpec());
+  });
+
+  it("stops at the token ceiling between cases, keeps what it wrote and skips the removals", async () => {
+    const r = await fix({ limits: createLimits({ maxTokens: 50 }) });
+    expect(r.summary.rewritten.map((e) => e.case)).toEqual([HIGH]);
+    expect(r.summary.limit).toBe("tokens");
+    expect(r.summary.status).toBe("finished");
+    expect(r.summary.reason).toContain("token ceiling was reached, so the remaining weak cases and the removals were skipped");
+    expect(r.summary.removed).toEqual([]);
+    expect(r.spec).toContain(REDUNDANT);
+    expect(r.spec).toContain("const high = tierFor(5000);");
+    expect((await journalOf(r.summary)).removed).toBeUndefined();
+  });
+
+  it("stops at the minute ceiling before the first case", async () => {
+    const r = await fix({ limits: createLimits({ maxMinutes: 1, now: Date.now() - 120_000 }) });
+    expect(r.calls).toBe(0);
+    expect(r.summary.rewritten).toEqual([]);
+    expect(r.summary.limit).toBe("minutes");
+    expect(r.summary.reason).toContain("time ceiling");
+    expect(r.spec).toBe(await fixtureSpec());
+  });
+
+  it("on a signal keeps the first rewrite, restores the guarded files, and a resume reaches the uninterrupted end state", async () => {
+    const whole = await fix();
+    const wholeJournal = await journalOf(whole.summary);
+
+    const cut = await fix({ abortOnCall: 2 });
+    expect(cut.summary.status).toBe("aborted");
+    expect(cut.summary.aborted).toBe("SIGINT");
+    expect(cut.summary.rewritten.map((e) => e.case)).toEqual([HIGH]);
+    expect(cut.spec).toContain("const high = tierFor(5000);");
+    // The second case was judged but not written, and the gate and the handler put everything back.
+    expect(cut.spec).toContain("Object.keys(rates)");
+    expect(cut.spec).toContain(REDUNDANT);
+    expect(cut.source).toBe(cut.pristine);
+    expect((await journalOf(cut.summary)).status).toBe("aborted");
+
+    // git sees the run's own rewrite as an uncommitted edit, which a resume expects and the drift check covers.
+    const ownEdit = async (_c: string, args: string[]): Promise<GitExecResult> => ({ stdout: args.includes("status") ? ` M ${SPEC}\n` : "", stderr: "", exitCode: 0 });
+    const resumed = await fix({ repo: cut.repo, resume: cut.summary.journal, replies: [exportsRewrite.code], exec: ownEdit });
+    expect(resumed.calls).toBe(1);
+    expect(resumed.summary.journal).toBe(cut.summary.journal);
+    expect(resumed.summary.status).toBe("finished");
+    expect(resumed.spec).toBe(whole.spec);
+    const journal = await journalOf(resumed.summary);
+    expect(journal.rewritten).toEqual(wholeJournal.rewritten);
+    expect(journal.removed).toEqual(wholeJournal.removed);
+    expect(journal.specHashes).toEqual(wholeJournal.specHashes);
+    expect(auditFixLines(resumed.summary).replaceAll(resumed.summary.journal, "J")).toBe(auditFixLines(whole.summary).replaceAll(whole.summary.journal, "J"));
+  });
+
+  it("closes the journal aborted with the error when the run throws", async () => {
+    const repo = await checkout();
+    const pristine = await readFile(join(repo.cwd, SOURCE), "utf8");
+    const runner = stubRunner(repo, pristine);
+    const broken: Runner = { ...runner, run: async () => { throw new Error("the runner fell over"); } };
+    const { generator } = scriptedGenerator([highRewrite.code]);
+    const stateRuns = join(stateDirFor(baseConfig, repo), "runs");
+    await expect(
+      runAuditFix({ config: baseConfig, repo, log, report: report(), limits: createLimits({}), maxFixes: 10, generators: { generator: generator as never, repairer: generator as never }, runner: broken, exec: clean, abort: watchForAbort(fakeSignals()) }),
+    ).rejects.toThrow("the runner fell over");
+    const file = (await readdir(stateRuns)).find((f) => f.endsWith(".json") && !f.endsWith(".audit.json")) as string;
+    const journal = await readJournal(join(stateRuns, file));
+    expect(journal.status).toBe("aborted");
+    expect(journal.reason).toBe("the runner fell over");
+    expect(await readFile(join(repo.cwd, SPEC), "utf8")).toBe(await fixtureSpec());
+  });
+
+  it("refuses to resume when a spec the run wrote has drifted", async () => {
+    const cut = await fix({ abortOnCall: 2 });
+    const path = join(cut.repo.cwd, SPEC);
+    await writeFile(path, `${await readFile(path, "utf8")}\n// edited by hand\n`, "utf8");
+    await expect(fix({ repo: cut.repo, resume: cut.summary.journal, replies: [] })).rejects.toThrow(
+      `cannot resume ${cut.summary.journal}: ${SPEC} has changed since the run wrote it`,
+    );
+  });
+
+  it("refuses to resume a journal that is not an audit journal, or belongs to another repo", async () => {
+    const repo = await checkout();
+    const unit = journalPath(stateDirFor(baseConfig, repo), "unit");
+    await writeJournal(unit, newJournal(repo.name, "unit"));
+    await expect(fix({ repo, resume: unit })).rejects.toThrow("is not an audit --fix journal");
+    const other = journalPath(stateDirFor(baseConfig, repo), "other");
+    await writeJournal(other, { ...newJournal("someone-else", "other"), kind: "audit" });
+    await expect(fix({ repo, resume: other })).rejects.toThrow('belongs to repo "someone-else", not "audit-vitest"');
+  });
+});
+
+describe("journals written before audit --fix", () => {
+  it("still read unchanged, with none of the audit fields", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "covergen-old-journal-"));
+    const path = join(dir, "old.json");
+    const old = { version: 1, id: "old", repo: "r", startedAt: "x", updatedAt: "x", status: "finished", accepted: [{ spec: "a.test.ts", hash: "h", source: "a.ts", newlyCovered: 1 }], tokens: 5 };
+    await writeFile(path, JSON.stringify(old), "utf8");
+    const journal = await readJournal(path);
+    expect(journal).toEqual(old);
+    expect(journal.kind).toBeUndefined();
+    expect(journal.rewritten).toBeUndefined();
+  });
+});
+
+describe("auditCommand", () => {
+  const opts = (over: Partial<AuditOpts> = {}): AuditOpts => ({ repo: "audit-vitest", limit: "0", deep: false, pr: false, minSavingsMs: "0", ...over });
+  const capture = () => {
+    const out: string[] = [];
+    const err: string[] = [];
+    return { out, err, o: (t: string) => out.push(t), e: (t: string) => err.push(t) };
+  };
+  const noFix = async (): Promise<AuditFixSummary> => {
+    throw new Error("plain audit must not run a fix");
+  };
+
+  it("prints plain audit output exactly as before, with no fix and no removal", async () => {
+    const repo = await checkout();
+    const c = capture();
+    const code = await auditCommand({
+      config: baseConfig,
+      repo,
+      log,
+      opts: opts(),
+      audit: async () => report(),
+      removal: async () => {
+        throw new Error("plain audit must not remove");
+      },
+      fix: noFix,
+      out: c.o,
+      err: c.e,
+    });
+    expect(code).toBe(EXIT_OK);
+    expect(c.out.join("")).toBe(`${auditMarkdown(report())}\nWritten to ${join(stateDirFor(baseConfig, repo), "audit.md")}\n`);
+  });
+
+  it("prints audit --pr output exactly as before", async () => {
+    const repo = await checkout();
+    const c = capture();
+    const outcome: RemovalOutcome = {
+      status: "opened",
+      removed: [],
+      repair: [],
+      kept: [{ candidate: { ...redundant, start: 19, end: 23 }, caught: 1, rechecked: 2, reason: "kept: caught 1 on the re-check" }],
+      urls: ["https://github.com/example/repo/pull/1"],
+    };
+    const code = await auditCommand({ config: baseConfig, repo, log, opts: opts({ pr: true }), audit: async () => report(), removal: async () => outcome, fix: noFix, out: c.o, err: c.e });
+    expect(code).toBe(EXIT_OK);
+    expect(c.out.join("")).toBe(
+      `${auditMarkdown(report())}\nWritten to ${join(stateDirFor(baseConfig, repo), "audit.md")}\n` +
+        "Removal PR: https://github.com/example/repo/pull/1\n" +
+        `kept: caught 1 on the re-check: ${SPEC}:19 ${REDUNDANT}\n`,
+    );
+  });
+
+  it("refuses --fix with --pr in one line, before auditing", async () => {
+    const repo = await checkout();
+    const c = capture();
+    const code = await auditCommand({ config: baseConfig, repo, log, opts: opts({ fix: true, pr: true }), audit: async () => { throw new Error("no audit"); }, fix: noFix, out: c.o, err: c.e });
+    expect(code).toBe(EXIT_ERROR);
+    expect(c.err).toEqual(["--fix does not open a PR: run it, then open the PR with covergen pr --from <journal>.\n"]);
+  });
+
+  it("runs the fix after the audit and exits on what it made", async () => {
+    const repo = await checkout();
+    const c = capture();
+    const seen: unknown[] = [];
+    const summary: AuditFixSummary = { journal: "/j.json", status: "finished", rewritten: [], removed: [], kept: [], untouched: [], capped: false, tokens: 0 };
+    const code = await auditCommand({
+      config: baseConfig,
+      repo,
+      log,
+      opts: opts({ fix: true, maxFixes: "4" }),
+      audit: async () => report(),
+      fix: async (args) => {
+        seen.push([args.maxFixes, args.report === undefined, args.resume]);
+        return summary;
+      },
+      out: c.o,
+      err: c.e,
+    });
+    expect(code).toBe(EXIT_NONE_ACCEPTED);
+    expect(seen).toEqual([[4, false, undefined]]);
+    expect(c.out.at(-1)).toBe(auditFixLines(summary));
+  });
+
+  it("resumes without auditing again, and exits 1 on a refused resume", async () => {
+    const repo = await checkout();
+    const c = capture();
+    const code = await auditCommand({
+      config: baseConfig,
+      repo,
+      log,
+      opts: opts({ resume: "j.json" }),
+      audit: async () => {
+        throw new Error("a resume does not audit");
+      },
+      fix: async (args) => {
+        throw new AuditFixRefused(`refused ${args.resume}`);
+      },
+      out: c.o,
+      err: c.e,
+    });
+    expect(code).toBe(EXIT_ERROR);
+    expect(c.out).toEqual([]);
+    expect(c.err).toEqual([`refused ${resolve("j.json")}\n`]);
+  });
+});
