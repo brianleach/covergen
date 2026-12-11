@@ -52,6 +52,7 @@ cli: covergen run --repo X --file path   |   covergen sweep --repo X --changed-s
 | `src/pipeline.ts` | Orchestrates one run end to end, writes RunSummary |
 | `src/cli.ts` | commander entrypoint |
 | `src/audit.ts` | Audit mode (`covergen audit`): the rules registry and the planted-bug spot-check pointed at the tests a repo already has, reporting `keeps`/`weak_static`/`weak_dynamic`/`redundant` per case. Reports only, never edits |
+| `src/audit-fix.ts`, `src/rewrite*.ts` | `audit --fix`: plan, rewrite weak cases through the rewrite gate (`rewrite-gate.ts`, `rewrite-prompt.ts`, `rewrite.ts`), remove proven-redundant ones via `removal.ts`, journal after every decision, `--resume` |
 | `src/explore*.ts` | Explore mode (`covergen explore --dry-run`): read-only crawl of a live web app, flow model, ranking, matching against existing Playwright specs, uncovered-flow report. Design in `docs/explore-mode.md` |
 | `idioms/*.md` | Per-runner idiom packs, loaded verbatim into the stable prompt block |
 

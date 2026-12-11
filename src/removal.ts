@@ -143,8 +143,18 @@ export interface RemovalOutcome {
   journal?: string;
 }
 
+/**
+ * Which of these specs (relative to repo.cwd) carry uncommitted edits. An edit
+ * already on a spec would be mixed into the change covergen makes to it.
+ */
+export async function dirtySpecs(repo: RepoConfig, specs: readonly string[], exec: CmdExec = runCmd): Promise<string[]> {
+  if (specs.length === 0) return [];
+  const prefix = relative(repo.root, repo.cwd);
+  return (await dirtyPaths(repo.root, [], exec)).filter((p) => specs.includes(prefix ? relative(prefix, p) : p));
+}
+
 /** Spec paths of this audit, and the text each had when it was audited. */
-async function specTexts(repo: RepoConfig, report: AuditReport): Promise<Map<string, string>> {
+export async function specTexts(repo: RepoConfig, report: AuditReport): Promise<Map<string, string>> {
   const specs = new Set(report.repos.flatMap((r) => r.auditedCases.map((c) => c.spec)));
   const out = new Map<string, string>();
   for (const spec of specs) {
@@ -154,7 +164,8 @@ async function specTexts(repo: RepoConfig, report: AuditReport): Promise<Map<str
   return out;
 }
 
-const entryOf = (c: RemovalCandidate): RemovalEntry => ({
+/** The journal entry for one case a cut takes out. */
+export const removalEntryOf = (c: RemovalCandidate): RemovalEntry => ({
   spec: c.spec,
   case: c.case,
   startLine: c.start,
@@ -220,42 +231,45 @@ function lostList(lost: readonly string[]): string {
   return lost.length > 10 ? `${shown}, and ${lost.length - 10} more` : shown;
 }
 
+/** What `proveRemoval` decided, with the plan as the re-check left it. */
+export interface RemovalProof {
+  /** none: nothing was cut. reverted: the cut was made and put back. proven: the cut stands. */
+  status: "none" | "reverted" | "proven";
+  reason?: string;
+  plan: RemovalPlan;
+  /** Spec files the cut touched, set on reverted and proven. */
+  specs: string[];
+}
+
+export interface ProveRemovalArgs {
+  config: Config;
+  repo: RepoConfig;
+  log: Logger;
+  runner: Runner;
+  report: AuditReport;
+  /** The planned cut, with spans resolved against `texts`. */
+  plan: RemovalPlan;
+  /** Every planned spec's text as it is in the checkout now, which a revert puts back. */
+  texts: Map<string, string>;
+}
+
 /**
- * Plan the cut, make it, prove it changed no coverage, and open the draft PR.
- * Every outcome writes a journal, so a rebuild has the same list of cases the
- * PR was built from whether the gate accepted the cut or reverted it.
+ * The re-check, the cut and the suite comparison, shared by `audit --pr` and
+ * `audit --fix` so the two cannot judge a removal differently. A cut that is
+ * not proven is put back to `texts` in a finally.
  */
-export async function runRemoval(args: RemovalArgs): Promise<RemovalOutcome> {
-  const { config, repo, log, report } = args;
-  const exec = args.exec ?? runCmd;
-  const runner = args.runner ?? getRunner(repo.runner);
-  const openPr = args.openPr ?? openDraftPrs;
-  const texts = await specTexts(repo, report);
-  const proposed = planRemovals(report, texts, args.minSavingsMs);
-  const none = (plan: RemovalPlan, reason: string): RemovalOutcome => ({ status: "none", reason, removed: plan.remove, repair: plan.repair, kept: plan.kept ?? [], urls: [] });
-  if (proposed.remove.length === 0) return none(proposed, "no case both catches nothing and covers nothing the rest of the suite reaches");
-
-  // Named paths are committed, so an edit already sitting on one of these files
-  // would be committed with the cut. That is the one thing a PR path may not do.
-  const prefix = relative(repo.root, repo.cwd);
-  const proposedSpecs = [...new Set(proposed.remove.map((c) => c.spec))];
-  const dirty = (await dirtyPaths(repo.root, [], exec)).filter((p) => proposedSpecs.includes(prefix ? relative(prefix, p) : p));
-  if (dirty.length > 0) return none(proposed, `uncommitted changes on ${dirty.join(", ")}: commit or stash them and run the audit again`);
-
-  const plan = await recheckPlan(config, repo, runner, proposed);
+export async function proveRemoval(args: ProveRemovalArgs): Promise<RemovalProof> {
+  const { config, repo, log, runner, report, texts } = args;
+  const plan = await recheckPlan(config, repo, runner, args.plan);
   for (const k of plan.kept ?? []) log.info({ repo: repo.name, spec: k.candidate.spec, case: k.candidate.case, reason: k.reason }, "removal candidate kept");
-  if (plan.remove.length === 0) return none(plan, "every proposed case was kept by the re-check, so nothing was cut");
+  if (plan.remove.length === 0) return { status: "none", reason: "every proposed case was kept by the re-check, so nothing was cut", plan, specs: [] };
 
   // The before set is measured now, on this checkout, not read from the report:
   // a checkout that moved since the audit is compared against itself.
   const before = await suiteCoverage(config, repo, runner, "before the cut");
-  if ("reason" in before) return none(plan, `${before.reason}, so nothing was cut`);
+  if ("reason" in before) return { status: "none", reason: `${before.reason}, so nothing was cut`, plan, specs: [] };
 
   const specs = [...new Set(plan.remove.map((c) => c.spec))];
-  const empty = { removed: plan.remove, repair: plan.repair, kept: plan.kept ?? [], urls: [] };
-  const journal = { ...newJournal(repo.name, journalId(args.now), args.now), removed: plan.remove.map(entryOf) };
-  const path = journalPath(stateDirFor(config, repo), journal.id);
-
   let reason: string | undefined;
   let keep = false;
   try {
@@ -281,8 +295,40 @@ export async function runRemoval(args: RemovalArgs): Promise<RemovalOutcome> {
   } finally {
     if (!keep) for (const spec of specs) await writeFile(join(repo.cwd, spec), texts.get(spec) ?? "", "utf8");
   }
+  return reason === undefined ? { status: "proven", plan, specs } : { status: "reverted", reason, plan, specs };
+}
 
-  if (reason !== undefined) {
+/**
+ * Plan the cut, make it, prove it changed no coverage, and open the draft PR.
+ * Every outcome writes a journal, so a rebuild has the same list of cases the
+ * PR was built from whether the gate accepted the cut or reverted it.
+ */
+export async function runRemoval(args: RemovalArgs): Promise<RemovalOutcome> {
+  const { config, repo, log, report } = args;
+  const exec = args.exec ?? runCmd;
+  const runner = args.runner ?? getRunner(repo.runner);
+  const openPr = args.openPr ?? openDraftPrs;
+  const texts = await specTexts(repo, report);
+  const proposed = planRemovals(report, texts, args.minSavingsMs);
+  const none = (plan: RemovalPlan, reason: string): RemovalOutcome => ({ status: "none", reason, removed: plan.remove, repair: plan.repair, kept: plan.kept ?? [], urls: [] });
+  if (proposed.remove.length === 0) return none(proposed, "no case both catches nothing and covers nothing the rest of the suite reaches");
+
+  // Named paths are committed, so an edit already sitting on one of these files
+  // would be committed with the cut. That is the one thing a PR path may not do.
+  const dirty = await dirtySpecs(repo, [...new Set(proposed.remove.map((c) => c.spec))], exec);
+  if (dirty.length > 0) return none(proposed, `uncommitted changes on ${dirty.join(", ")}: commit or stash them and run the audit again`);
+
+  const proof = await proveRemoval({ config, repo, log, runner, report, plan: proposed, texts });
+  const plan = proof.plan;
+  if (proof.status === "none") return none(plan, proof.reason ?? "nothing was cut");
+
+  const specs = proof.specs;
+  const empty = { removed: plan.remove, repair: plan.repair, kept: plan.kept ?? [], urls: [] };
+  const journal = { ...newJournal(repo.name, journalId(args.now), args.now), removed: plan.remove.map(removalEntryOf) };
+  const path = journalPath(stateDirFor(config, repo), journal.id);
+
+  if (proof.status === "reverted") {
+    const reason = proof.reason ?? "the cut was put back";
     await writeJournal(path, { ...journal, status: "reverted", reason });
     log.warn({ repo: repo.name, reason }, "removal reverted");
     return { ...empty, status: "reverted", reason, journal: path };
