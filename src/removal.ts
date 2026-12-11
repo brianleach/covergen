@@ -30,10 +30,11 @@ import { readFile, rm, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { stateDirFor, type Config } from "./config.js";
 import { MUTANT_ATTEMPT_FACTOR } from "./gate.js";
-import { journalId, journalPath, newJournal, writeJournal, type RemovalEntry } from "./journal.js";
+import { journalId, journalPath, newJournal, specFileHash, writeJournal, type KeptEntry, type RemovalEntry, type RepairEntry, type RunJournal } from "./journal.js";
 import { discardCoverageDir, readLcov } from "./lcov.js";
 import type { Logger } from "./logger.js";
 import { dirtyPaths, openDraftPrs, runCmd, type CmdExec } from "./pr.js";
+import { openPrFromJournal } from "./sweep.js";
 import { blockSpanAt } from "./segments.js";
 import { auditLead, plantBugs, sortedKeys, sourceLines, type AuditedCase, type AuditReport } from "./audit.js";
 import { getRunner } from "./runners/index.js";
@@ -176,6 +177,27 @@ export const removalEntryOf = (c: RemovalCandidate): RemovalEntry => ({
   uniqueLines: c.uniqueLines,
   durationMs: c.durationMs,
   ...(c.rechecked === undefined ? {} : { rechecked: c.rechecked }),
+  flags: [...c.flags],
+  coveredLines: c.coveredLines,
+});
+
+/** The journal entry for one case the re-check kept. */
+export const keptEntryOf = (k: KeptCase): KeptEntry => ({
+  spec: k.candidate.spec,
+  case: k.candidate.case,
+  line: k.candidate.line,
+  caught: k.caught,
+  rechecked: k.rechecked,
+  reason: k.reason,
+});
+
+/** The journal entry for one weak case held back as some line's only coverage. */
+export const repairEntryOf = (c: AuditedCase): RepairEntry => ({
+  spec: c.spec,
+  case: c.case,
+  line: c.line,
+  uniqueLines: c.uniqueLines,
+  ...(c.reason === undefined ? {} : { reason: c.reason }),
 });
 
 /** The source lines one case covers when it runs alone, or undefined when the runner wrote no coverage. */
@@ -299,9 +321,10 @@ export async function proveRemoval(args: ProveRemovalArgs): Promise<RemovalProof
 }
 
 /**
- * Plan the cut, make it, prove it changed no coverage, and open the draft PR.
- * Every outcome writes a journal, so a rebuild has the same list of cases the
- * PR was built from whether the gate accepted the cut or reverted it.
+ * Plan the cut, make it, prove it changed no coverage, write the journal, and
+ * open the draft PR from that journal. Every outcome that cut anything writes
+ * a journal first, so a push that fails leaves one `pr --from` can finish, and
+ * the PR is built the same way `pr --from` builds it.
  */
 export async function runRemoval(args: RemovalArgs): Promise<RemovalOutcome> {
   const { config, repo, log, report } = args;
@@ -322,9 +345,15 @@ export async function runRemoval(args: RemovalArgs): Promise<RemovalOutcome> {
   const plan = proof.plan;
   if (proof.status === "none") return none(plan, proof.reason ?? "nothing was cut");
 
-  const specs = proof.specs;
   const empty = { removed: plan.remove, repair: plan.repair, kept: plan.kept ?? [], urls: [] };
-  const journal = { ...newJournal(repo.name, journalId(args.now), args.now), removed: plan.remove.map(removalEntryOf) };
+  const journal: RunJournal = {
+    ...newJournal(repo.name, journalId(args.now), args.now),
+    kind: "audit",
+    lead: auditLead(report),
+    removed: plan.remove.map(removalEntryOf),
+    kept: (plan.kept ?? []).map(keptEntryOf),
+    repair: plan.repair.map(repairEntryOf),
+  };
   const path = journalPath(stateDirFor(config, repo), journal.id);
 
   if (proof.status === "reverted") {
@@ -335,68 +364,15 @@ export async function runRemoval(args: RemovalArgs): Promise<RemovalOutcome> {
   }
 
   const head = await exec("git", ["rev-parse", "HEAD"], repo.root);
-  const urls = await openPr({
-    repo,
-    files: specs,
-    title: removalTitle(repo.name, plan),
-    body: removalBody(repo.name, report, plan),
-    maxLines: config.sweep.pr_max_lines,
-    // Line counts of the cut, not of the files: what a reviewer reads here is
-    // the removal, and a big file with one case gone is a small diff.
-    sizes: specs.map((spec) => ({ path: spec, lines: plan.remove.filter((c) => c.spec === spec).reduce((sum, c) => sum + (c.end - c.start + 1), 0) })),
-    baseSha: head.exitCode === 0 ? head.stdout.trim() : undefined,
-    now: args.now,
-    suffixes: plan.remove.map((_, i) => (i === 0 ? "audit" : `audit-${i + 1}`)),
-    exec,
-  });
-  const proven = journal.removed.map((e) => ({ ...e, coverage: "superset" as const }));
-  await writeJournal(path, { ...journal, removed: proven, status: "finished" });
+  if (head.exitCode === 0) journal.baseSha = head.stdout.trim();
+  journal.removed = (journal.removed ?? []).map((e) => ({ ...e, coverage: "superset" as const }));
+  const specHashes: Record<string, string | null> = {};
+  for (const spec of proof.specs) specHashes[spec] = (await specFileHash(repo.cwd, spec)) ?? null;
+  journal.specHashes = specHashes;
+  journal.status = "finished";
+  await writeJournal(path, journal);
+
+  const urls = await openPrFromJournal({ config, repo, journal, log, now: args.now, openPr: (a) => openPr({ ...a, exec }) });
   log.info({ repo: repo.name, urls, removed: plan.remove.length }, "removal PR opened");
   return { ...empty, status: "opened", urls, journal: path };
-}
-
-export function removalTitle(name: string, plan: RemovalPlan): string {
-  return `covergen audit: ${plural(plan.remove.length, "test")} proposed for removal in ${name}`;
-}
-
-/** The PR body: the audit's lead, the evidence per case, and what was held back. */
-export function removalBody(name: string, report: AuditReport, plan: RemovalPlan): string {
-  const out = [
-    auditLead(report),
-    "",
-    `Proposed for removal in ${name}: ${plural(plan.remove.length, "case")}, worth ${(plan.savedMs / 1000).toFixed(1)} seconds of every full run.`,
-    "",
-    "| spec | case | why | planted bugs caught | lines only this case covers | seconds saved per run |",
-    "| --- | --- | --- | --- | --- | --- |",
-  ];
-  for (const c of plan.remove) {
-    out.push(
-      `| ${c.spec}:${c.start} | ${c.case} | ${c.flags.join(", ")} | 0 of ${c.planted} in the audit, 0 of ${c.rechecked ?? 0} on the re-check | 0 of ${c.coveredLines} | ${(c.durationMs / 1000).toFixed(1)} |`,
-    );
-  }
-  out.push("");
-  if (plan.repair.length > 0) {
-    out.push("### Not proposed: repair these instead", "");
-    out.push("Each of these checks nothing either, and each is the only thing covering a line. Deleting one would lose coverage, so it wants a real assertion rather than a delete.", "");
-    for (const c of plan.repair) {
-      out.push(`- ${c.spec}:${c.line} ${c.case}: ${plural(c.uniqueLines, "line")} nothing else covers${c.reason ? `. ${c.reason}` : ""}`);
-    }
-    out.push("");
-  }
-  const kept = plan.kept ?? [];
-  if (kept.length > 0) {
-    out.push("### Kept after the re-check", "");
-    out.push("The audit proposed each of these, and each was taken back out before the cut.", "");
-    for (const k of kept) {
-      const why = k.caught > 0 ? `caught ${k.caught} of ${k.rechecked} planted bugs when it ran alone again, so it checks something after all` : k.reason.replace(/^kept: /, "");
-      out.push(`- ${k.candidate.spec}:${k.candidate.line} ${k.candidate.case}: ${why}`);
-    }
-    out.push("");
-  }
-  out.push(
-    "Read this like any other code change and keep anything you want kept. No model was involved in it: the cases were chosen by the assertion rules and by planting bugs on the lines each case runs, and no case that caught a bug or was a line's only coverage is here. " +
-      "Just before the cut, each case ran alone again against every bug that could be planted on the lines it covers and caught none of them. " +
-      "The suite then ran in full with coverage before and after the cut, and after it covered every line it covered before the cut, compared line by line rather than as a count.",
-  );
-  return out.join("\n");
 }

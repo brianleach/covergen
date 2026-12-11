@@ -187,9 +187,13 @@ the `sweep` stdout summary and the JSON report's `repos[].coverage` all carry.
 
 `audit` points the same gate at the tests the repo already has. On its own it
 writes a report and changes nothing: no test is edited or deleted, no PR is
-opened, and no model is called. `--pr` is the go-ahead that turns the report into
-a deletion proposal, the same rule `sweep --pr` follows. `--fix` is the one mode
-that edits the checkout and the one that calls a model (see below).
+opened, and no model is called. `--pr` is the go-ahead to open a draft PR, the
+same rule `sweep --pr` follows: alone it turns the report into a deletion
+proposal, and with `--fix` it opens the PR for everything the run changed.
+`--fix` is the one mode that edits the checkout and the one that calls a model
+(see below). Either way the PR is built from the run's journal by the same
+function `covergen pr --from` uses, and the journal is written before anything is
+pushed, so a push that fails leaves a journal `pr --from` can finish.
 
 | Flag | Meaning |
 |---|---|
@@ -197,9 +201,9 @@ that edits the checkout and the one that calls a model (see below).
 | `--limit <n>` | Audit at most this many spec files, cheapest-value first. `0` (the default) audits every one |
 | `--report <path>` | Write the JSON report to this path. The markdown always goes to `<repo>/.covergen/audit.md` |
 | `--deep` | Plant bugs against every case, not only the ones the static pass flagged |
-| `--pr` | Cut the cases that catch nothing and cover nothing unique, and open a draft PR proposing it |
+| `--pr` | The go-ahead to open a draft PR. Alone: cut the cases that catch nothing and cover nothing unique, and open a PR proposing it. With `--fix`: open the PR for the rewrites and removals the run made |
 | `--min-savings-ms <n>` | Leave a case alone unless cutting it gives back at least this many ms per run |
-| `--fix` | Rewrite the weak cases and remove the redundant ones in the checkout. Calls the generator backend; opens no PR. Not combinable with `--pr` |
+| `--fix` | Rewrite the weak cases and remove the redundant ones in the checkout. Calls the generator backend. Opens no PR unless `--pr` is given too |
 | `--max-fixes <n>` | With `--fix`, rewrite at most this many cases per run (default 10), counted across a resume |
 | `--resume <journal>` | Finish an `--fix` run a signal or a crash stopped, from its journal, without auditing again. Implies `--fix` |
 
@@ -276,8 +280,13 @@ covered, still catches every planted bug the original caught and catches
 strictly more. An accepted rewrite is written in place; a refused one leaves the
 file as it was. After the rewrites, the removable cases go through the same
 re-check, cut and suite comparison as `--pr`, on the tree the rewrites left, and
-a cut that is not proven is put back. Nothing is branched, pushed or opened: the
-PR is a separate, explicit step, `covergen pr --from <journal>`.
+a cut that is not proven is put back. Nothing is branched, pushed or opened
+unless `--pr` was given: the PR is an explicit step, `--pr` on the same command
+or `covergen pr --from <journal>` afterwards, and both open the same PR from the
+same journal. Its body is built from the journal alone: for each rewrite the
+flags before, planted bugs caught and lines covered before and after, and passes;
+for each removal the audit's and the re-check's evidence and the coverage set
+claim; and every case the run looked at and left as it was, with why.
 
 What it spends: plain `audit` and `--pr` call no model. `--fix` calls the
 generator backend once per rewrite plus up to `gate.max_repair_rounds` repairs,
@@ -1071,6 +1080,12 @@ for exactly the specs it names. Nothing is regenerated and no gate is re-run:
 those tests already passed one, and the point of this command is not paying for
 them twice.
 
+It also reads audit journals, the ones `audit --fix` and `audit --pr` write. One
+of those opens a PR when it records at least one accepted rewrite or one proven
+removal, and commits every spec file the run changed, a file the cut deleted
+included. A changed spec must still hash to what the run recorded, and a deleted
+one must still be absent; a file that is back refuses the PR like an edited one.
+
 It refuses rather than guesses. A spec the journal names that is gone, or whose
 contents no longer hash to what the run recorded, stops the command with that
 file named, because a PR built on an edited spec would claim a gate result the
@@ -1271,8 +1286,8 @@ and update every consumer. Other conventions from `CLAUDE.md`:
 
 - Lean. No abstractions for hypothetical futures.
 - Never run a model in CI.
-- Never open a PR without an explicit go-ahead. `sweep --pr` and `pr --from` are
-  the only two, and the only paths that push; every other run leaves the work in
+- Never open a PR without an explicit go-ahead. `sweep --pr`, `audit --pr` and
+  `pr --from` are the only paths that push; every other run leaves the work in
   the checkout.
 - The Anthropic key never enters `process.env`.
 - Runners shell out with `execFile`, honor `commandPrefix`, and always write lcov

@@ -464,3 +464,31 @@ whoever reads the diff: the tool proposes, a human deletes. The lost-line check 
 report, and before the cut each case is re-run alone against every bug that can be planted on the
 lines it covers (up to three times the audit's sample), so a case that catches one of them is kept
 rather than cut on the audit's bounded sample.
+
+## 24. The audit fixes what it finds, behind the same gate
+
+2026-12-11
+
+**Context.** Decision 23 left repair to a human: the audit named weak cases, `audit --pr` proposed
+cutting the ones that check nothing and cover nothing of their own, and every case that guards a
+line while asserting nothing was listed as "repair these instead" for someone else to fix. That
+was right while the audit recorded only counts. It now records the evidence behind them (the lines
+a case covers, the planted bugs that compiled and the ones it caught), and a rewrite gate exists
+that can judge a replacement case against exactly that evidence.
+
+**Decision.** `audit --fix` rewrites a weak case only where the case can be named and its block
+bounded, and accepts a rewrite only when it is strictly better: same name and place, k passes
+alone, its spec file still green, every line the original covered still covered, every planted bug
+the original caught still caught, more of the rest caught, and the rules registry clean. It
+removes a case only with the same proof `audit --pr` uses: caught nothing in the audit and nothing
+on a re-check against every bug that can be planted on its lines, no line of its own, and the
+suite's covered lines after the cut a superset of the lines before it. Plain `audit` still edits
+nothing. `--fix` is the one mode that spends tokens. The PR still waits for an explicit go-ahead:
+`audit --pr` (with or without `--fix`) or `covergen pr --from <journal>`, and both build it from
+the run's journal through the same function, with no third path to a push.
+
+**Consequences.** pytest, bun, cargo and rspec get no rewrites until their cases can be bounded
+and named, so on those runners `--fix` only reports. Equivalent mutants exist, so "every missed bug
+killed" is not demanded of a rewrite; the configured thresholds are. A rewrite can only add
+covered lines, never trade one for another. Because the journal is written before anything is
+pushed, a push that fails leaves the work in the checkout and a journal `pr --from` can finish.
