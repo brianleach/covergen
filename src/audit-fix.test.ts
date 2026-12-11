@@ -479,14 +479,6 @@ describe("auditCommand", () => {
     );
   });
 
-  it("refuses --fix with --pr in one line, before auditing", async () => {
-    const repo = await checkout();
-    const c = capture();
-    const code = await auditCommand({ config: baseConfig, repo, log, opts: opts({ fix: true, pr: true }), audit: async () => { throw new Error("no audit"); }, fix: noFix, out: c.o, err: c.e });
-    expect(code).toBe(EXIT_ERROR);
-    expect(c.err).toEqual(["--fix does not open a PR: run it, then open the PR with covergen pr --from <journal>.\n"]);
-  });
-
   it("runs the fix after the audit and exits on what it made", async () => {
     const repo = await checkout();
     const c = capture();

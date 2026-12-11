@@ -15,11 +15,22 @@ import { refreshBase } from "./base.js";
 import type { Config } from "./config.js";
 import { mutationScore, prBody, prTitle, specQuality, type MutationScore, type SpecQuality } from "./emit.js";
 import { changedFiles, listSources, matchesSources, toCwdRelative } from "./git.js";
-import { driftedSpecs, exploreBody, journalBody, journalTitle, unhashedSpecs, type RunJournal } from "./journal.js";
+import {
+  acceptedRewrites,
+  auditFixBody,
+  driftedAuditSpecs,
+  driftedSpecs,
+  exploreBody,
+  journalBody,
+  journalTitle,
+  provenRemovals,
+  unhashedSpecs,
+  type RunJournal,
+} from "./journal.js";
 import { ceilingHit, limitNote, totalTokens, type RunLimits } from "./limits.js";
 import type { Logger } from "./logger.js";
 import { orderTargetsByGap, orderTargetsByValue, RunFailed, runPipeline } from "./pipeline.js";
-import { dirtyPaths, openDraftPrs } from "./pr.js";
+import { dirtyPaths, openDraftPrs, specSizes } from "./pr.js";
 import type { Reverify } from "./reverify.js";
 import { getRunner } from "./runners/index.js";
 import { movementLine } from "./scope.js";
@@ -425,6 +436,56 @@ export interface PrFromJournalArgs {
 }
 
 /**
+ * An audit journal's PR: every spec the run changed, deletions included, as the
+ * run left them. A removal-only file counts as the lines cut out of it, since
+ * that is what a reviewer reads, so a big file with one case gone stays one
+ * small PR; a file with a rewrite counts whole.
+ */
+async function openAuditPrFromJournal(args: PrFromJournalArgs, openPr: typeof openDraftPrs): Promise<string[]> {
+  const { config, repo, journal, log } = args;
+  const rewrites = acceptedRewrites(journal);
+  const removals = provenRemovals(journal);
+  if (rewrites.length === 0 && removals.length === 0) {
+    throw new Error(`journal ${journal.id} rewrote no case and removed none, so there is nothing to open a PR with.`);
+  }
+  if (journal.status === "running") {
+    log.warn({ journal: journal.id }, "this journal was never closed, so check that no covergen run is still using this checkout");
+  }
+  const specHashes = journal.specHashes ?? {};
+  const files = Object.keys(specHashes);
+  if (files.length === 0) throw new Error(`journal ${journal.id} recorded no changed spec file, so there is nothing to commit.`);
+  const drift = await driftedAuditSpecs(repo.cwd, journal);
+  if (drift.length > 0) {
+    throw new Error(
+      `refusing to open a PR from journal ${journal.id}: ${drift.join(", ")}. ` +
+        "These changes were proven as the run left them, so put the files back or run the audit again.",
+    );
+  }
+  const rewritten = new Set(rewrites.map((e) => e.spec));
+  const measured = await specSizes(repo, files.filter((f) => rewritten.has(f)));
+  const sizes = files.map(
+    (path) =>
+      measured.find((m) => m.path === path) ?? {
+        path,
+        lines: removals.filter((e) => e.spec === path).reduce((sum, e) => sum + (e.endLine - e.startLine + 1), 0),
+      },
+  );
+  const urls = await openPr({
+    repo,
+    files,
+    title: journalTitle(journal),
+    body: auditFixBody(journal),
+    maxLines: args.prMaxLines ?? config.sweep.pr_max_lines,
+    sizes,
+    baseSha: journal.baseSha,
+    now: args.now,
+    suffixes: files.map((_, i) => (i === 0 ? "audit" : `audit-${i + 1}`)),
+  });
+  log.info({ repo: repo.name, journal: journal.id, urls, files: files.length }, "draft PR opened from an audit journal");
+  return urls;
+}
+
+/**
  * Open the draft PR a run never got to, from the journal it left behind.
  *
  * Nothing is regenerated and no gate is re-run: the accepted specs are already
@@ -440,6 +501,7 @@ export async function openPrFromJournal(args: PrFromJournalArgs): Promise<string
   if (journal.repo !== repo.name) {
     throw new Error(`journal ${journal.id} belongs to repo "${journal.repo}", not "${repo.name}".`);
   }
+  if (journal.kind === "audit") return openAuditPrFromJournal(args, openPr);
   if (journal.accepted.length === 0) {
     throw new Error(`journal ${journal.id} accepted no test, so there is nothing to open a PR with.`);
   }
