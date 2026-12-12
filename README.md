@@ -302,6 +302,36 @@ wrote them. `--fix` exits `0` when it rewrote or removed at least one case, `2`
 when it made no change, `130` on a signal, and `1` on dirty specs or a refused
 resume.
 
+#### Try it
+
+```bash
+npm run demo:audit-fix
+```
+
+No model, no key and no network: the generator replays canned replies from
+`fixtures/audit-fix/replies/`, the runner is the real vitest from this
+checkout, and everything happens in a temp copy of `fixtures/audit-fix` that is
+committed there with a synthetic identity and removed afterwards. It audits the
+fixture's five cases, runs `--fix`, audits again with `--deep`, builds the PR
+body from the journal, and runs the PR step against a fake executor that
+records the git and gh calls instead of running them. A second copy is stopped
+by a signal after its first decision and finished with `--resume`. The middle
+of the output reads:
+
+```
+rewritten src/cart.test.ts:26 "discounts a large cart": caught 0 of 5 -> 5 of 5, passes 3 of 3
+rewritten src/cart.test.ts:34 "ships a large cart for free": caught 1 of 5 -> 5 of 5, passes 3 of 3
+frozen src/cart.test.ts:41 "charges a flat rate on a small cart": weak_assertions after 2 rounds
+removed src/cart.test.ts:18 "keeps the items it was given": caught 0 of 2 on the re-check, no covered line lost
+...
+files the PR would commit: src/cart.test.ts
+```
+
+followed by the before and after audits, the kill and resume reaching the same
+spec text and journal entries, and the PR body preview. It ends with `audit fix
+demo: every expected outcome was produced`, or exits `1` naming what was
+missing. `src/audit-fix-demo.test.ts` runs the same thing under `npm test`.
+
 Exit codes: `0` at least one test was accepted, `2` nothing was accepted (a
 normal outcome, not an error), `1` something broke, `130` a signal stopped the run
 (see "Killing a run"). `preflight` exits `0` on OK and `1` on FAIL. `audit` exits

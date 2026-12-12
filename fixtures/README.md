@@ -2,7 +2,7 @@
 
 One tiny repository per runner covergen claims to support. Each has exactly one
 covered function and one deliberately uncovered one, so a coverage run has a
-known right answer. The two `audit-*` fixtures are the exception: their point is
+known right answer. The three `audit-*` fixtures are the exception: their point is
 the tests rather than the sources, so `covergen audit` has a known right answer
 too. There is no network access and no install step: every
 fixture resolves its runner from this checkout's own `node_modules`, which is
@@ -25,6 +25,7 @@ toolchain is not installed is skipped rather than failed.
 | `node-test-min` | node-test | Node 22 or newer; `tsx` from this repo |
 | `audit-vitest` | vitest | `@vitest/coverage-v8` from this repo. Deliberately bad tests: one case of every shape `covergen audit` has a verdict for |
 | `audit-go` | go | `go` on PATH. One `TestXxx` that calls the code and asserts nothing |
+| `audit-fix` | vitest | `@vitest/coverage-v8` from this repo, and `git` on PATH. A shopping-cart module and one spec with a case of every shape `audit --fix` acts on (kept, removed, rewritten on round one, rewritten on round two, frozen), canned rewrites in `replies/` and the replay generator in `replay.ts`. Driven by `npm run demo:audit-fix` and `src/audit-fix-demo.test.ts` against a committed temp copy, never in place |
 | `explore-app` | none (explore) | A Chromium the pinned `@playwright/test` can launch (`npx playwright install chromium`, or `COVERGEN_BROWSER_PATH`). Not a coverage fixture: a notes app behind a cookie login, one existing Playwright spec and canned generator replies, driven by `npm run demo:explore` and `src/explore-demo.test.ts` against a temp copy |
 | `corpus/mini-repo` | none | Not a runner fixture: input for the corpus builder's pairing tests in `scripts/corpus/corpus.test.ts`, never executed |
 | `rust-min` | cargo | `cargo llvm-cov` on PATH, plus the LLVM tools: `rustup component add llvm-tools-preview`, or `LLVM_COV` and `LLVM_PROFDATA` pointing at the system binaries |
