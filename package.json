@@ -38,6 +38,7 @@
     "start": "node dist/cli.js",
     "test": "vitest run",
     "demo:explore": "tsx scripts/explore-demo.ts",
+    "demo:audit-fix": "tsx scripts/audit-fix-demo.ts",
     "test:watch": "vitest",
     "hooks:install": "git config core.hooksPath .githooks",
     "leak-check": "scripts/leak-check.sh",
