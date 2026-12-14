@@ -78,6 +78,14 @@ repos:
     runner: go
     sources: ["**/*.go"]
     exclude: ["**/*_test.go"]
+  # The audit fix demo's suite, driven by scripts/audit-fix-demo.ts against a
+  # temp copy: one case of every shape `audit --fix` acts on.
+  - name: audit-fix
+    root: ..
+    cwd: fixtures/audit-fix
+    runner: vitest
+    sources: ["src/**/*.ts"]
+    sweep: false
   # Explore mode's demo target, driven by scripts/explore-demo.ts against a
   # temp copy. Only the explore: block is read; runner and sources satisfy the
   # schema, and sweep: false keeps it out of `sweep --all`.
