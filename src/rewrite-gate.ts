@@ -235,9 +235,10 @@ export async function evaluateRewrite(args: RewriteArgs): Promise<RewriteGateRes
       }
     }
 
-    // 9. Replant what the audit planted. An id that no longer reproduces means
-    // the evidence is stale: the case is skipped and the audit should run again.
-    const replanted = await mutantsById(repo, target.plantedIds ?? []);
+    // 9. Replant what the audit planted. An id that no longer reproduces, or
+    // whose line no longer fingerprints the same, means the evidence is stale:
+    // the case is skipped and the audit should run again.
+    const replanted = await mutantsById(repo, target.plantedIds ?? [], target.plantedLines);
     if (replanted.moved.length > 0) {
       return {
         status: "source_moved",

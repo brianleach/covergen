@@ -13,6 +13,7 @@ import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { AuditedCase } from "./audit.js";
 import { loadConfig } from "./config.js";
+import { lineFingerprint, parseMutantId } from "./replant.js";
 import { replaceCase, evaluateRewrite, type RewriteArgs } from "./rewrite-gate.js";
 import { casesIn, jsCases } from "./runners/cases.js";
 import type { RepoConfig, RunOptions, RunResult, Runner } from "./types.js";
@@ -332,6 +333,25 @@ describe("evaluateRewrite", () => {
     expect(result.status).toBe("source_moved");
     expect(result.error).toContain("src/rates.ts#m8-relational");
     expect(await g.restored()).toBe(true);
+  });
+
+  it("returns source_moved naming the id when its line was edited since the audit but keeps the same operator", async () => {
+    const repo = await checkout();
+    const path = join(repo.cwd, SOURCE);
+    const lines = (await readFile(path, "utf8")).split("\n");
+    const plantedLines = Object.fromEntries((weakCase.plantedIds ?? []).map((id) => [id, lineFingerprint(lines[(parseMutantId(id)?.line ?? 0) - 1] ?? "")]));
+    // Same operators on the same line, different text: the id alone would replant a different bug.
+    await writeFile(path, (await readFile(path, "utf8")).replace("if (amount > 1000) {", "if (amount > 2000) {"), "utf8");
+    const g = await gate({ repo, target: { ...weakCase, plantedLines } });
+    const result = await g.run();
+    expect(result.status).toBe("source_moved");
+    expect(result.error).toContain("src/rates.ts#m8-relational");
+    expect(result.error).not.toContain("src/rates.ts#m9-return");
+    expect(await g.restored()).toBe(true);
+    // Without the fingerprints, as an old report reads, the edit goes unnoticed and the rewrite is judged.
+    const old = await gate({ repo });
+    expect((await old.run()).status).not.toBe("source_moved");
+    expect(await old.restored()).toBe(true);
   });
 
   it("returns source_moved when the spec no longer has the case by that name", async () => {

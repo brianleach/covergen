@@ -33,7 +33,7 @@ import { discardCoverageDir, readLcov } from "./lcov.js";
 import { ceilingHit, type RunLimits } from "./limits.js";
 import type { Logger } from "./logger.js";
 import { generateMutants } from "./mutate.js";
-import { qualifiedMutantId } from "./replant.js";
+import { lineFingerprint, qualifiedMutantId } from "./replant.js";
 import { ruleViolations } from "./rules.js";
 import { getRunner } from "./runners/index.js";
 import type { CoverageMap, RepoConfig, RunnerName, Runner, TestCase } from "./types.js";
@@ -70,6 +70,12 @@ export interface AuditedCase {
   covered?: string[];
   plantedIds?: string[];
   caughtIds?: string[];
+  /**
+   * Each planted id's fingerprint of the unmutated line it edits
+   * (`lineFingerprint`), so a replant can tell an edited line from the one the
+   * audit broke. Absent on a report written before it was recorded.
+   */
+  plantedLines?: Record<string, string>;
 }
 
 export interface SpecCost {
@@ -275,6 +281,8 @@ export interface PlantedBugs {
   plantedIds: string[];
   /** The subset of `plantedIds` this case failed on. */
   caughtIds: string[];
+  /** Each id in `plantedIds` to the `lineFingerprint` of the unmutated line it edits. */
+  plantedLines: Record<string, string>;
 }
 
 export interface PlantOptions {
@@ -293,7 +301,7 @@ export interface PlantOptions {
  * planted bug in the tree.
  */
 export async function plantBugs(repo: RepoConfig, runner: Runner, spec: string, filter: string | undefined, covered: Iterable<string>, opts: PlantOptions, timeoutMs: number): Promise<PlantedBugs> {
-  const out: PlantedBugs = { planted: 0, caught: 0, plantedIds: [], caughtIds: [] };
+  const out: PlantedBugs = { planted: 0, caught: 0, plantedIds: [], caughtIds: [], plantedLines: {} };
   let attempted = 0;
   for (const [path, lines] of byFile(new Set(covered))) {
     if (out.planted >= opts.max || attempted >= opts.attempts) break;
@@ -306,6 +314,7 @@ export async function plantBugs(repo: RepoConfig, runner: Runner, spec: string, 
     }
     const bugs = generateMutants({ path, language: repo.language, source: original, lines, max: opts.attempts - attempted });
     if (bugs.length === 0) continue;
+    const originalLines = original.split("\n");
     try {
       for (const bug of bugs) {
         if (out.planted >= opts.max || attempted >= opts.attempts) break;
@@ -317,6 +326,7 @@ export async function plantBugs(repo: RepoConfig, runner: Runner, spec: string, 
         const id = qualifiedMutantId(path, bug.id);
         out.planted += 1;
         out.plantedIds.push(id);
+        out.plantedLines[id] = lineFingerprint(originalLines[bug.line - 1] ?? "");
         if (!run.ok) {
           out.caught += 1;
           out.caughtIds.push(id);
@@ -414,7 +424,7 @@ export async function runAudit(args: AuditArgs): Promise<AuditReport> {
         uniqueLines: unique,
         durationMs: (measured[i] as { durationMs: number }).durationMs,
         covered: sortedKeys(covered),
-        ...(bugs ? { plantedIds: bugs.plantedIds, caughtIds: bugs.caughtIds } : {}),
+        ...(bugs ? { plantedIds: bugs.plantedIds, caughtIds: bugs.caughtIds, plantedLines: bugs.plantedLines } : {}),
       });
     }
   }
