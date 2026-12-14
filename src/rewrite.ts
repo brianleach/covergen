@@ -44,8 +44,8 @@ export interface RewriteCaseOutcome {
 }
 
 /** Planted bugs by id, with their descriptions, skipping any that no longer reproduce (the gate reports those). */
-async function bugsFor(repo: RepoConfig, ids: readonly string[]): Promise<PlantedBug[]> {
-  const { mutants } = await mutantsById(repo, ids);
+async function bugsFor(repo: RepoConfig, ids: readonly string[], lines: AuditedCase["plantedLines"]): Promise<PlantedBug[]> {
+  const { mutants } = await mutantsById(repo, ids, lines);
   return mutants.map((m) => ({ id: m.id, line: m.mutant.line, description: m.mutant.description }));
 }
 
@@ -87,8 +87,9 @@ export async function rewriteCase(args: RewriteCaseArgs): Promise<RewriteCaseOut
   const survivors = await bugsFor(
     repo,
     (target.plantedIds ?? []).filter((id) => !caught.has(id)),
+    target.plantedLines,
   );
-  const originalCaught = await bugsFor(repo, [...caught]);
+  const originalCaught = await bugsFor(repo, [...caught], target.plantedLines);
   const sources: { path: string; text: string }[] = [];
   for (const path of coveredPaths(target.covered ?? [])) {
     const text = await readFile(join(repo.cwd, path), "utf8").catch(() => undefined);

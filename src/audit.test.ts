@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { auditMarkdown, caseBody, plantBugs, runAudit, sortedKeys, sourceLines, staticReason, totalsOf, verdictFor, type AuditedCase, type AuditReport } from "./audit.js";
+import { lineFingerprint } from "./replant.js";
 import { loadConfig } from "./config.js";
 import { createLogger } from "./logger.js";
 import type { CoverageMap, RepoConfig, RunOptions, RunResult, Runner } from "./types.js";
@@ -183,6 +184,11 @@ describe("plantBugs", () => {
       caught: 1,
       plantedIds: ["src/rates.ts#m3-numeric", "src/rates.ts#m3-return", "src/rates.ts#m8-relational"],
       caughtIds: ["src/rates.ts#m3-return"],
+      plantedLines: {
+        "src/rates.ts#m3-numeric": lineFingerprint("  return Math.round(amount * (1 + rate));"),
+        "src/rates.ts#m3-return": lineFingerprint("  return Math.round(amount * (1 + rate));"),
+        "src/rates.ts#m8-relational": lineFingerprint("  if (amount > 1000) {"),
+      },
     });
     expect(await readFile(join(repo.cwd, SOURCE), "utf8")).toBe(pristine);
   });
@@ -196,6 +202,9 @@ describe("plantBugs", () => {
     expect(bugs.planted).toBe(2);
     expect(bugs.plantedIds).toEqual(["src/rates.ts#m8-condition", "src/rates.ts#m8-numeric"]);
     expect(bugs.plantedIds).not.toContain("src/rates.ts#m3-numeric");
+    // A fingerprint for every bug that compiled, and none for the ones that did not.
+    expect(Object.keys(bugs.plantedLines)).toEqual(bugs.plantedIds);
+    expect(bugs.plantedLines["src/rates.ts#m3-numeric"]).toBeUndefined();
     expect(runs).toHaveLength(5);
   });
 
@@ -203,7 +212,7 @@ describe("plantBugs", () => {
     const repo = await checkout();
     const { runner, runs } = bugRunner(() => UNCOMPILED);
     const bugs = await plantBugs(repo, runner, "src/rates.test.ts", undefined, ALL_LINES, { max: 2, attempts: 4 }, 1000);
-    expect(bugs).toEqual({ planted: 0, caught: 0, plantedIds: [], caughtIds: [] });
+    expect(bugs).toEqual({ planted: 0, caught: 0, plantedIds: [], caughtIds: [], plantedLines: {} });
     expect(runs).toHaveLength(4);
   });
 });
@@ -267,6 +276,7 @@ describe("runAudit evidence", () => {
     const high = by("handles a high amount");
     expect(high?.covered).toEqual(["src/rates.ts:8", "src/rates.ts:9", "src/rates.ts:11"]);
     expect(high?.plantedIds).toHaveLength(config.mutation.max_mutants);
+    expect(Object.keys(high?.plantedLines ?? {})).toEqual(high?.plantedIds);
     expect(high?.caught).toBe(0);
   });
 
@@ -274,9 +284,10 @@ describe("runAudit evidence", () => {
     const report = await audit();
     const bare: AuditReport = {
       ...report,
-      repos: report.repos.map((r) => ({ ...r, auditedCases: r.auditedCases.map(({ covered: _c, plantedIds: _p, caughtIds: _k, ...rest }) => rest) })),
+      repos: report.repos.map((r) => ({ ...r, auditedCases: r.auditedCases.map(({ covered: _c, plantedIds: _p, caughtIds: _k, plantedLines: _l, ...rest }) => rest) })),
     };
     expect(report.repos[0]?.auditedCases.some((c) => c.covered !== undefined)).toBe(true);
+    expect(report.repos[0]?.auditedCases.some((c) => c.plantedLines !== undefined)).toBe(true);
     expect(auditMarkdown(report)).toBe(auditMarkdown(bare));
   });
 });
