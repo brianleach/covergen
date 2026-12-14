@@ -188,7 +188,7 @@ describe("runRemoval", () => {
     expect(mutantRuns.map((c) => c.caseFilter)).toEqual(["leaves its arguments alone", "leaves its arguments alone"]);
     expect(calls.filter((c) => c.coverage && c.files.length === 0)).toHaveLength(2);
     expect(opened[0]?.files).toEqual([SPEC]);
-    expect(opened[0]?.title).toBe("covergen audit: 1 test proposed for removal in audit-vitest");
+    expect(opened[0]?.title).toBe("covergen audit: 1 test removed in audit-vitest");
     expect(opened[0]?.body).toContain("| src/rates.test.ts:19 | leaves its arguments alone | weak_dynamic, redundant | 0 of 2 in the audit, 0 of 2 on the re-check | 0 of 2 | 0.3 |");
     expect(opened[0]?.body).toContain("Not proposed: repair these instead");
     expect(opened[0]?.body).toContain("handles a high amount: 3 lines nothing else covers");

@@ -91,6 +91,10 @@ export interface RemovalEntry {
   durationMs: number;
   /** Planted bugs run against this case alone just before the cut. All of them survived. */
   rechecked?: number;
+  /** What the audit flagged it for, for the PR body. Absent on a journal written before it was recorded. */
+  flags?: string[];
+  /** Source lines it covered, none of them its own. Absent on an older journal. */
+  coveredLines?: number;
   /**
    * Set when the suite after the cut covered every line it covered just before
    * it, measured as sets of lines on the current checkout, not as a count.
@@ -125,6 +129,26 @@ export interface RewriteEntry {
   reason?: string;
 }
 
+/** A case the removal planned and the re-check took back out of the plan, and why. */
+export interface KeptEntry {
+  spec: string;
+  case: string;
+  line: number;
+  /** Planted bugs it failed on in the re-check, over the ones it ran against. */
+  caught: number;
+  rechecked: number;
+  reason: string;
+}
+
+/** A weak case `audit --pr` held back because it is the only coverage of some line. */
+export interface RepairEntry {
+  spec: string;
+  case: string;
+  line: number;
+  uniqueLines: number;
+  reason?: string;
+}
+
 export interface RunJournal {
   version: number;
   id: string;
@@ -149,6 +173,12 @@ export interface RunJournal {
   kind?: "unit" | "explore" | "audit";
   /** Audit only: the JSON audit report the run decided from, under the state directory. */
   auditReport?: string;
+  /** Audit only: the audit's one-sentence lead, so the PR body needs no report. */
+  lead?: string;
+  /** Audit only: removal candidates the re-check kept. */
+  kept?: KeptEntry[];
+  /** Audit only: weak cases held back from removal because each is some line's only coverage. */
+  repair?: RepairEntry[];
   /** Audit only: every weak case the run decided, in the order it decided them. */
   rewritten?: RewriteEntry[];
   /**
@@ -272,8 +302,27 @@ export function unhashedSpecs(journal: RunJournal): string[] {
   return [...latest].filter(([, entry]) => !entry.specHash).map(([spec]) => spec);
 }
 
+/** Accepted rewrites in an audit journal. */
+export const acceptedRewrites = (journal: RunJournal): RewriteEntry[] => (journal.rewritten ?? []).filter((e) => e.status === "accepted");
+
+/**
+ * Removals in an audit journal that stand: the ones the suite comparison
+ * proved. A reverted run records its candidates without that proof.
+ */
+export const provenRemovals = (journal: RunJournal): RemovalEntry[] => (journal.removed ?? []).filter((e) => e.coverage === "superset");
+
+const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? "" : "s"}`;
+
 export function journalTitle(journal: RunJournal): string {
   const n = journal.accepted.length;
+  if (journal.kind === "audit") {
+    const rewrites = acceptedRewrites(journal).length;
+    const removals = provenRemovals(journal).length;
+    const what = [rewrites > 0 ? `${plural(rewrites, "test")} rewritten` : "", removals > 0 ? `${rewrites > 0 ? removals : plural(removals, "test")} removed` : ""]
+      .filter(Boolean)
+      .join(" and ");
+    return `covergen audit: ${what || "0 tests changed"} in ${journal.repo}`;
+  }
   if (journal.kind === "explore") return `covergen explore: ${n} end to end ${n === 1 ? "spec" : "specs"} accepted in ${journal.repo}`;
   return `covergen: ${n} ${n === 1 ? "test" : "tests"} accepted in ${journal.repo}`;
 }
@@ -349,6 +398,119 @@ export function exploreBody(journal: RunJournal): string {
   out.push(
     "",
     `How it was checked: every spec passed the static rules, ran k times in a row against the target, and failed with its main action commented out. A spec is refused as ${exploreRuleIds.map((id) => `\`${id}\``).join(", ")}. Nothing was regenerated for this PR; the files are the ones the run left, checked against the hashes it recorded.`,
+  );
+  return out.join("\n");
+}
+
+const firstLine = (text: string): string => text.split("\n")[0] ?? "";
+
+/**
+ * The PR body for an audit run, from its journal alone: before and after
+ * evidence for every rewrite, the proof for every removal, and every case the
+ * run looked at and left as it was. Nothing is re-run and no model is called.
+ */
+export function auditFixBody(journal: RunJournal): string {
+  const rewrites = acceptedRewrites(journal);
+  const removals = provenRemovals(journal);
+  const unchanged = (journal.rewritten ?? []).filter((e) => e.status !== "accepted");
+  const kept = journal.kept ?? [];
+  const repair = journal.repair ?? [];
+  const left = unchanged.length + kept.length + repair.length;
+  const savedMs = removals.reduce((sum, e) => sum + e.durationMs, 0);
+  const out = [
+    `# ${journalTitle(journal)}`,
+    "",
+    `${plural(rewrites.length, "case")} rewritten, ${removals.length} removed, ${left} left as ${left === 1 ? "it was" : "they were"}. ` +
+      `The removals give back ${(savedMs / 1000).toFixed(1)} seconds of every full run. ${journal.tokens.toLocaleString("en-US")} tokens spent.`,
+    "",
+  ];
+  if (journal.lead) out.push(journal.lead, "");
+  out.push(`From the run journal \`${journal.id}\`, a run that ended ${journal.status}${journal.reason ? `: ${journal.reason}` : "."}`, "");
+
+  if (rewrites.length > 0) {
+    out.push(
+      "## Rewritten",
+      "",
+      "The diff shows the code; this table shows the evidence.",
+      "",
+      "| spec | case | why before | planted bugs caught | lines covered | passes | rules |",
+      "| --- | --- | --- | --- | --- | --- | --- |",
+    );
+    for (const e of rewrites) {
+      const why = [e.flagsBefore.join(", "), e.reasonBefore ?? ""].filter(Boolean).join(": ");
+      out.push(
+        `| ${cell(`${e.spec}:${e.line}`)} | ${cell(e.case)} | ${cell(why)} | ${e.caughtBefore} of ${e.plantedBefore} -> ${e.caughtAfter ?? 0} of ${e.plantedAfter ?? 0} | ` +
+          `${e.coveredBefore} -> ${e.coveredAfter ?? e.coveredBefore} | ${e.passes ?? 0} of ${e.passes ?? 0} | clean |`,
+      );
+    }
+    out.push("");
+  }
+
+  if (removals.length > 0) {
+    out.push(
+      "## Removed",
+      "",
+      "| spec | case | why | planted bugs caught | lines only this case covers | seconds saved per run |",
+      "| --- | --- | --- | --- | --- | --- |",
+    );
+    for (const e of removals) {
+      out.push(
+        `| ${cell(`${e.spec}:${e.startLine}`)} | ${cell(e.case)} | ${cell((e.flags ?? [e.verdict]).join(", "))} | 0 of ${e.planted} in the audit, 0 of ${e.rechecked ?? 0} on the re-check | ` +
+          `0 of ${e.coveredLines ?? e.uniqueLines} | ${(e.durationMs / 1000).toFixed(1)} |`,
+      );
+    }
+    out.push(
+      "",
+      "After the cut the whole suite covered every line it covered before the cut, compared as sets of lines on this checkout rather than as a count.",
+      "",
+    );
+  }
+
+  if (left > 0) {
+    out.push("## Not changed", "");
+    if (unchanged.length > 0) {
+      out.push("Rewrites the gate did not accept, each left exactly as it was:", "");
+      for (const e of unchanged) out.push(`- ${e.spec}:${e.line} ${e.case}: ${e.status}${e.reason ? `: ${firstLine(e.reason)}` : ""}`);
+      out.push("");
+    }
+    if (kept.length > 0) {
+      out.push("### Kept after the re-check", "", "The audit proposed each of these for removal, and each was taken back out before the cut.", "");
+      for (const k of kept) {
+        const why = k.caught > 0 ? `caught ${k.caught} of ${k.rechecked} planted bugs when it ran alone again, so it checks something after all` : k.reason.replace(/^kept: /, "");
+        out.push(`- ${k.spec}:${k.line} ${k.case}: ${why}`);
+      }
+      out.push("");
+    }
+    if (repair.length > 0) {
+      out.push(
+        "### Not proposed: repair these instead",
+        "",
+        "Each of these checks nothing either, and each is the only thing covering a line. Deleting one would lose coverage, so it wants a real assertion rather than a delete.",
+        "",
+      );
+      for (const r of repair) out.push(`- ${r.spec}:${r.line} ${r.case}: ${plural(r.uniqueLines, "line")} nothing else covers${r.reason ? `. ${r.reason}` : ""}`);
+      out.push("");
+    }
+  }
+
+  out.push("## How it was checked", "");
+  if (rewrites.length > 0) {
+    out.push(
+      "A rewrite was accepted only when it kept the case's name and place, passed k times in a row alone, left its spec file green, still covered every line the original covered, still caught every planted bug the original caught and caught more of the rest, and passed the rules registry.",
+    );
+  }
+  if (removals.length > 0) {
+    out.push(
+      "A case was removed only when it caught no planted bug in the audit and none when it ran alone again against every bug that could be planted on the lines it covers, covered no line nothing else covers, and the suite covered every line after the cut that it covered before it.",
+    );
+  }
+  out.push(
+    "",
+    rewrites.length > 0
+      ? "The rewrites were written by a model and accepted only by that gate. The removals involved no model. A human reviews it like any code."
+      : "No model was involved in it: the cases were chosen by the assertion rules and by planting bugs on the lines each case runs. A human reviews it like any code.",
+    "",
+    "Nothing was regenerated for this PR; the files are the ones the run left, checked against the hashes it recorded.",
   );
   return out.join("\n");
 }

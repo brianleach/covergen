@@ -3,8 +3,9 @@
  *
  * The audit names weak and redundant cases; this rewrites the weak ones it can
  * bound and prove better, then removes the redundant ones the removal proof
- * clears, all in the working tree. It never branches, pushes or opens a PR:
- * `covergen pr --from <journal>` is the explicit step after it.
+ * clears, all in the working tree. It never branches, pushes or opens a PR
+ * itself: `--pr` on the same command, or `covergen pr --from <journal>` after
+ * it, opens one from the journal this writes, and both build the same PR.
  *
  * It borrows every convention of a unit run rather than inventing its own. A
  * journal is rewritten after each decision, so a killed run can be finished
@@ -19,7 +20,7 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { watchForAbort, type AbortWatch, type Guarded } from "./abort.js";
-import { writeAuditJson, type AuditedCase, type AuditReport } from "./audit.js";
+import { auditLead, writeAuditJson, type AuditedCase, type AuditReport } from "./audit.js";
 import { stateDirFor, type Config } from "./config.js";
 import {
   driftedAuditSpecs,
@@ -38,7 +39,7 @@ import { ceilingHit, totalTokens, type LimitKind, type RunLimits } from "./limit
 import type { Logger } from "./logger.js";
 import { createGenerators, type Generators } from "./pipeline.js";
 import { runCmd, type CmdExec } from "./pr.js";
-import { dirtySpecs, proposable, proveRemoval, removalEntryOf, specTexts, type KeptCase, type RemovalCandidate } from "./removal.js";
+import { dirtySpecs, keptEntryOf, proposable, proveRemoval, removalEntryOf, specTexts, type KeptCase, type RemovalCandidate } from "./removal.js";
 import { rewriteCase } from "./rewrite.js";
 import { replaceCase } from "./rewrite-gate.js";
 import { coveredPaths } from "./rewrite-prompt.js";
@@ -241,6 +242,7 @@ export async function runAuditFix(args: AuditFixArgs): Promise<AuditFixSummary> 
     const reportPath = resolve(args.reportPath ?? join(stateDir, "runs", `${journal.id}.audit.json`));
     await writeAuditJson(reportPath, report);
     journal.auditReport = reportPath;
+    journal.lead = auditLead(report);
   }
 
   const priorTokens = journal.tokens;
@@ -381,6 +383,7 @@ export async function runAuditFix(args: AuditFixArgs): Promise<AuditFixSummary> 
     // A signal during the proof put every guarded file back, so nothing is recorded.
     if (watch.aborted()) return { kept: [] };
     const keptCases = proof.plan.kept ?? [];
+    journal.kept = keptCases.map(keptEntryOf);
     if (proof.status !== "proven") {
       journal.removed = [];
       return { kept: keptCases, note: proof.reason };

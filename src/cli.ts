@@ -26,6 +26,7 @@ import { showFlowPrompt } from "./explore-prompt.js";
 import { indexSpecs, loadSpecs } from "./explore-specs.js";
 import { matchesSources } from "./git.js";
 import { readJournal } from "./journal.js";
+import type { openDraftPrs } from "./pr.js";
 import { readLcov } from "./lcov.js";
 import { createLimits, limitNote, parseCeiling, totalTokens } from "./limits.js";
 import { createLogger, type Logger } from "./logger.js";
@@ -176,8 +177,9 @@ export interface AuditOpts {
 }
 
 /**
- * `covergen audit`. Plain and --pr are as they always were; --fix (or --resume)
- * is the only mode that edits the checkout or calls a model.
+ * `covergen audit`. Plain reports only and --pr opens a removal PR; --fix (or
+ * --resume) is the only mode that calls a model, and with --pr it opens the PR
+ * from its journal exactly as `covergen pr --from` would.
  */
 export async function auditCommand(args: {
   config: Config;
@@ -188,6 +190,8 @@ export async function auditCommand(args: {
   audit?: typeof runAudit;
   removal?: typeof runRemoval;
   fix?: typeof runAuditFix;
+  /** Injected in tests so --fix --pr opens no real PR. */
+  openPr?: typeof openDraftPrs;
   out?: (text: string) => void;
   err?: (text: string) => void;
 }): Promise<number> {
@@ -195,10 +199,6 @@ export async function auditCommand(args: {
   const out = args.out ?? ((text: string) => process.stdout.write(text));
   const err = args.err ?? ((text: string) => process.stderr.write(text));
   const fixing = opts.fix === true || opts.resume !== undefined;
-  if (fixing && opts.pr) {
-    err("--fix does not open a PR: run it, then open the PR with covergen pr --from <journal>.\n");
-    return EXIT_ERROR;
-  }
   const maxFixes = parseCeiling(opts.maxFixes, "--max-fixes", DEFAULT_MAX_FIXES);
 
   let report: AuditReport | undefined;
@@ -244,7 +244,15 @@ export async function auditCommand(args: {
       out(`Finish the run with: covergen audit --repo ${repo.name} --resume ${summary.journal}\n`);
       return EXIT_ABORTED;
     }
-    return fixesMade(summary) > 0 ? EXIT_OK : EXIT_NONE_ACCEPTED;
+    if (fixesMade(summary) === 0) return EXIT_NONE_ACCEPTED;
+    if (opts.pr) {
+      // The same function and the same file pr --from uses, so the two cannot
+      // open different PRs for one run.
+      const journal = await readJournal(summary.journal);
+      const urls = await openPrFromJournal({ config, repo, journal, log, ...(args.openPr ? { openPr: args.openPr } : {}) });
+      out(`Audit fix PR: ${urls.join(", ")}\n`);
+    }
+    return EXIT_OK;
   }
 
   if (opts.pr && report) {
@@ -542,9 +550,9 @@ export function buildProgram(): Command {
     .option("--limit <n>", "audit at most this many spec files, cheapest-value first", "0")
     .option("--report <path>", "write the JSON report to this path")
     .option("--deep", "plant bugs against every case, not only the ones the static pass flagged", false)
-    .option("--pr", "open a draft PR proposing the removal of the cases that catch nothing and cover nothing unique", false)
+    .option("--pr", "the go-ahead to open a draft PR: alone, for removing the cases that catch nothing and cover nothing unique; with --fix, for everything the run changed", false)
     .option("--min-savings-ms <n>", "leave a case alone unless cutting it gives back at least this many ms per run", "0")
-    .option("--fix", "rewrite the weak cases and remove the redundant ones in the checkout; calls the generator backend, opens no PR", false)
+    .option("--fix", "rewrite the weak cases and remove the redundant ones in the checkout; calls the generator backend. With --pr, opens the draft PR from the run's journal", false)
     .option("--max-fixes <n>", "with --fix, rewrite at most this many cases per run", String(DEFAULT_MAX_FIXES))
     .option("--resume <journal>", "finish an audit --fix run from its journal, without auditing again (implies --fix)")
     .action(async (opts: AuditOpts) => {

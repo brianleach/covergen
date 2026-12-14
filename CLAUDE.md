@@ -51,7 +51,8 @@ cli: covergen run --repo X --file path   |   covergen sweep --repo X --changed-s
 | `src/emit.ts` | Write accepted tests, revert on failure, PR body |
 | `src/pipeline.ts` | Orchestrates one run end to end, writes RunSummary |
 | `src/cli.ts` | commander entrypoint |
-| `src/audit.ts` | Audit mode (`covergen audit`): the rules registry and the planted-bug spot-check pointed at the tests a repo already has, reporting `keeps`/`weak_static`/`weak_dynamic`/`redundant` per case. Reports only, never edits |
+| `src/audit.ts` | Audit mode (`covergen audit`): the rules registry and the planted-bug spot-check pointed at the tests a repo already has, reporting `keeps`/`weak_static`/`weak_dynamic`/`redundant` per case. Plain `audit` reports only; `--fix` edits the checkout; `--pr` is the go-ahead to open a PR |
+| `src/removal.ts` | `audit --pr` and the removal half of `audit --fix`: plan the cut, re-check each case against every plantable bug, cut, prove the suite's covered lines a superset, write the journal, open the PR from it |
 | `src/audit-fix.ts`, `src/rewrite*.ts` | `audit --fix`: plan, rewrite weak cases through the rewrite gate (`rewrite-gate.ts`, `rewrite-prompt.ts`, `rewrite.ts`), remove proven-redundant ones via `removal.ts`, journal after every decision, `--resume` |
 | `src/explore*.ts` | Explore mode (`covergen explore --dry-run`): read-only crawl of a live web app, flow model, ranking, matching against existing Playwright specs, uncovered-flow report. Design in `docs/explore-mode.md` |
 | `idioms/*.md` | Per-runner idiom packs, loaded verbatim into the stable prompt block |
@@ -60,7 +61,7 @@ cli: covergen run --repo X --file path   |   covergen sweep --repo X --changed-s
 
 - Lean. No abstractions for hypothetical futures. Tests are `*.test.ts` beside source.
 - Never run a model in CI. Generated tests are committed and reviewed like any code.
-- Never open a PR without an explicit go-ahead. `sweep --pr` and `pr --from` are the only two, and the only paths that push or open one; every other run leaves the work in the checkout. `pr --from` regenerates nothing: it opens the PR for the specs a journal already names.
+- Never open a PR without an explicit go-ahead. `sweep --pr`, `audit --pr` and `pr --from` are the only paths that push or open one; every other run leaves the work in the checkout. `pr --from` regenerates nothing: it opens the PR for the specs a journal already names, and `audit --pr` (with or without `--fix`) opens its PR through the same function from the journal it wrote.
 - The Anthropic key never enters process.env. It goes from .env to the client via PipelineArgs.apiKey.
 - Acceptance is per test case: passes k times AND newlyCovered.length > 0 AND lost.length === 0 AND every repo.validate command exits 0 AND, when the mutation spot-check is enabled and produced mutants, at least min_killed of them made the test fail.
 - Repaired candidates pass the same rules registry as initial candidates. Final combined spec files pass k times and validate before the run succeeds.
