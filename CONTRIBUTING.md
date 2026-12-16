@@ -14,7 +14,7 @@ npm test            # vitest run
 npm run build       # tsc into dist/
 ```
 
-Those three must be green before a pull request is ready. CI runs them on Node 22
+Those three must be green before a pull request is ready. CI runs them on Node 26
 and also installs Bun, Python, Go and the Rust coverage tooling so the fixture
 tests under `fixtures/` run for real instead of skipping. A fixture whose
 toolchain is missing on your machine skips rather than fails, so a green local
