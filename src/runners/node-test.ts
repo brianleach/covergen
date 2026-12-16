@@ -16,7 +16,7 @@ import { dirname, join } from "node:path";
 import { globToRegExp } from "../git.js";
 import { normalizePath } from "../lcov.js";
 import type { NodeTestOptions, PreflightOptions, RepoConfig, RunOptions, RunResult, Runner, TestCase } from "../types.js";
-import { casesIn, jsCases } from "./cases.js";
+import { casesIn, escapeRegExp, jsCases } from "./cases.js";
 import { coverageOutDir, resolveLcov, runCommand, withPrefix, type ExecFn } from "./exec.js";
 import { escapeGlob } from "./glob.js";
 
@@ -61,10 +61,6 @@ export function nodeTestSettings(repo: RepoConfig): { command: string[]; testGlo
  */
 export function literalTestPath(path: string): string {
   return path.replace(/[*?[{(]/g, (c) => `[${c}]`);
-}
-
-function escapeRegExp(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 /**

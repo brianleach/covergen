@@ -46,6 +46,15 @@ export function pytestCases(text: string): TestCase[] {
   return scan(text, PY_CASE, 1);
 }
 
+/**
+ * A case name as a regex that matches it literally, for runners whose name
+ * filter takes a pattern (node --test-name-pattern, bun -t). Case names hold
+ * parentheses and dots often enough that an unescaped one selects nothing.
+ */
+export function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 /** Read one spec file and list its cases. An unreadable file has no cases, and never throws. */
 export async function casesIn(
   repo: RepoConfig,

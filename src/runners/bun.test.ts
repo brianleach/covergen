@@ -163,6 +163,56 @@ describe("bun run", () => {
   });
 });
 
+describe("bun case filter", () => {
+  it("adds -t with the escaped name after the files and before the coverage flags", async () => {
+    const { calls, exec } = fakeExec();
+    await createBunRunner(exec).run(makeRepo(), {
+      files: ["src/a.test.ts"],
+      coverage: true,
+      timeoutMs: 1000,
+      caseFilter: "rounds (half up) to 1.5",
+    });
+    const cmd = calls[0]!.cmd;
+    expect(cmd.slice(0, 5)).toEqual(["bun", "test", "src/a.test.ts", "-t", "rounds \\(half up\\) to 1\\.5"]);
+    expect(cmd[5]).toBe("--coverage");
+  });
+
+  it("leaves argv exactly as before when no filter is set", async () => {
+    const { calls, exec } = fakeExec();
+    await createBunRunner(exec).run(makeRepo(), { files: ["src/a.test.ts"], coverage: false, timeoutMs: 1000 });
+    expect(calls[0]!.cmd).toEqual(["bun", "test", "src/a.test.ts"]);
+    expect(calls[0]!.cmd).not.toContain("-t");
+  });
+});
+
+describe("bun listCases", () => {
+  it("lists the it and test names of a spec with their lines", async () => {
+    mkdirSync(join(root, "src"), { recursive: true });
+    writeFileSync(
+      join(root, "src/a.test.ts"),
+      [
+        'import { describe, expect, it, test } from "bun:test";',
+        'describe("fees", () => {',
+        '  it("adds the fee", () => {',
+        "    expect(1).toBe(1);",
+        "  });",
+        "  test('bands an amount', () => {});",
+        "});",
+      ].join("\n"),
+    );
+    const { exec } = fakeExec();
+    expect(await createBunRunner(exec).listCases!(makeRepo(), "src/a.test.ts")).toEqual([
+      { name: "adds the fee", line: 3 },
+      { name: "bands an amount", line: 6 },
+    ]);
+  });
+
+  it("returns no cases for a spec it cannot read", async () => {
+    const { exec } = fakeExec();
+    expect(await createBunRunner(exec).listCases!(makeRepo(), "src/missing.test.ts")).toEqual([]);
+  });
+});
+
 describe("bun specPathFor", () => {
   it("uses repo.specPath", () => {
     const { exec } = fakeExec();

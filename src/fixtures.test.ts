@@ -10,12 +10,15 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { runAudit } from "./audit.js";
+import { planFixes } from "./audit-fix.js";
 import { findRepo, loadConfig } from "./config.js";
 import { diffCoverage, discardCoverageDir, readLcov } from "./lcov.js";
+import { createLogger } from "./logger.js";
 import { ruleViolations } from "./rules.js";
 import { getRunner } from "./runners/index.js";
 import { buildSegments } from "./segments.js";
@@ -272,6 +275,55 @@ describe("a bun spec that loads a second source file", () => {
         expect(diffCoverage(new Map(), map, target).newlyCovered.length).toBeGreaterThan(0);
       } finally {
         await discardCoverageDir(result.lcovPath!);
+      }
+    },
+    120_000,
+  );
+});
+
+/**
+ * bun names a single case with -t, so the audit judges each case of a bun spec
+ * on its own and `audit --fix` can plan a rewrite or a removal per case. Before
+ * the bun runner listed cases, this report had one row for the whole file and
+ * the plan left it untouched as "spec granularity".
+ */
+describe("the audit on a bun spec", () => {
+  const run = onPath("bun") ? it : it.skip;
+  const skipped = onPath("bun") ? "" : " (skipped: `bun --version` failed: bun is not on PATH)";
+
+  run(
+    `judges each case of audit-bun on its own, and the fix plan acts on them one by one${skipped}`,
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "covergen-audit-bun-"));
+      try {
+        cpSync(findRepo(config, "audit-bun").cwd, dir, { recursive: true });
+        const repo: RepoConfig = { ...findRepo(config, "audit-bun"), root: dir, cwd: dir };
+        const report = await runAudit({ config, repo, log: createLogger({ level: "silent" }), deep: false, limit: 0 });
+        const [only] = report.repos;
+        expect(only?.granularity).toBe("case");
+        const cases = only?.auditedCases ?? [];
+        expect(cases.map((c) => [c.case, c.verdict])).toEqual([
+          ["adds the fee and rounds", "keeps"],
+          ["bands a large amount", "weak_static"],
+          ["leaves the amount alone", "redundant"],
+        ]);
+        const weak = cases.find((c) => c.case === "bands a large amount");
+        // The evidence a rewrite starts from: its own lines, and the bugs planted in them.
+        expect(weak?.flags).toEqual(["weak_static"]);
+        // Run alone under -t, the case covers bandFor and nothing of addFee.
+        expect(weak?.covered).toEqual(["src/fees.ts:7", "src/fees.ts:8", "src/fees.ts:9"]);
+        expect(weak?.uniqueLines).toBe(3);
+        expect(weak?.plantedIds?.length).toBeGreaterThan(1);
+        // toBeDefined fails only when bandFor returns nothing.
+        expect(weak?.caughtIds).toEqual(["src/fees.ts#m9-return"]);
+
+        const spec = "src/fees.test.ts";
+        const plan = planFixes(report, new Map([[spec, readFileSync(join(dir, spec), "utf8")]]));
+        expect(plan.rewrite.map((c) => c.case)).toEqual(["bands a large amount"]);
+        expect(plan.remove.map((c) => c.case)).toEqual(["leaves the amount alone"]);
+        expect(plan.untouched.map((u) => [u.case.case, u.reason])).toEqual([["adds the fee and rounds", "keeps"]]);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
       }
     },
     120_000,

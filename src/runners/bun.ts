@@ -7,7 +7,8 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { normalizePath } from "../lcov.js";
-import type { RepoConfig, RunOptions, RunResult, Runner } from "../types.js";
+import type { RepoConfig, RunOptions, RunResult, Runner, TestCase } from "../types.js";
+import { casesIn, escapeRegExp, jsCases } from "./cases.js";
 import { coverageOutDir, resolveLcov, runCommand, withPrefix, type ExecFn } from "./exec.js";
 
 /**
@@ -49,8 +50,15 @@ export function createBunRunner(exec: ExecFn = runCommand): Runner {
       }
     },
 
+    async listCases(repo: RepoConfig, specPath: string): Promise<TestCase[]> {
+      return casesIn(repo, specPath, jsCases);
+    },
+
     async run(repo: RepoConfig, opts: RunOptions): Promise<RunResult> {
       const args = ["bun", "test", ...opts.files];
+      // -t takes a regex matched against the full name, describe blocks included,
+      // so the escaped `it` name is left unanchored to select the case wherever it sits.
+      if (opts.caseFilter) args.push("-t", escapeRegExp(opts.caseFilter));
 
       let lcovTarget: string | undefined;
       if (opts.coverage) {
