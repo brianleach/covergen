@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { escapeRegExp, goCases, jsCases, pytestCases } from "./cases.js";
+import { escapeRegExp, goCases, jsCases, pytestCases, rspecCases } from "./cases.js";
 
 describe("jsCases", () => {
   it("finds it and test blocks with their line numbers", () => {
@@ -43,6 +43,49 @@ describe("pytestCases", () => {
       { name: "test_rate", line: 1 },
       { name: "test_async_rate", line: 4 },
     ]);
+  });
+});
+
+describe("rspecCases", () => {
+  it("finds it, specify, example and parenthesised forms with their line numbers", () => {
+    const text = [
+      'RSpec.describe Fees do',
+      '  it "adds the fee" do',
+      "    expect(1).to eq(1)",
+      "  end",
+      "  specify 'rounds down' do",
+      "  end",
+      '  example("handles zero") do |ex|',
+      "  end",
+      '  scenario "pays in full", :slow do',
+      "  end",
+      "end",
+    ].join("\n");
+    expect(rspecCases(text)).toEqual([
+      { name: "adds the fee", line: 2 },
+      { name: "rounds down", line: 5 },
+      { name: "handles zero", line: 7 },
+      { name: "pays in full", line: 9 },
+    ]);
+  });
+
+  it("skips describe and context, a brace one-liner and a nameless it do", () => {
+    const text = [
+      'describe "fees" do',
+      '  context "when large" do',
+      '    it("is a module") { expect(Fees).to be_a(Module) }',
+      '    it "is positive" { is_expected.to be > 0 }',
+      "    it { is_expected.to be_truthy }",
+      "    it do",
+      "    end",
+      "  end",
+      "end",
+    ].join("\n");
+    expect(rspecCases(text)).toEqual([]);
+  });
+
+  it("keeps an escaped quote inside the name", () => {
+    expect(rspecCases('it "won\\"t raise" do')).toEqual([{ name: 'won\\"t raise', line: 1 }]);
   });
 });
 

@@ -80,6 +80,9 @@ function clusterLines(lines: number[]): Cluster[] {
 const RUBY_DEF = /^[ \t]*def\s+([A-Za-z_][\w]*[?!=]?|self\.[A-Za-z_][\w]*[?!=]?|\[\]=?|[<>=+\-*/%!~^&|]+)/;
 const RUBY_TYPE = /^[ \t]*(class|module)\s+([A-Za-z_][\w:]*)/;
 
+/** A line that opens a `do ... end` block, block arguments allowed. */
+const RUBY_DO_OPENER = /\bdo\s*(?:\|[^|]*\|)?\s*$/;
+
 /** The `end` closing the block that opens at `index`, matched on the opener's indent. */
 function rubyEndAt(lines: readonly string[], index: number): number | undefined {
   const line = lines[index];
@@ -214,6 +217,9 @@ export function blockSpanAt(path: string, lines: readonly string[], line: number
   if (index < 0 || index >= lines.length) return undefined;
   const known = languageFor(path);
   const language = known === "unknown" && /\.go$/i.test(path) ? "brace" : known;
+  // A Ruby brace block has no `end` of its own, so the next `end` at its indent
+  // belongs to a later sibling. Only a `do` opener is bounded.
+  if (language === "ruby" && !RUBY_DO_OPENER.test(lines[index] ?? "")) return undefined;
   const end = language === "ruby" ? rubyEndAt(lines, index) : language === "brace" ? braceEndAt(lines, index) : undefined;
   return end === undefined ? undefined : { start: line, end };
 }

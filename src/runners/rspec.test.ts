@@ -193,3 +193,41 @@ describe("rspec specPathFor", () => {
     expect(createRspecRunner(exec).specPathFor(makeRepo(), "app/models/user.rb")).toBe("spec/models/user_spec.rb");
   });
 });
+
+describe("rspec one case", () => {
+  it("passes --example and the case name after the files, unescaped, when caseFilter is set", async () => {
+    const { calls, exec } = fakeExec();
+    await createRspecRunner(exec).run(makeRepo(), {
+      files: ["spec/lib/fees_spec.rb"],
+      coverage: true,
+      timeoutMs: 1000,
+      caseFilter: "rounds (half up) to 1.5",
+    });
+    expect(calls[0]!.cmd).toEqual(["bundle", "exec", "rspec", "spec/lib/fees_spec.rb", "--format", "progress", "--example", "rounds (half up) to 1.5"]);
+    // The coverage env is the same as for a whole-file run.
+    expect(calls[0]!.opts.env!.COVERAGE).toBe("1");
+  });
+
+  it("leaves argv unchanged without caseFilter", async () => {
+    const { calls, exec } = fakeExec();
+    await createRspecRunner(exec).run(makeRepo(), { files: ["spec/lib/fees_spec.rb"], coverage: false, timeoutMs: 1000 });
+    expect(calls[0]!.cmd).toEqual(["bundle", "exec", "rspec", "spec/lib/fees_spec.rb", "--format", "progress"]);
+  });
+
+  it("lists the do cases of a spec file and not its brace one-liner", async () => {
+    mkdirSync(join(root, "spec", "lib"), { recursive: true });
+    writeFileSync(
+      join(root, "spec", "lib", "fees_spec.rb"),
+      ['RSpec.describe Fees do', '  it "adds the fee" do', "  end", '  it("is a module") { expect(Fees).to be_a(Module) }', '  specify "rounds" do', "  end", "end", ""].join("\n"),
+    );
+    const { calls, exec } = fakeExec();
+    const runner = createRspecRunner(exec);
+    expect(await runner.listCases?.(makeRepo(), "spec/lib/fees_spec.rb")).toEqual([
+      { name: "adds the fee", line: 2 },
+      { name: "rounds", line: 5 },
+    ]);
+    expect(await runner.listCases?.(makeRepo(), "spec/lib/missing_spec.rb")).toEqual([]);
+    // Listing reads the file; it never runs rspec.
+    expect(calls).toEqual([]);
+  });
+});

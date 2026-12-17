@@ -209,9 +209,11 @@ pushed, so a push that fails leaves a journal `pr --from` can finish.
 
 The unit of judgment is the test case (an `it`/`test` block, a Go `TestXxx`, a
 pytest function), not the file; file totals are derived from it. vitest, jest,
-node-test, go, pytest and bun can name a single case, so those six are audited
-case by case. cargo and rspec cannot yet, so for them the spec file is the unit
-and the report says so. A pytest case is judged one by one but never removed or
+node-test, go, pytest, bun and rspec can name a single case, so those seven are
+audited case by case. cargo cannot yet, so for it the spec file is the unit and
+the report says so. An rspec case is a named `it`/`specify`/`example` block
+opened with `do`; a brace one-liner (`it("x") { ... }`) has no `end` of its own
+to bound it, so it is not listed and the audit never judges it. A pytest case is judged one by one but never removed or
 rewritten: the block a Python case spans cannot be bounded yet, so `audit --fix`
 leaves it untouched with the reason "no span".
 

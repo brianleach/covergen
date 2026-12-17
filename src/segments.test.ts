@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { buildSegments, numberLines, uncoveredLines } from "./segments.js";
+import { readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { blockSpanAt, buildSegments, numberLines, uncoveredLines } from "./segments.js";
 import type { FileCoverage } from "./types.js";
 
 function coverage(path: string, lines: Record<number, number>): FileCoverage {
@@ -379,3 +381,30 @@ describe("buildSegments (typescript)", () => {
     expect(segments[0]!.symbol).toBeUndefined();
     expect(segments[0]!.text).toBe("5: value5 = 4;\n6: value6 = 5;\n7: value7 = 6;");
   });
+
+describe("blockSpanAt (ruby)", () => {
+  const path = "spec/lib/fees_spec.rb";
+  const lines = readFileSync(join(resolve(import.meta.dirname, "..", "fixtures", "audit-rspec"), path), "utf8").split(/\r?\n/);
+  const at = (needle: string): number => lines.findIndex((l) => l.includes(needle)) + 1;
+
+  it("bounds each do case to its own end", () => {
+    expect(blockSpanAt(path, lines, at('it "adds the fee and rounds"'))).toEqual({ start: 12, end: 14 });
+    expect(blockSpanAt(path, lines, at('it "leaves the amount alone"'))).toEqual({ start: 18, end: 22 });
+    expect(blockSpanAt(path, lines, at('it "bands a large amount"'))).toEqual({ start: 34, end: 36 });
+  });
+
+  it("bounds nothing for a brace one-liner, which would otherwise reach a later end", () => {
+    const brace = at('it("is a module")');
+    expect(blockSpanAt(path, lines, brace)).toBeUndefined();
+    // The same line with a `do` on it gets past the guard and is bounded by the
+    // end that closes the next describe: the span, taking a sibling case with it,
+    // that the guard keeps a cut or a rewrite from reaching.
+    const opened = [...lines];
+    opened[brace - 1] = `${opened[brace - 1]} do`;
+    expect(blockSpanAt(path, opened, brace)).toEqual({ start: brace, end: at('describe ".band_for"') + 7 });
+  });
+
+  it("bounds a do opener with block arguments", () => {
+    expect(blockSpanAt("a_spec.rb", ['it "x" do |example|', "  1", "end"], 1)).toEqual({ start: 1, end: 3 });
+  });
+});
