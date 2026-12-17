@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { RepoConfig } from "../types.js";
 import {
@@ -8,9 +8,11 @@ import {
   cfgTestRanges,
   createCargoRunner,
   failingCrates,
+  modulePathFor,
   packageArgs,
   packageForFile,
   parsePackageDirs,
+  rustCases,
   stripCfgTests,
 } from "./cargo.js";
 import type { ExecOptions, ExecResult } from "./exec.js";
@@ -257,4 +259,92 @@ it("delegates the spec path for a source file to the repo's own mapping", () => 
   const { exec } = fakeExec();
   const repo = makeRepo({ specPath: (rel) => `tests/${rel.replace(/\.rs$/, "_test.rs")}` });
   expect(createCargoRunner(exec).specPathFor(repo, "src/rates.rs")).toBe("tests/src/rates_test.rs");
+});
+
+describe("rust cases", () => {
+  it("names each test of rust-min's rates.rs by its full libtest path, at its attribute line", () => {
+    const text = readFileSync(resolve(import.meta.dirname, "..", "..", "fixtures", "rust-min", "src", "rates.rs"), "utf8");
+    expect(rustCases(text, "rates")).toEqual([
+      { name: "rates::tests::discount_applies_over_the_threshold", line: 21 },
+      { name: "rates::tests::discount_is_zero_under_the_threshold", line: 26 },
+    ]);
+  });
+
+  it("follows nested mod blocks, keeps a second attribute in the run, and skips a non-test fn and a brace in a string", () => {
+    const text = [
+      "pub fn helper() -> &'static str {", // 1
+      '    "}"', // 2
+      "}", // 3
+      "#[cfg(test)]", // 4
+      "mod tests {", // 5
+      "    fn setup() {}", // 6
+      "    mod parsing {", // 7
+      '        const OPEN: &str = "{";', // 8
+      "        #[test]", // 9
+      "        #[should_panic]", // 10
+      "        fn rejects_empty() {", // 11
+      '            panic!("empty");', // 12
+      "        }", // 13
+      "    }", // 14
+      "    #[test]", // 15
+      "    fn after_the_inner_module() {}", // 16
+      "}", // 17
+      "#[test]", // 18
+      "fn at_the_top() {}", // 19
+    ].join("\n");
+    expect(rustCases(text, "")).toEqual([
+      { name: "tests::parsing::rejects_empty", line: 9 },
+      { name: "tests::after_the_inner_module", line: 15 },
+      { name: "at_the_top", line: 18 },
+    ]);
+  });
+
+  it("maps a file inside its crate to the module path libtest names its tests with", () => {
+    expect(modulePathFor("src/lib.rs")).toBe("");
+    expect(modulePathFor("src/main.rs")).toBe("");
+    expect(modulePathFor("tests/fees.rs")).toBe("");
+    expect(modulePathFor("tests/api/fees.rs")).toBe("");
+    expect(modulePathFor("src/a.rs")).toBe("a");
+    expect(modulePathFor("src/a/mod.rs")).toBe("a");
+    expect(modulePathFor("src/a/b.rs")).toBe("a::b");
+    expect(modulePathFor("benches/fees.rs")).toBeUndefined();
+    expect(modulePathFor("build.rs")).toBeUndefined();
+  });
+
+  it("lists cases relative to the crate that owns the spec, and nothing outside src/ and tests/", async () => {
+    mkdirSync(join(cwd, "crates", "rates", "tests"), { recursive: true });
+    writeFileSync(join(cwd, "crates", "rates", "src", "fees.rs"), "#[test]\nfn fee() {}\n");
+    writeFileSync(join(cwd, "crates", "rates", "tests", "fees.rs"), "#[test]\nfn fee() {}\n");
+    writeFileSync(join(cwd, "build.rs"), "#[test]\nfn fee() {}\n");
+    const { calls, exec } = fakeExec();
+    const runner = createCargoRunner(exec);
+    const repo = makeRepo();
+    expect(await runner.listCases?.(repo, "src/rates.rs")).toEqual([{ name: "rates::tests::fee", line: 12 }]);
+    expect(await runner.listCases?.(repo, "crates/rates/src/fees.rs")).toEqual([{ name: "fees::fee", line: 1 }]);
+    expect(await runner.listCases?.(repo, "crates/rates/tests/fees.rs")).toEqual([{ name: "fee", line: 1 }]);
+    expect(await runner.listCases?.(repo, "build.rs")).toEqual([]);
+    expect(await runner.listCases?.(repo, "src/missing.rs")).toEqual([]);
+    // Listing reads cargo metadata and the file; it never runs a test.
+    expect(calls.every((c) => c[1] === "metadata")).toBe(true);
+  });
+
+  it("lists nothing when cargo metadata fails", async () => {
+    const exec = async (): Promise<ExecResult> => ({ exitCode: 101, stdout: "", stderr: "error: could not find Cargo.toml", durationMs: 1 });
+    expect(await createCargoRunner(exec).listCases?.(makeRepo(), "src/rates.rs")).toEqual([]);
+  });
+});
+
+describe("cargo one case", () => {
+  it("passes -- <name> --exact before test_args when caseFilter is set", async () => {
+    const { calls, exec } = fakeExec();
+    const repo = makeRepo({ cargo: { command: ["cargo", "llvm-cov"], packages: [], testArgs: ["--test-threads=1"] } });
+    await createCargoRunner(exec).run(repo, { files: ["src/rates.rs"], coverage: false, timeoutMs: 1000, caseFilter: "rates::tests::fee" });
+    expect(calls.at(-1)).toEqual(["cargo", "llvm-cov", "-p", "workspace-root", "--", "rates::tests::fee", "--exact", "--test-threads=1"]);
+  });
+
+  it("leaves argv unchanged without caseFilter", async () => {
+    const { calls, exec } = fakeExec();
+    await createCargoRunner(exec).run(makeRepo(), { files: ["src/rates.rs"], coverage: false, timeoutMs: 1000 });
+    expect(calls.at(-1)).toEqual(["cargo", "llvm-cov", "-p", "workspace-root"]);
+  });
 });

@@ -29,6 +29,7 @@
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { stateDirFor, type Config } from "./config.js";
+import { matchesSources } from "./git.js";
 import { MUTANT_ATTEMPT_FACTOR } from "./gate.js";
 import { journalId, journalPath, newJournal, specFileHash, writeJournal, type KeptEntry, type RemovalEntry, type RepairEntry, type RunJournal } from "./journal.js";
 import { discardCoverageDir, readLcov } from "./lcov.js";
@@ -83,16 +84,19 @@ const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? "" 
 /**
  * The cases to cut and the cases to hold back, given the audit and the current
  * text of every spec file it read. A case whose block this heuristic cannot
- * bound is left alone: a cut at a guessed line is worse than no proposal.
+ * bound is left alone: a cut at a guessed line is worse than no proposal, and
+ * so is one whose spec is also a source, where a cut that empties the file
+ * deletes the source with it.
  */
-export function planRemovals(report: AuditReport, texts: Map<string, string>, minSavingsMs = 0): RemovalPlan {
+export function planRemovals(report: AuditReport, texts: Map<string, string>, repo: RepoConfig, minSavingsMs = 0): RemovalPlan {
   const remove: RemovalCandidate[] = [];
   const repair: AuditedCase[] = [];
-  for (const repo of report.repos) {
+  for (const audited of report.repos) {
     // A runner that cannot name a case audited the file whole, so there is no
     // case to cut and the file itself is not a removal proposal.
-    if (repo.granularity !== "case") continue;
-    for (const c of repo.auditedCases) {
+    if (audited.granularity !== "case") continue;
+    for (const c of audited.auditedCases) {
+      if (matchesSources(repo, c.spec)) continue;
       if (repairable(c)) repair.push(c);
       if (!proposable(c) || c.durationMs < minSavingsMs) continue;
       const text = texts.get(c.spec);
@@ -332,7 +336,7 @@ export async function runRemoval(args: RemovalArgs): Promise<RemovalOutcome> {
   const runner = args.runner ?? getRunner(repo.runner);
   const openPr = args.openPr ?? openDraftPrs;
   const texts = await specTexts(repo, report);
-  const proposed = planRemovals(report, texts, args.minSavingsMs);
+  const proposed = planRemovals(report, texts, repo, args.minSavingsMs);
   const none = (plan: RemovalPlan, reason: string): RemovalOutcome => ({ status: "none", reason, removed: plan.remove, repair: plan.repair, kept: plan.kept ?? [], urls: [] });
   if (proposed.remove.length === 0) return none(proposed, "no case both catches nothing and covers nothing the rest of the suite reaches");
 

@@ -16,9 +16,10 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { readFile, rm, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { maskLine } from "../mutate.js";
-import type { CargoOptions, PreflightOptions, RepoConfig, RunOptions, RunResult, Runner } from "../types.js";
+import type { CargoOptions, PreflightOptions, RepoConfig, RunOptions, RunResult, Runner, TestCase } from "../types.js";
+import { casesIn } from "./cases.js";
 import { coverageOutDir, runCommand, withPrefix, type ExecFn } from "./exec.js";
 
 const DEFAULTS: CargoOptions = { command: ["cargo", "llvm-cov"], packages: [], testArgs: [] };
@@ -103,8 +104,12 @@ export function parsePackageDirs(text: string): CargoPackage[] {
 
 /** The package owning an absolute file path, or undefined when none does. */
 export function packageForFile(absFile: string, packages: CargoPackage[]): string | undefined {
+  return owningPackage(absFile, packages)?.name;
+}
+
+function owningPackage(absFile: string, packages: CargoPackage[]): CargoPackage | undefined {
   const file = posix(absFile);
-  return packages.find((pkg) => file === pkg.dir || file.startsWith(`${pkg.dir}/`))?.name;
+  return packages.find((pkg) => file === pkg.dir || file.startsWith(`${pkg.dir}/`));
 }
 
 function braceDelta(masked: string): number {
@@ -114,6 +119,62 @@ function braceDelta(masked: string): number {
     else if (ch === "}") delta -= 1;
   }
   return delta;
+}
+
+/**
+ * The module path libtest prefixes a file's test names with, given the file's
+ * path relative to its crate directory. A crate root (`src/lib.rs`,
+ * `src/main.rs`, and every file under `tests/`, each of which is its own
+ * integration test crate) is the empty path. Undefined for a file outside
+ * `src/` and `tests/`, whose module path cannot be known from its name.
+ */
+export function modulePathFor(specRelToCrate: string): string | undefined {
+  const rel = posix(specRelToCrate);
+  if (rel.startsWith("tests/")) return "";
+  if (!rel.startsWith("src/") || !rel.endsWith(".rs")) return undefined;
+  if (rel === "src/lib.rs" || rel === "src/main.rs") return "";
+  const parts = rel.slice("src/".length, -".rs".length).split("/");
+  if (parts[parts.length - 1] === "mod") parts.pop();
+  return parts.join("::");
+}
+
+const ATTR = /^\s*#\[[^\]]*\]\s*/;
+const TEST_ATTR = /^\s*#\[test\]/;
+const FN = /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_]\w*)/;
+const MOD = /^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_]\w*)\s*\{/;
+
+/**
+ * The `#[test]` functions of a Rust file, each named by its full libtest path:
+ * `modulePath`, every enclosing `mod x {`, then the function, joined with `::`.
+ * A bare function name would select every longer name containing it, so the
+ * runner filters on this path with `--exact`. A case opens at the first line of
+ * its attribute run, so a cut or a rewrite takes `#[should_panic]` with it.
+ */
+export function rustCases(text: string, modulePath: string): TestCase[] {
+  const out: TestCase[] = [];
+  const lines = text.split(/\r?\n/);
+  const mods: { name: string; depth: number }[] = [];
+  let depth = 0;
+  let run: { line: number; test: boolean } | undefined;
+  for (let i = 0; i < lines.length; i += 1) {
+    const masked = maskLine(lines[i]!, "rust");
+    let rest = masked;
+    while (ATTR.test(rest)) {
+      run ??= { line: i + 1, test: false };
+      if (TEST_ATTR.test(rest)) run.test = true;
+      rest = rest.replace(ATTR, "");
+    }
+    const fn = FN.exec(rest);
+    if (fn && run?.test) {
+      out.push({ name: [modulePath, ...mods.map((m) => m.name), fn[1]].filter(Boolean).join("::"), line: run.line });
+    }
+    if (rest.trim() !== "") run = undefined;
+    const mod = MOD.exec(rest);
+    if (mod) mods.push({ name: mod[1]!, depth });
+    depth += braceDelta(masked);
+    while (mods.length > 0 && mods[mods.length - 1]!.depth >= depth) mods.pop();
+  }
+  return out;
 }
 
 /** True for `#[cfg(test)]` and `#[cfg(all(test, ...))]`, false for `#[cfg(feature = "test")]`. */
@@ -225,6 +286,19 @@ export function createCargoRunner(exec: ExecFn = runCommand): Runner {
   return {
     name: "cargo",
 
+    async listCases(repo: RepoConfig, specPath: string): Promise<TestCase[]> {
+      try {
+        const abs = resolve(repo.cwd, specPath);
+        const pkg = owningPackage(abs, await listPackages(repo, 120_000));
+        if (!pkg) return [];
+        const modulePath = modulePathFor(relative(pkg.dir, posix(abs)));
+        if (modulePath === undefined) return [];
+        return await casesIn(repo, specPath, (text) => rustCases(text, modulePath));
+      } catch {
+        return [];
+      }
+    },
+
     async preflight(repo: RepoConfig, opts?: PreflightOptions): Promise<void> {
       const { command, testArgs } = cargoSettings(repo);
       const shown = command.join(" ");
@@ -271,7 +345,10 @@ export function createCargoRunner(exec: ExecFn = runCommand): Runner {
         lcovPath = join(dir, "lcov.info");
         args.push("--lcov", "--output-path", lcovPath);
       }
-      if (testArgs.length > 0) args.push("--", ...testArgs);
+      // libtest reads what follows `--`. The filter is a full test path and
+      // `--exact` stops it matching every longer name that contains it.
+      if (opts.caseFilter) args.push("--", opts.caseFilter, "--exact", ...testArgs);
+      else if (testArgs.length > 0) args.push("--", ...testArgs);
 
       const res = await exec(withPrefix(repo.commandPrefix, args), { cwd: repo.cwd, timeoutMs: opts.timeoutMs, env: opts.env });
       const out: RunResult = { ok: res.exitCode === 0, exitCode: res.exitCode, stdout: res.stdout, stderr: res.stderr, durationMs: res.durationMs };

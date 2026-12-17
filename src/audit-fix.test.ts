@@ -19,19 +19,20 @@ import type { AuditReport, AuditedCase } from "./audit.js";
 import { AuditFixRefused, auditFixLines, planFixes, runAuditFix, type AuditFixSummary } from "./audit-fix.js";
 import { auditCommand, EXIT_ERROR, EXIT_NONE_ACCEPTED, EXIT_OK, type AuditOpts } from "./cli.js";
 import { auditMarkdown } from "./audit.js";
-import { loadConfig, stateDirFor, type Config } from "./config.js";
+import { findRepo, loadConfig, stateDirFor, type Config } from "./config.js";
 import type { GitExecResult } from "./git.js";
 import { journalPath, newJournal, readJournal, writeJournal, type RunJournal } from "./journal.js";
 import { createLimits } from "./limits.js";
 import { createLogger } from "./logger.js";
 import type { CmdExec } from "./pr.js";
-import type { RemovalOutcome } from "./removal.js";
+import { planRemovals, type RemovalOutcome } from "./removal.js";
 import { casesIn, jsCases } from "./runners/cases.js";
 import type { PromptBlocks, PromptMessage, RepoConfig, RunResult, Runner } from "./types.js";
 
 const log = createLogger({ level: "silent" });
 const FIXTURES = resolve(import.meta.dirname, "..", "fixtures");
 const baseConfig = loadConfig(join(FIXTURES, "covergen.fixtures.yaml"));
+const VITEST = findRepo(baseConfig, "audit-vitest");
 const SPEC = "src/rates.test.ts";
 const SOURCE = "src/rates.ts";
 const HIGH = "handles a high amount";
@@ -246,8 +247,32 @@ const journalOf = async (s: AuditFixSummary): Promise<RunJournal> => readJournal
 const fixtureSpec = (): Promise<string> => readFile(join(FIXTURES, "audit-vitest", SPEC), "utf8");
 
 describe("planFixes", () => {
+  // A Rust unit test lives in its source file, so its spec is one of the repo's sources.
+  const INLINE = "src/fees.rs";
+  const inlineText = ["pub fn fee(c: i64) -> i64 {", "    c + 1", "}", "#[cfg(test)]", "mod tests {", "    #[test]", "    fn adds_one() {", "        fee(1);", "    }", "}", ""].join("\n");
+  const rust: RepoConfig = { ...VITEST, runner: "cargo", sources: ["src/**/*.rs"] };
+  const inlineReport = (c: AuditedCase): AuditReport => ({ ...report([c]), repos: [{ ...report([c]).repos[0]!, repo: "rust-lib", runner: "cargo" }] });
+  const weakInline = { ...onlyCoverage, spec: INLINE, case: "fees::tests::adds_one", line: 6, covered: ["src/fees.rs:2"] };
+  const redundantInline = { ...redundant, spec: INLINE, case: "fees::tests::adds_one", line: 6, covered: ["src/fees.rs:2"] };
+
+  it("never rewrites a case whose spec is a source, and names why", () => {
+    const texts = new Map([[INLINE, inlineText]]);
+    expect(planFixes(inlineReport(weakInline), texts, rust).untouched.map((u) => [u.case.case, u.reason])).toEqual([["fees::tests::adds_one", "test inside its source file"]]);
+    // The same case in an integration test file is a rewrite, so the decline is the spec being a source.
+    const outside = { ...weakInline, spec: "tests/fees.rs" };
+    expect(planFixes(inlineReport(outside), new Map([["tests/fees.rs", inlineText]]), rust).rewrite.map((c) => [c.case, c.start, c.end])).toEqual([["fees::tests::adds_one", 6, 9]]);
+  });
+
+  it("never removes a case whose spec is a source", () => {
+    const texts = new Map([[INLINE, inlineText]]);
+    expect(planFixes(inlineReport(redundantInline), texts, rust).untouched.map((u) => u.reason)).toEqual(["test inside its source file"]);
+    expect(planRemovals(inlineReport(redundantInline), texts, rust).remove).toEqual([]);
+    const outside = { ...redundantInline, spec: "tests/fees.rs" };
+    expect(planRemovals(inlineReport(outside), new Map([["tests/fees.rs", inlineText]]), rust).remove.map((c) => [c.case, c.start, c.end])).toEqual([["fees::tests::adds_one", 6, 9]]);
+  });
+
   it("removes the redundant case, rewrites both weak ones and leaves the kept one", async () => {
-    const plan = planFixes(report(), new Map([[SPEC, await fixtureSpec()]]));
+    const plan = planFixes(report(), new Map([[SPEC, await fixtureSpec()]]), VITEST);
     expect(plan.remove.map((c) => [c.case, c.start, c.end])).toEqual([[REDUNDANT, 19, 23]]);
     expect(plan.rewrite.map((c) => [c.case, c.start, c.end])).toEqual([
       [HIGH, 26, 29],
@@ -257,7 +282,7 @@ describe("planFixes", () => {
   });
 
   it("touches nothing at spec granularity", async () => {
-    const plan = planFixes(report(undefined, "spec"), new Map([[SPEC, await fixtureSpec()]]));
+    const plan = planFixes(report(undefined, "spec"), new Map([[SPEC, await fixtureSpec()]]), VITEST);
     expect(plan.rewrite).toEqual([]);
     expect(plan.remove).toEqual([]);
     expect(new Set(plan.untouched.map((u) => u.reason))).toEqual(new Set(["spec granularity"]));
@@ -265,7 +290,7 @@ describe("planFixes", () => {
 
   it("asks for a fresh audit when the evidence is missing, and says so when the block cannot be bounded", async () => {
     const { covered: _c, ...noEvidence } = onlyCoverage;
-    const plan = planFixes(report([noEvidence as AuditedCase, { ...declaration, line: 2 }]), new Map([[SPEC, await fixtureSpec()]]));
+    const plan = planFixes(report([noEvidence as AuditedCase, { ...declaration, line: 2 }]), new Map([[SPEC, await fixtureSpec()]]), VITEST);
     expect(plan.untouched.map((u) => [u.case.case, u.reason])).toEqual([
       [HIGH, "no evidence, re-run the audit"],
       [EXPORTS, "no span"],

@@ -209,14 +209,18 @@ function braceBlockAt(lines: string[], index: number): Block | undefined {
  * closes any other: braces back to zero, or the Ruby `end` at the opener's
  * indent. The segment extractor asks what the opener declares first, and this
  * does not, because a test case opens with a call (`it`, `describe`, `func
- * TestX`) rather than a declaration. Go is read as a brace language here even
- * though the extractor does not read it yet, because the audit lists Go cases.
+ * TestX`) rather than a declaration. Go and Rust are read as brace languages
+ * here even though the extractor does not read them yet, because the audit
+ * lists their cases. A Rust case opens at its first attribute line, and the
+ * braces are counted from there, so the `fn` has to open its body within the
+ * next three lines: a case with four or more attribute lines gets no span and
+ * is left untouched.
  */
 export function blockSpanAt(path: string, lines: readonly string[], line: number): { start: number; end: number } | undefined {
   const index = line - 1;
   if (index < 0 || index >= lines.length) return undefined;
   const known = languageFor(path);
-  const language = known === "unknown" && /\.go$/i.test(path) ? "brace" : known;
+  const language = known === "unknown" && /\.(go|rs)$/i.test(path) ? "brace" : known;
   // A Ruby brace block has no `end` of its own, so the next `end` at its indent
   // belongs to a later sibling. Only a `do` opener is bounded.
   if (language === "ruby" && !RUBY_DO_OPENER.test(lines[index] ?? "")) return undefined;

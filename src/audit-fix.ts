@@ -22,6 +22,7 @@ import { join, resolve } from "node:path";
 import { watchForAbort, type AbortWatch, type Guarded } from "./abort.js";
 import { auditLead, writeAuditJson, type AuditedCase, type AuditReport } from "./audit.js";
 import { stateDirFor, type Config } from "./config.js";
+import { matchesSources } from "./git.js";
 import {
   driftedAuditSpecs,
   journalId,
@@ -71,15 +72,22 @@ const caseKey = (spec: string, name: string): string => `${spec}\u0000${name}`;
  * What the run does with each case. A redundant case is removed, never
  * rewritten. A weak case that is not removable, the only-coverage cases
  * `audit --pr` lists as "repair these instead" among them, is rewritten when
- * the audit recorded its evidence and its block can be bounded. `at` gives the
- * line a case opens at now, when that differs from the report's.
+ * the audit recorded its evidence and its block can be bounded. A case whose
+ * spec is one of the repo's sources (a Rust unit test in its own module) is
+ * never touched: the rewrite gate writes the sources back and then the spec,
+ * the same file twice, and a cut that empties the spec deletes the source. `at`
+ * gives the line a case opens at now, when that differs from the report's.
  */
-export function planFixes(report: AuditReport, texts: Map<string, string>, at: (c: AuditedCase) => number = (c) => c.line): FixPlan {
+export function planFixes(report: AuditReport, texts: Map<string, string>, repo: RepoConfig, at: (c: AuditedCase) => number = (c) => c.line): FixPlan {
   const plan: FixPlan = { rewrite: [], remove: [], untouched: [] };
-  for (const repo of report.repos) {
-    for (const c of repo.auditedCases) {
-      if (repo.granularity !== "case") {
+  for (const audited of report.repos) {
+    for (const c of audited.auditedCases) {
+      if (audited.granularity !== "case") {
         plan.untouched.push({ case: c, reason: "spec granularity" });
+        continue;
+      }
+      if (matchesSources(repo, c.spec)) {
+        plan.untouched.push({ case: c, reason: "test inside its source file" });
         continue;
       }
       const text = texts.get(c.spec);
@@ -228,7 +236,7 @@ export async function runAuditFix(args: AuditFixArgs): Promise<AuditFixSummary> 
 
   const specs = [...new Set(report.repos.flatMap((r) => r.auditedCases.map((c) => c.spec)))];
   const lines = await caseLines(repo, runner, specs);
-  const plan = planFixes(report, await specTexts(repo, report), (c) => lineNow(lines, c));
+  const plan = planFixes(report, await specTexts(repo, report), repo, (c) => lineNow(lines, c));
 
   // A spec this run already changed is checked for drift above, not for being
   // dirty: its edits are the run's own.
