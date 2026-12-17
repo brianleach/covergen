@@ -12,6 +12,8 @@ __pycache__/
 .coverage
 fixtures/rust-min/target/
 fixtures/rust-min/Cargo.lock
+fixtures/audit-rust/target/
+fixtures/audit-rust/Cargo.lock
 # Training corpus output (scripts/corpus/build.ts --out).
 /corpus-out/
 # Stats and manifest of a partial build (build.ts --only); only full runs write the tracked record.

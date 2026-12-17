@@ -408,3 +408,19 @@ describe("blockSpanAt (ruby)", () => {
     expect(blockSpanAt("a_spec.rb", ['it "x" do |example|', "  1", "end"], 1)).toEqual({ start: 1, end: 3 });
   });
 });
+
+describe("blockSpanAt (rust)", () => {
+  const path = "tests/fees.rs";
+  const lines = readFileSync(join(resolve(import.meta.dirname, "..", "fixtures", "audit-rust"), path), "utf8").split(/\r?\n/);
+
+  it("spans a case from its attribute line to the closing brace of its fn", () => {
+    expect(blockSpanAt(path, lines, 8)).toEqual({ start: 8, end: 11 });
+    expect(blockSpanAt(path, lines, 23)).toEqual({ start: 23, end: 28 });
+  });
+
+  it("bounds a case with three attribute lines, and gives four none, which leaves that case untouched", () => {
+    const withAttrs = (n: number) => [...Array.from({ length: n }, () => "#[test]"), "fn f() {", "    g();", "}"];
+    expect(blockSpanAt("src/a.rs", withAttrs(3), 1)).toEqual({ start: 1, end: 6 });
+    expect(blockSpanAt("src/a.rs", withAttrs(4), 1)).toBeUndefined();
+  });
+});

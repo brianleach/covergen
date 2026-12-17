@@ -318,7 +318,7 @@ describe("the audit on a bun spec", () => {
         expect(weak?.caughtIds).toEqual(["src/fees.ts#m9-return"]);
 
         const spec = "src/fees.test.ts";
-        const plan = planFixes(report, new Map([[spec, readFileSync(join(dir, spec), "utf8")]]));
+        const plan = planFixes(report, new Map([[spec, readFileSync(join(dir, spec), "utf8")]]), repo);
         expect(plan.rewrite.map((c) => c.case)).toEqual(["bands a large amount"]);
         expect(plan.remove.map((c) => c.case)).toEqual(["leaves the amount alone"]);
         expect(plan.untouched.map((u) => [u.case.case, u.reason])).toEqual([["adds the fee and rounds", "keeps"]]);
@@ -359,7 +359,7 @@ describe("the audit on an rspec spec", () => {
         ]);
 
         const spec = "spec/lib/fees_spec.rb";
-        const plan = planFixes(report, new Map([[spec, readFileSync(join(dir, spec), "utf8")]]));
+        const plan = planFixes(report, new Map([[spec, readFileSync(join(dir, spec), "utf8")]]), repo);
         expect(plan.rewrite.map((c) => [c.case, c.start, c.end])).toEqual([["bands a large amount", 34, 36]]);
         expect(plan.remove.map((c) => [c.case, c.start, c.end])).toEqual([["leaves the amount alone", 18, 22]]);
         expect(plan.untouched.map((u) => [u.case.case, u.reason])).toEqual([["adds the fee and rounds", "keeps"]]);
@@ -368,6 +368,57 @@ describe("the audit on an rspec spec", () => {
       }
     },
     180_000,
+  );
+});
+
+/**
+ * cargo names a single case by its full libtest path with --exact, so the audit
+ * judges each integration test of audit-rust on its own and `audit --fix` can
+ * plan a rewrite or a removal per case. With `spec_template: "tests/{base}.rs"`
+ * the audit never reads the unit test inside src/fees.rs as a spec, so a second
+ * pass on the same copy maps each source to itself to reach it: that case is
+ * judged too, and the plan declines it because its spec is a source.
+ */
+describe("the audit on a cargo crate", () => {
+  const available = hasCargoLlvmCov();
+  const run = available ? it : it.skip;
+  const skipped = available ? "" : " (skipped: cargo llvm-cov or the LLVM tools it needs are missing)";
+
+  run(
+    `judges each integration test of audit-rust on its own, and the fix plan acts on them but declines the inline one${skipped}`,
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "covergen-audit-rust-"));
+      try {
+        cpSync(findRepo(config, "audit-rust").cwd, dir, { recursive: true });
+        const repo: RepoConfig = { ...findRepo(config, "audit-rust"), root: dir, cwd: dir };
+        const log = createLogger({ level: "silent" });
+        const report = await runAudit({ config, repo, log, deep: false, limit: 0 });
+        const [only] = report.repos;
+        expect(only?.granularity).toBe("case");
+        expect(only?.auditedCases.map((c) => [c.spec, c.case, c.line, c.verdict])).toEqual([
+          ["tests/fees.rs", "adds_the_fee", 8, "keeps"],
+          ["tests/fees.rs", "bands_a_large_amount", 16, "weak_static"],
+          ["tests/fees.rs", "leaves_the_amount_alone", 23, "redundant"],
+        ]);
+
+        const inline = await runAudit({ config, repo: { ...repo, sources: ["src/fees.rs"], specPath: (rel) => rel }, log, deep: false, limit: 0 });
+        const inlineCases = inline.repos[0]?.auditedCases ?? [];
+        expect(inlineCases.map((c) => [c.spec, c.case, c.line])).toEqual([["src/fees.rs", "fees::tests::adds_nothing_at_zero_percent", 25]]);
+
+        const both = { ...report, repos: [...report.repos, ...inline.repos] };
+        const texts = new Map(["tests/fees.rs", "src/fees.rs"].map((spec) => [spec, readFileSync(join(dir, spec), "utf8")]));
+        const plan = planFixes(both, texts, repo);
+        expect(plan.rewrite.map((c) => [c.case, c.start, c.end])).toEqual([["bands_a_large_amount", 16, 19]]);
+        expect(plan.remove.map((c) => [c.case, c.start, c.end])).toEqual([["leaves_the_amount_alone", 23, 28]]);
+        expect(plan.untouched.map((u) => [u.case.case, u.reason])).toEqual([
+          ["adds_the_fee", "keeps"],
+          ["fees::tests::adds_nothing_at_zero_percent", "test inside its source file"],
+        ]);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    600_000,
   );
 });
 

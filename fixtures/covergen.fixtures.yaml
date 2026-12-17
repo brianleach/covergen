@@ -96,6 +96,18 @@ repos:
     runner: rspec
     sources: ["lib/**/*.rb"]
     sweep: false
+  # cargo names a single case by its full libtest path with --exact, so this
+  # one is audited case by case. The integration tests in tests/ are the specs
+  # `audit --fix` can act on; the unit test inside src/fees.rs is a spec that
+  # is also a source, so it is judged and never touched. Needs cargo llvm-cov
+  # and the LLVM tools. Driven against a temp copy.
+  - name: audit-rust
+    root: ..
+    cwd: fixtures/audit-rust
+    runner: cargo
+    sources: ["src/**/*.rs"]
+    spec_template: "tests/{base}.rs"
+    sweep: false
   # The audit fix demo's suite, driven by scripts/audit-fix-demo.ts against a
   # temp copy: one case of every shape `audit --fix` acts on.
   - name: audit-fix

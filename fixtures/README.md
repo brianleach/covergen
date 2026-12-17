@@ -2,7 +2,7 @@
 
 One tiny repository per runner covergen claims to support. Each has exactly one
 covered function and one deliberately uncovered one, so a coverage run has a
-known right answer. The five `audit-*` fixtures are the exception: their point is
+known right answer. The six `audit-*` fixtures are the exception: their point is
 the tests rather than the sources, so `covergen audit` has a known right answer
 too. There is no network access and no install step: every
 fixture resolves its runner from this checkout's own `node_modules`, which is
@@ -27,6 +27,7 @@ toolchain is not installed is skipped rather than failed.
 | `audit-go` | go | `go` on PATH. One `TestXxx` that calls the code and asserts nothing |
 | `audit-bun` | bun | `bun` on PATH. One `bun:test` spec with a kept case, a weak case with coverage of its own and a redundant one, so `covergen audit` judges bun cases one by one and `audit --fix` can plan a rewrite and a removal |
 | `audit-rspec` | rspec | `bundle install` inside the fixture (rspec, simplecov, simplecov-lcov). One spec with a kept case, a weak case with coverage of its own, a redundant one and a brace one-liner the lister leaves out, so `covergen audit` judges rspec `do` cases one by one and `audit --fix` can plan a rewrite and a removal |
+| `audit-rust` | cargo | `cargo llvm-cov` and the LLVM tools, as for `rust-min`. Integration tests in `tests/fees.rs` with a kept case, a weak case with coverage of its own and a redundant one, plus one unit test inside `src/fees.rs`, so `covergen audit` judges cargo cases one by one, `audit --fix` can plan a rewrite and a removal, and the inline case is judged but declined |
 | `audit-fix` | vitest | `@vitest/coverage-v8` from this repo, and `git` on PATH. A shopping-cart module and one spec with a case of every shape `audit --fix` acts on (kept, removed, rewritten on round one, rewritten on round two, frozen), canned rewrites in `replies/` and the replay generator in `replay.ts`. Driven by `npm run demo:audit-fix` and `src/audit-fix-demo.test.ts` against a committed temp copy, never in place |
 | `explore-app` | none (explore) | A Chromium the pinned `@playwright/test` can launch (`npx playwright install chromium`, or `COVERGEN_BROWSER_PATH`). Not a coverage fixture: a notes app behind a cookie login, one existing Playwright spec and canned generator replies, driven by `npm run demo:explore` and `src/explore-demo.test.ts` against a temp copy |
 | `corpus/mini-repo` | none | Not a runner fixture: input for the corpus builder's pairing tests in `scripts/corpus/corpus.test.ts`, never executed |

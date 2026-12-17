@@ -12,7 +12,7 @@ import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { runAudit, type AuditReport, type AuditedCase } from "./audit.js";
 import { planFixes } from "./audit-fix.js";
-import { loadConfig } from "./config.js";
+import { findRepo, loadConfig } from "./config.js";
 import type { GitExecResult } from "./git.js";
 import { createLogger } from "./logger.js";
 import { cutSpans, planRemovals, proposable, repairable, runRemoval } from "./removal.js";
@@ -22,6 +22,7 @@ import type { RepoConfig, RunOptions, RunResult, Runner } from "./types.js";
 const log = createLogger({ level: "silent" });
 const FIXTURES = resolve(import.meta.dirname, "..", "fixtures");
 const config = loadConfig(join(FIXTURES, "covergen.fixtures.yaml"));
+const VITEST = findRepo(config, "audit-vitest");
 const SPEC = "src/rates.test.ts";
 
 const one = (over: Partial<AuditedCase>): AuditedCase => ({
@@ -73,18 +74,18 @@ describe("the two never-rules", () => {
 
 describe("planRemovals", () => {
   it("cuts the redundant case at its own block and holds the rest back", async () => {
-    const plan = planRemovals(report(), new Map([[SPEC, await fixtureText()]]));
+    const plan = planRemovals(report(), new Map([[SPEC, await fixtureText()]]), VITEST);
     expect(plan.remove.map((c) => [c.case, c.start, c.end])).toEqual([["leaves its arguments alone", 19, 23]]);
     expect(plan.repair.map((c) => c.case)).toEqual(["handles a high amount"]);
     expect(plan.savedMs).toBe(300);
   });
 
   it("leaves a case alone when cutting it saves less than the floor asks for", async () => {
-    expect(planRemovals(report(), new Map([[SPEC, await fixtureText()]]), 500).remove).toEqual([]);
+    expect(planRemovals(report(), new Map([[SPEC, await fixtureText()]]), VITEST, 500).remove).toEqual([]);
   });
 
   it("proposes nothing for a runner that cannot name a single case", async () => {
-    const plan = planRemovals(report({ granularity: "spec" }), new Map([[SPEC, await fixtureText()]]));
+    const plan = planRemovals(report({ granularity: "spec" }), new Map([[SPEC, await fixtureText()]]), VITEST);
     expect(plan.remove).toEqual([]);
   });
 });
@@ -398,7 +399,7 @@ describe("the fix plan and the cut on an rspec spec", () => {
     ]);
 
     const text = await readFile(join(dir, RSPEC_SPEC), "utf8");
-    const plan = planFixes(audit, new Map([[RSPEC_SPEC, text]]));
+    const plan = planFixes(audit, new Map([[RSPEC_SPEC, text]]), repo);
     expect(plan.rewrite.map((c) => [c.case, c.start, c.end])).toEqual([["bands a large amount", 34, 36]]);
     expect(plan.remove.map((c) => [c.case, c.start, c.end])).toEqual([["leaves the amount alone", 18, 22]]);
     expect(plan.untouched.map((u) => [u.case.case, u.reason])).toEqual([["adds the fee and rounds", "keeps"]]);
