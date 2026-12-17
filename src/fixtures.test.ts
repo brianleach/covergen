@@ -50,23 +50,23 @@ interface Fixture {
 }
 
 /**
- * Why the rspec fixture cannot run here, or undefined when it can. bundler on
+ * Why an rspec fixture cannot run here, or undefined when it can. bundler on
  * PATH is not enough: the fixture's bundle has to be installed too, which
  * `bundle exec rspec --version` in the fixture directory proves (the same probe
  * the runner's preflight makes). Used to skip, never to fail.
  */
-function rspecBundleMissing(): string | undefined {
+function rspecBundleMissing(fixture: string): string | undefined {
   if (!onPath("bundle")) return "`bundle --version` failed: bundler is not on PATH";
   try {
-    const res = spawnSync("bundle", ["exec", "rspec", "--version"], { cwd: findRepo(config, "rspec-min").cwd, stdio: "ignore" });
+    const res = spawnSync("bundle", ["exec", "rspec", "--version"], { cwd: findRepo(config, fixture).cwd, stdio: "ignore" });
     if (res.status === 0) return undefined;
-    return `\`bundle exec rspec --version\` exited ${res.status ?? "on a signal"} in fixtures/rspec-min: run bundle install there`;
+    return `\`bundle exec rspec --version\` exited ${res.status ?? "on a signal"} in fixtures/${fixture}: run bundle install there`;
   } catch {
-    return "`bundle exec rspec --version` could not be spawned in fixtures/rspec-min";
+    return `\`bundle exec rspec --version\` could not be spawned in fixtures/${fixture}`;
   }
 }
 
-const rspecSkip = rspecBundleMissing();
+const rspecSkip = rspecBundleMissing("rspec-min");
 
 const fixtures: Fixture[] = [
   {
@@ -327,6 +327,47 @@ describe("the audit on a bun spec", () => {
       }
     },
     120_000,
+  );
+});
+
+/**
+ * rspec names a single case with --example, so the audit judges each `do` case
+ * of an rspec spec on its own and `audit --fix` can plan a rewrite or a removal
+ * per case. The brace one-liner in the spec is never listed, so never judged.
+ * CI has no Ruby, so there this skips and src/removal.test.ts stands in.
+ */
+describe("the audit on an rspec spec", () => {
+  const missing = rspecBundleMissing("audit-rspec");
+  const run = missing === undefined ? it : it.skip;
+  const skipped = missing === undefined ? "" : ` (skipped: ${missing})`;
+
+  run(
+    `judges each do case of audit-rspec on its own, and the fix plan acts on them one by one${skipped}`,
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "covergen-audit-rspec-"));
+      try {
+        cpSync(findRepo(config, "audit-rspec").cwd, dir, { recursive: true });
+        const repo: RepoConfig = { ...findRepo(config, "audit-rspec"), root: dir, cwd: dir };
+        const report = await runAudit({ config, repo, log: createLogger({ level: "silent" }), deep: false, limit: 0 });
+        const [only] = report.repos;
+        expect(only?.granularity).toBe("case");
+        const cases = only?.auditedCases ?? [];
+        expect(cases.map((c) => [c.case, c.verdict])).toEqual([
+          ["adds the fee and rounds", "keeps"],
+          ["leaves the amount alone", "redundant"],
+          ["bands a large amount", "weak_static"],
+        ]);
+
+        const spec = "spec/lib/fees_spec.rb";
+        const plan = planFixes(report, new Map([[spec, readFileSync(join(dir, spec), "utf8")]]));
+        expect(plan.rewrite.map((c) => [c.case, c.start, c.end])).toEqual([["bands a large amount", 34, 36]]);
+        expect(plan.remove.map((c) => [c.case, c.start, c.end])).toEqual([["leaves the amount alone", 18, 22]]);
+        expect(plan.untouched.map((u) => [u.case.case, u.reason])).toEqual([["adds the fee and rounds", "keeps"]]);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    180_000,
   );
 });
 

@@ -22,6 +22,12 @@ const JS_CASE = /^\s*(?:it|test)(?:\.(?:only|concurrent|sequential|fails|skip|to
 const GO_CASE = /^\s*func\s+(Test\w*)\s*\(/;
 /** pytest collects module-level and method `test_` functions alike. */
 const PY_CASE = /^\s*(?:async\s+)?def\s+(test\w*)\s*\(/;
+/**
+ * it "name" do / specify("name") do |x|. Only a `do` opener is a case: a brace
+ * one-liner has no `end` of its own, so the span a cut or rewrite needs cannot
+ * be bounded, and a nameless `it do` gives the example filter nothing to select.
+ */
+const RSPEC_CASE = /^\s*(?:it|specify|example|scenario)\s*\(?\s*(["'])((?:\\.|(?!\1)[^\\])*)\1.*\bdo\s*(?:\|[^|]*\|)?\s*$/;
 
 function scan(text: string, pattern: RegExp, group: number): TestCase[] {
   const out: TestCase[] = [];
@@ -44,6 +50,10 @@ export function goCases(text: string): TestCase[] {
 
 export function pytestCases(text: string): TestCase[] {
   return scan(text, PY_CASE, 1);
+}
+
+export function rspecCases(text: string): TestCase[] {
+  return scan(text, RSPEC_CASE, 2);
 }
 
 /**

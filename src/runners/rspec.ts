@@ -7,7 +7,8 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { RepoConfig, RunOptions, RunResult, Runner } from "../types.js";
+import type { RepoConfig, RunOptions, RunResult, Runner, TestCase } from "../types.js";
+import { casesIn, rspecCases } from "./cases.js";
 import { coverageOutDir, resolveLcov, runCommand, withPrefix, type ExecFn } from "./exec.js";
 
 /**
@@ -87,8 +88,16 @@ export function createRspecRunner(exec: ExecFn = runCommand): Runner {
       }
     },
 
+    async listCases(repo: RepoConfig, specPath: string): Promise<TestCase[]> {
+      return casesIn(repo, specPath, rspecCases);
+    },
+
     async run(repo: RepoConfig, opts: RunOptions): Promise<RunResult> {
-      const cmd = withPrefix(repo.commandPrefix, ["bundle", "exec", "rspec", ...opts.files, "--format", "progress"]);
+      const args = ["bundle", "exec", "rspec", ...opts.files, "--format", "progress"];
+      // --example matches a substring of the full nested description, not a regex,
+      // so the `it` name selects the case wherever it sits with nothing escaped.
+      if (opts.caseFilter) args.push("--example", opts.caseFilter);
+      const cmd = withPrefix(repo.commandPrefix, args);
 
       const env: Record<string, string> = { ...(opts.env ?? {}) };
       let lcovTarget: string | undefined;

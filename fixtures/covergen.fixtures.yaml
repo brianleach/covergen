@@ -87,6 +87,15 @@ repos:
     sources: ["src/**/*.ts"]
     spec_template: "{dir}/{base}.test{ext}"
     sweep: false
+  # rspec names a single case with --example, so this one is audited case by
+  # case and `audit --fix` can act on each `do` case. Needs bundle install inside
+  # the fixture. Driven against a temp copy.
+  - name: audit-rspec
+    root: ..
+    cwd: fixtures/audit-rspec
+    runner: rspec
+    sources: ["lib/**/*.rb"]
+    sweep: false
   # The audit fix demo's suite, driven by scripts/audit-fix-demo.ts against a
   # temp copy: one case of every shape `audit --fix` acts on.
   - name: audit-fix

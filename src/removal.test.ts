@@ -10,11 +10,13 @@ import { cp, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import type { AuditReport, AuditedCase } from "./audit.js";
+import { runAudit, type AuditReport, type AuditedCase } from "./audit.js";
+import { planFixes } from "./audit-fix.js";
 import { loadConfig } from "./config.js";
 import type { GitExecResult } from "./git.js";
 import { createLogger } from "./logger.js";
 import { cutSpans, planRemovals, proposable, repairable, runRemoval } from "./removal.js";
+import { createRspecRunner } from "./runners/rspec.js";
 import type { RepoConfig, RunOptions, RunResult, Runner } from "./types.js";
 
 const log = createLogger({ level: "silent" });
@@ -339,5 +341,75 @@ describe("runRemoval", () => {
 
     expect(outcome.status).toBe("none");
     expect(outcome.kept.map((k) => k.reason)).toEqual(["kept: its coverage could not be measured again, so it was not cut on a guess"]);
+  });
+});
+
+/**
+ * An rspec spec, listed by the real rspec lister, audited by a stub runner that
+ * stands in for bundle exec rspec. Real rspec never runs in CI, so this is the
+ * proof there that the fix plan and the cut act on Ruby `do` cases one by one.
+ */
+describe("the fix plan and the cut on an rspec spec", () => {
+  const RSPEC_SPEC = "spec/lib/fees_spec.rb";
+  const LINES: Record<string, number[]> = {
+    "adds the fee and rounds": [6],
+    "leaves the amount alone": [6],
+    "bands a large amount": [11, 12],
+  };
+
+  async function rspecLcov(dir: string, lines: number[]): Promise<string> {
+    const path = join(dir, "coverage", "lcov.info");
+    await mkdir(join(dir, "coverage"), { recursive: true });
+    await writeFile(path, ["SF:lib/fees.rb", ...lines.map((n) => `DA:${n},1`), "end_of_record", ""].join("\n"), "utf8");
+    return path;
+  }
+
+  it("rewrites the weak do case, removes the redundant one and leaves its neighbours and the describe's end", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "covergen-removal-rspec-"));
+    await cp(join(FIXTURES, "audit-rspec"), dir, { recursive: true });
+    const repo: RepoConfig = { ...(config.repos.find((r) => r.name === "audit-rspec") as RepoConfig), root: dir, cwd: dir };
+    const pristine = await readFile(join(dir, "lib/fees.rb"), "utf8");
+    const ok = (over: Partial<RunResult> = {}): RunResult => ({ ok: true, exitCode: 0, stdout: "", stderr: "", durationMs: 10, ...over });
+    const lister = createRspecRunner(async () => ({ exitCode: 0, stdout: "", stderr: "", durationMs: 0 }));
+    const runner: Runner = {
+      name: "rspec",
+      preflight: async () => undefined,
+      listCases: lister.listCases,
+      run: async (_repo, opts) => {
+        if (opts.coverage) return ok({ lcovPath: await rspecLcov(dir, opts.caseFilter ? (LINES[opts.caseFilter] ?? []) : [6, 11, 12, 14]) });
+        // A planted bug. The kept case checks what add_fee returns; the weak one
+        // notices only a band_for that no longer returns "large" at all.
+        const source = await readFile(join(dir, "lib/fees.rb"), "utf8");
+        if (source === pristine) return ok();
+        const caught =
+          opts.caseFilter === "adds the fee and rounds" || (opts.caseFilter === "bands a large amount" && !source.includes('return "large"'));
+        return caught ? ok({ ok: false, exitCode: 1, stderr: "expected: truthy value" }) : ok();
+      },
+      specPathFor: (_repo, rel) => rel,
+    };
+
+    const audit = await runAudit({ config, repo, log, deep: false, limit: 0, runner });
+    const [only] = audit.repos;
+    expect(only?.granularity).toBe("case");
+    expect(only?.auditedCases.map((c) => [c.case, c.line, c.verdict])).toEqual([
+      ["adds the fee and rounds", 12, "keeps"],
+      ["leaves the amount alone", 18, "redundant"],
+      ["bands a large amount", 34, "weak_static"],
+    ]);
+
+    const text = await readFile(join(dir, RSPEC_SPEC), "utf8");
+    const plan = planFixes(audit, new Map([[RSPEC_SPEC, text]]));
+    expect(plan.rewrite.map((c) => [c.case, c.start, c.end])).toEqual([["bands a large amount", 34, 36]]);
+    expect(plan.remove.map((c) => [c.case, c.start, c.end])).toEqual([["leaves the amount alone", 18, 22]]);
+    expect(plan.untouched.map((u) => [u.case.case, u.reason])).toEqual([["adds the fee and rounds", "keeps"]]);
+
+    const cut = cutSpans(text, plan.remove);
+    expect(cut).not.toContain("leaves the amount alone");
+    expect(cut).toContain('it "adds the fee and rounds" do');
+    expect(cut).toContain('it "bands a large amount" do');
+    expect(cut).toContain('it("is a module")');
+    // The describe the cut case sat in still closes, right under the kept case.
+    expect(cut).toMatch(/to eq\(210\)\n {4}end\n\n {2}end\n/);
+    expect(cut.trimEnd().endsWith("end")).toBe(true);
   });
 });
