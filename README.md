@@ -305,8 +305,12 @@ skipped. The journal at `<state dir>/runs/<id>.json` is rewritten after every
 decision and names the JSON report the run decided from (written next to it as
 `<id>.audit.json`). On SIGINT or SIGTERM the spec and sources in flight are put
 back, the rewrites already written stay, and the command prints the
-`--resume` line; a resume refuses a journal whose specs changed since the run
-wrote them. `--fix` exits `0` when it rewrote or removed at least one case, `2`
+`--resume` line; a resume refuses a journal whose specs or sources changed
+since the run wrote or measured them: the run records a hash of every source
+its planned cases cover or had bugs planted in, and a resume against any
+other version of one is refused, naming the file. A journal written before
+sources were hashed resumes as before, and each rewrite still stops on its own
+when a line its planted bugs edit has moved. `--fix` exits `0` when it rewrote or removed at least one case, `2`
 when it made no change, `130` on a signal, and `1` on dirty specs or a refused
 resume.
 
@@ -339,6 +343,42 @@ followed by the before and after audits, the kill and resume reaching the same
 spec text and journal entries, and the PR body preview. It ends with `audit fix
 demo: every expected outcome was produced`, or exits `1` naming what was
 missing. `src/audit-fix-demo.test.ts` runs the same thing under `npm test`.
+
+```bash
+npm run demo:audit-cases
+```
+
+The same loop on the other case-by-case runners, again with no model: each of
+`fixtures/audit-bun`, `fixtures/audit-rust` and `fixtures/audit-rspec` is
+audited in a temp copy with its real runner (bun, cargo llvm-cov, rspec under
+bundler), and a fixture whose toolchain probe fails is printed with that probe
+and skipped. Then a committed bun copy gets `--fix` with replies replayed from
+`fixtures/audit-bun/replies/`, and the audit again with `--deep`; a second copy
+is stopped after its first decision, one line of `src/fees.ts` is edited, the
+resume is refused, the line is put back and the resume finishes. It reads:
+
+```
+  audit-bun (bun): case granularity, 3 cases
+  keeps       src/fees.test.ts "adds the fee and rounds": 2 planted bugs, 2 caught
+  weak_static src/fees.test.ts "bands a large amount": 4 planted bugs, 1 caught
+  redundant   src/fees.test.ts "leaves the amount alone": 2 planted bugs, 0 caught
+...
+rewritten src/fees.test.ts:19 "bands a large amount": caught 1 of 4 -> 4 of 5, passes 3 of 3
+removed src/fees.test.ts:26 "leaves the amount alone": caught 0 of 2 on the re-check, no covered line lost
+...
+  keeps       src/fees.test.ts "bands a large amount": 5 planted bugs, 4 caught
+...
+edited one line of src/fees.ts, then --resume: refused: cannot resume <tmp>/bun-killed/.covergen/runs/<id>.json: src/fees.ts has changed since the audit measured it
+put the line back, then --resume: finished, 1 rewrite decision, 1 removal
+same spec text as the uninterrupted run: true
+same journal entries as the uninterrupted run: true
+
+audit cases demo: every expected outcome was produced
+```
+
+or exits `1` naming what was missing. `src/audit-cases-demo.test.ts` runs the
+same thing under `npm test`, one part per runner, each skipping on its own
+probe.
 
 Exit codes: `0` at least one test was accepted, `2` nothing was accepted (a
 normal outcome, not an error), `1` something broke, `130` a signal stopped the run

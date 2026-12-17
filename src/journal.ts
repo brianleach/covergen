@@ -186,6 +186,13 @@ export interface RunJournal {
    * for a file the cut deleted. What `--resume` checks for drift.
    */
   specHashes?: Record<string, string | null>;
+  /**
+   * Audit only: each source the planned cases cover or had bugs planted in,
+   * hashed when the run started, never a spec. What `--resume` checks so a
+   * case is not decided against a source the audit did not measure. Absent on
+   * journals written before the field existed.
+   */
+  sourceHashes?: Record<string, string>;
   /** Explore only: every route crawled, ranked, capped at max_pages. */
   flowMap?: FlowMapEntry[];
   /** Explore only: flows the gate refused, after repair. */
@@ -287,6 +294,20 @@ export async function driftedAuditSpecs(cwd: string, journal: RunJournal): Promi
       if (now !== undefined) out.push(`${spec} is back in the checkout since the run deleted it`);
     } else if (now === undefined) out.push(`${spec} is gone from the checkout`);
     else if (now !== hash) out.push(`${spec} has changed since the run wrote it`);
+  }
+  return out;
+}
+
+/**
+ * Why each source an audit journal measured can no longer be trusted, empty
+ * when they all can, or when the journal recorded none.
+ */
+export async function driftedAuditSources(cwd: string, journal: RunJournal): Promise<string[]> {
+  const out: string[] = [];
+  for (const [source, hash] of Object.entries(journal.sourceHashes ?? {})) {
+    const now = await specFileHash(cwd, source);
+    if (now === undefined) out.push(`${source} is gone from the checkout`);
+    else if (now !== hash) out.push(`${source} has changed since the audit measured it`);
   }
   return out;
 }

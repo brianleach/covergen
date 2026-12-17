@@ -24,6 +24,7 @@ import { auditLead, writeAuditJson, type AuditedCase, type AuditReport } from ".
 import { stateDirFor, type Config } from "./config.js";
 import { matchesSources } from "./git.js";
 import {
+  driftedAuditSources,
   driftedAuditSpecs,
   journalId,
   journalPath,
@@ -170,6 +171,26 @@ const lineNow = (lines: Map<string, number[]>, c: AuditedCase): number => {
   return found?.length === 1 ? (found[0] as number) : c.line;
 };
 
+/**
+ * Every source the planned cases cover or had bugs planted in, hashed as it is
+ * now. A source that is also a spec is left to `specHashes`; a source that
+ * cannot be read is left out, since the run cannot have measured it.
+ */
+async function sourceHashesOf(repo: RepoConfig, cases: readonly AuditedCase[], specs: readonly string[]): Promise<Record<string, string>> {
+  const paths = new Set<string>();
+  for (const c of cases) {
+    for (const path of coveredPaths(c.covered ?? [])) paths.add(path);
+    for (const id of c.plantedIds ?? []) paths.add(id.slice(0, id.indexOf("#") === -1 ? id.length : id.indexOf("#")));
+  }
+  const out: Record<string, string> = {};
+  for (const path of [...paths].sort()) {
+    if (specs.includes(path)) continue;
+    const hash = await specFileHash(repo.cwd, path);
+    if (hash !== undefined) out[path] = hash;
+  }
+  return out;
+}
+
 async function readReport(path: string): Promise<AuditReport> {
   try {
     return JSON.parse(await readFile(path, "utf8")) as AuditReport;
@@ -224,6 +245,8 @@ export async function runAuditFix(args: AuditFixArgs): Promise<AuditFixSummary> 
     report = await readReport(journal.auditReport);
     const drift = await driftedAuditSpecs(repo.cwd, journal);
     if (drift.length > 0) throw new AuditFixRefused(`cannot resume ${path}: ${drift.join("; ")}`);
+    const sourceDrift = await driftedAuditSources(repo.cwd, journal);
+    if (sourceDrift.length > 0) throw new AuditFixRefused(`cannot resume ${path}: ${sourceDrift.join("; ")}`);
     journal = { ...journal, rewritten: journal.rewritten ?? [], specHashes: journal.specHashes ?? {} };
   } else {
     if (!args.report) throw new Error("runAuditFix needs a report or a journal to resume");
@@ -251,6 +274,7 @@ export async function runAuditFix(args: AuditFixArgs): Promise<AuditFixSummary> 
     await writeAuditJson(reportPath, report);
     journal.auditReport = reportPath;
     journal.lead = auditLead(report);
+    journal.sourceHashes = await sourceHashesOf(repo, [...plan.rewrite, ...plan.remove], specs);
   }
 
   const priorTokens = journal.tokens;

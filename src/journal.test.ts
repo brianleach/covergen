@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -8,6 +8,7 @@ import type { PageSnapshot } from "./explore.js";
 import { exploreRuleIds } from "./explore-rules.js";
 import { indexSpecs } from "./explore-specs.js";
 import {
+  driftedAuditSources,
   exploreBody,
   journalBody,
   journalFlowMap,
@@ -168,5 +169,29 @@ describe("covergen pr --from an explore journal", () => {
     const unit: RunJournal = { ...journal, kind: undefined, flowMap: undefined, rejected: undefined };
     await openPrFromJournal({ config, repo, journal: unit, log, openPr: openPr as never });
     expect(seen[1]?.body).toBe(journalBody(unit));
+  });
+});
+
+describe("driftedAuditSources", () => {
+  it("names a changed source and a missing one, and nothing for an unchanged one", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "covergen-source-drift-"));
+    await mkdir(join(dir, "src"), { recursive: true });
+    for (const name of ["same.ts", "edited.ts", "gone.ts"]) await writeFile(join(dir, "src", name), `export const ${name.split(".")[0]} = 1;\n`, "utf8");
+    const hashes: Record<string, string> = {};
+    for (const name of ["same.ts", "edited.ts", "gone.ts"]) hashes[`src/${name}`] = (await specFileHash(dir, `src/${name}`)) as string;
+    const journal: RunJournal = { ...newJournal("r", "j"), kind: "audit", sourceHashes: hashes };
+    expect(await driftedAuditSources(dir, journal)).toEqual([]);
+
+    await writeFile(join(dir, "src", "edited.ts"), "export const edited = 2;\n", "utf8");
+    await rm(join(dir, "src", "gone.ts"));
+    expect(await driftedAuditSources(dir, journal)).toEqual([
+      "src/edited.ts has changed since the audit measured it",
+      "src/gone.ts is gone from the checkout",
+    ]);
+  });
+
+  it("finds nothing to check in a journal written before sources were hashed", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "covergen-source-drift-old-"));
+    expect(await driftedAuditSources(dir, { ...newJournal("r", "j"), kind: "audit" })).toEqual([]);
   });
 });
