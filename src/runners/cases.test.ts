@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { goCases, jsCases, pytestCases } from "./cases.js";
+import { escapeRegExp, goCases, jsCases, pytestCases } from "./cases.js";
 
 describe("jsCases", () => {
   it("finds it and test blocks with their line numbers", () => {
@@ -43,5 +43,20 @@ describe("pytestCases", () => {
       { name: "test_rate", line: 1 },
       { name: "test_async_rate", line: 4 },
     ]);
+  });
+});
+
+describe("escapeRegExp", () => {
+  it("escapes every metacharacter a case name can hold, so the pattern matches the name literally", () => {
+    const name = "rounds (half up) [v2] to 1.5+ cents? $5 {a|b} ^x* \\";
+    const escaped = escapeRegExp(name);
+    expect(escaped).toBe("rounds \\(half up\\) \\[v2\\] to 1\\.5\\+ cents\\? \\$5 \\{a\\|b\\} \\^x\\* \\\\");
+    expect(new RegExp(`^${escaped}$`).test(name)).toBe(true);
+    // Unescaped, the dot and the brackets would let a different name through.
+    expect(new RegExp(escapeRegExp("1.5 [v2]")).test("1x5 v")).toBe(false);
+  });
+
+  it("returns a name with no metacharacter unchanged", () => {
+    expect(escapeRegExp("adds the fee and rounds")).toBe("adds the fee and rounds");
   });
 });
