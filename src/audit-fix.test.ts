@@ -21,7 +21,7 @@ import { auditCommand, EXIT_ERROR, EXIT_NONE_ACCEPTED, EXIT_OK, type AuditOpts }
 import { auditMarkdown } from "./audit.js";
 import { findRepo, loadConfig, stateDirFor, type Config } from "./config.js";
 import type { GitExecResult } from "./git.js";
-import { journalPath, newJournal, readJournal, writeJournal, type RunJournal } from "./journal.js";
+import { journalPath, newJournal, readJournal, specFileHash, writeJournal, type RunJournal } from "./journal.js";
 import { createLimits } from "./limits.js";
 import { createLogger } from "./logger.js";
 import type { CmdExec } from "./pr.js";
@@ -428,6 +428,49 @@ describe("runAuditFix", () => {
     await expect(fix({ repo: cut.repo, resume: cut.summary.journal, replies: [] })).rejects.toThrow(
       `cannot resume ${cut.summary.journal}: ${SPEC} has changed since the run wrote it`,
     );
+  });
+
+  it("records a hash for each source the planned cases measured, and none for a spec", async () => {
+    // The redundant case is planned and also names the spec as a covered path,
+    // the way a Rust unit test inside its source would: only the source is hashed.
+    const specCovering = { ...redundant, covered: [...(redundant.covered ?? []), `${SPEC}:20`] };
+    const r = await fix({ report: report([keeps, onlyCoverage, specCovering, declaration]) });
+    const journal = await journalOf(r.summary);
+    expect(Object.keys(journal.sourceHashes ?? {})).toEqual([SOURCE]);
+    expect(journal.sourceHashes?.[SOURCE]).toBe(await specFileHash(r.repo.cwd, SOURCE));
+  });
+
+  it("records no source a case only keeps covers", async () => {
+    const r = await fix({ report: report([keeps]) });
+    expect((await journalOf(r.summary)).sourceHashes).toEqual({});
+  });
+
+  it("refuses to resume when a source the audit measured has changed, and names it", async () => {
+    const cut = await fix({ abortOnCall: 2 });
+    const path = join(cut.repo.cwd, SOURCE);
+    const original = await readFile(path, "utf8");
+    await writeFile(path, original.replace("return", "return  0 +"), "utf8");
+    const ownEdit = async (_c: string, args: string[]): Promise<GitExecResult> => ({ stdout: args.includes("status") ? ` M ${SPEC}\n` : "", stderr: "", exitCode: 0 });
+    await expect(fix({ repo: cut.repo, resume: cut.summary.journal, replies: [], exec: ownEdit })).rejects.toThrow(
+      new AuditFixRefused(`cannot resume ${cut.summary.journal}: ${SOURCE} has changed since the audit measured it`),
+    );
+    await writeFile(path, original, "utf8");
+    const resumed = await fix({ repo: cut.repo, resume: cut.summary.journal, replies: [exportsRewrite.code], exec: ownEdit });
+    expect(resumed.summary.status).toBe("finished");
+  });
+
+  it("resumes a journal written before sources were hashed, whatever the source holds now", async () => {
+    const cut = await fix({ abortOnCall: 2 });
+    const journal = await journalOf(cut.summary);
+    expect(journal.sourceHashes).not.toEqual({});
+    const { sourceHashes: _s, ...older } = journal;
+    await writeFile(cut.summary.journal, JSON.stringify(older), "utf8");
+    const path = join(cut.repo.cwd, SOURCE);
+    // A trailing comment changes the hash but none of the lines the stub runner reads.
+    await writeFile(path, `${await readFile(path, "utf8")}\n// edited by hand\n`, "utf8");
+    const ownEdit = async (_c: string, args: string[]): Promise<GitExecResult> => ({ stdout: args.includes("status") ? ` M ${SPEC}\n` : "", stderr: "", exitCode: 0 });
+    const resumed = await fix({ repo: cut.repo, resume: cut.summary.journal, replies: [exportsRewrite.code], exec: ownEdit });
+    expect(resumed.summary.status).toBe("finished");
   });
 
   it("refuses to resume a journal that is not an audit journal, or belongs to another repo", async () => {
