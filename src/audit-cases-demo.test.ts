@@ -80,7 +80,7 @@ describe("the case-by-case audit demo", () => {
         expect(k.killed.aborted).toBe("SIGTERM");
         expect(k.killed.rewritten.map((e) => e.case)).toEqual([WEAK]);
         expect(k.killed.removed).toEqual([]);
-        expect(k.refused).toBe(`cannot resume ${k.killed.journal}: ${BUN_SOURCE} has changed since the audit measured it`);
+        expect(k.refused).toBe(`cannot resume ${k.killed.journal}: ${BUN_SOURCE} has changed since the fix run started`);
         expect(k.resumed.status).toBe("finished");
         expect(k.resumed.journal).toBe(k.killed.journal);
         expect(k.resumedText).toBe(bun.fix.specAfter);

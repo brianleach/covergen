@@ -21,7 +21,7 @@ import { auditCommand, EXIT_ERROR, EXIT_NONE_ACCEPTED, EXIT_OK, type AuditOpts }
 import { auditMarkdown } from "./audit.js";
 import { findRepo, loadConfig, stateDirFor, type Config } from "./config.js";
 import type { GitExecResult } from "./git.js";
-import { journalPath, newJournal, readJournal, specFileHash, writeJournal, type RunJournal } from "./journal.js";
+import { journalPath, newJournal, readJournal, sourceFileHash, specFileHash, writeJournal, type RunJournal } from "./journal.js";
 import { createLimits } from "./limits.js";
 import { createLogger } from "./logger.js";
 import type { CmdExec } from "./pr.js";
@@ -430,14 +430,60 @@ describe("runAuditFix", () => {
     );
   });
 
-  it("records a hash for each source the planned cases measured, and none for a spec", async () => {
-    // The redundant case is planned and also names the spec as a covered path,
-    // the way a Rust unit test inside its source would: only the source is hashed.
-    const specCovering = { ...redundant, covered: [...(redundant.covered ?? []), `${SPEC}:20`] };
-    const r = await fix({ report: report([keeps, onlyCoverage, specCovering, declaration]) });
-    const journal = await journalOf(r.summary);
-    expect(Object.keys(journal.sourceHashes ?? {})).toEqual([SOURCE]);
-    expect(journal.sourceHashes?.[SOURCE]).toBe(await specFileHash(r.repo.cwd, SOURCE));
+  it("hashes an untouched spec that is also a source, and refuses a resume when it changes", async () => {
+    // A file holding its own tests, the way a Rust module does, is a spec in the
+    // report through a case the run keeps. The planned redundant case covers it,
+    // so it is a source the run depends on and the run never changes it.
+    const INLINE = "src/inline.ts";
+    const inlineKeeps = one({ spec: INLINE, case: "inline adds", line: 1, covered: [`${INLINE}:1`] });
+    const withInline = async (): Promise<RepoConfig> => {
+      const r = await checkout();
+      await writeFile(join(r.cwd, INLINE), "export const inline = (n: number): number => n + 1;\n", "utf8");
+      return r;
+    };
+    const repo = await withInline();
+    // The planned spec is named as a covered path too: the run changes it, so it is left to specHashes.
+    const covering = { ...redundant, covered: [...(redundant.covered ?? []), `${INLINE}:1`, `${SPEC}:20`] };
+    const cases = [keeps, onlyCoverage, covering, declaration, inlineKeeps];
+    const whole = await fix({ repo, report: report(cases) });
+    const journal = await journalOf(whole.summary);
+    expect(Object.keys(journal.sourceHashes ?? {})).toEqual([INLINE, SOURCE]);
+    expect(journal.sourceHashes?.[INLINE]).toBe(await sourceFileHash(repo.cwd, INLINE));
+
+    const cut = await fix({ report: report(cases), abortOnCall: 2, repo: await withInline() });
+    await writeFile(join(cut.repo.cwd, INLINE), "export const inline = (n: number): number => n + 2;\n", "utf8");
+    const ownEdit = async (_c: string, args: string[]): Promise<GitExecResult> => ({ stdout: args.includes("status") ? ` M ${SPEC}\n` : "", stderr: "", exitCode: 0 });
+    await expect(fix({ repo: cut.repo, resume: cut.summary.journal, replies: [], exec: ownEdit })).rejects.toThrow(
+      new AuditFixRefused(`cannot resume ${cut.summary.journal}: ${INLINE} has changed since the fix run started`),
+    );
+  });
+
+  it("refuses to resume when a source changed only in whitespace", async () => {
+    const cut = await fix({ abortOnCall: 2 });
+    const path = join(cut.repo.cwd, SOURCE);
+    await writeFile(path, (await readFile(path, "utf8")).replace("\n", "  \n"), "utf8");
+    const ownEdit = async (_c: string, args: string[]): Promise<GitExecResult> => ({ stdout: args.includes("status") ? ` M ${SPEC}\n` : "", stderr: "", exitCode: 0 });
+    await expect(fix({ repo: cut.repo, resume: cut.summary.journal, replies: [], exec: ownEdit })).rejects.toThrow(
+      new AuditFixRefused(`cannot resume ${cut.summary.journal}: ${SOURCE} has changed since the fix run started`),
+    );
+  });
+
+  it("resumes once past a whitespace edit a journal with normalized source hashes cannot see, and rewrites them raw", async () => {
+    const cut = await fix({ abortOnCall: 2 });
+    const journal = await journalOf(cut.summary);
+    expect(journal.sourceHashKind).toBe("raw");
+    // What a journal from before raw source hashes holds: whitespace-collapsed hashes and no kind.
+    const { sourceHashKind: _k, ...older } = journal;
+    older.sourceHashes = { [SOURCE]: (await specFileHash(cut.repo.cwd, SOURCE)) as string };
+    await writeFile(cut.summary.journal, JSON.stringify(older), "utf8");
+    const path = join(cut.repo.cwd, SOURCE);
+    await writeFile(path, (await readFile(path, "utf8")).replace("\n", "  \n"), "utf8");
+    const ownEdit = async (_c: string, args: string[]): Promise<GitExecResult> => ({ stdout: args.includes("status") ? ` M ${SPEC}\n` : "", stderr: "", exitCode: 0 });
+    const resumed = await fix({ repo: cut.repo, resume: cut.summary.journal, replies: [exportsRewrite.code], exec: ownEdit });
+    expect(resumed.summary.status).toBe("finished");
+    const after = await journalOf(resumed.summary);
+    expect(after.sourceHashKind).toBe("raw");
+    expect(after.sourceHashes).toEqual({ [SOURCE]: await sourceFileHash(cut.repo.cwd, SOURCE) });
   });
 
   it("records no source a case only keeps covers", async () => {
@@ -452,7 +498,7 @@ describe("runAuditFix", () => {
     await writeFile(path, original.replace("return", "return  0 +"), "utf8");
     const ownEdit = async (_c: string, args: string[]): Promise<GitExecResult> => ({ stdout: args.includes("status") ? ` M ${SPEC}\n` : "", stderr: "", exitCode: 0 });
     await expect(fix({ repo: cut.repo, resume: cut.summary.journal, replies: [], exec: ownEdit })).rejects.toThrow(
-      new AuditFixRefused(`cannot resume ${cut.summary.journal}: ${SOURCE} has changed since the audit measured it`),
+      new AuditFixRefused(`cannot resume ${cut.summary.journal}: ${SOURCE} has changed since the fix run started`),
     );
     await writeFile(path, original, "utf8");
     const resumed = await fix({ repo: cut.repo, resume: cut.summary.journal, replies: [exportsRewrite.code], exec: ownEdit });
