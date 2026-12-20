@@ -263,7 +263,7 @@ export function missingOutcomes(run: CasesDemo): string[] {
   want(fix.journal.status === "finished", "bun fix: journal finished");
   want(Object.keys(fix.journal.sourceHashes ?? {}).join(",") === BUN_SOURCE, `bun fix: journal hashes ${BUN_SOURCE} and nothing else`);
   want(k.killed.status === "aborted" && k.killed.rewritten.length === 1 && k.killed.removed.length === 0, "kill: aborted after the first decision");
-  want(k.refused?.includes(`${BUN_SOURCE} has changed since the audit measured it`) === true, `resume refused naming ${BUN_SOURCE}`);
+  want(k.refused?.includes(`${BUN_SOURCE} has changed since the fix run started`) === true, `resume refused naming ${BUN_SOURCE}`);
   want(k.resumed.status === "finished", "resume finished once the line was put back");
   want(k.resumedText === fix.specAfter, "resume reaches the same spec text");
   want(JSON.stringify(entriesOf(k.resumedJournal)) === JSON.stringify(entriesOf(fix.journal)), "resume reaches the same journal entries");
