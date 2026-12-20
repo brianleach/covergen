@@ -15,6 +15,7 @@ import type { AuditedCase } from "./audit.js";
 import { loadConfig } from "./config.js";
 import { lineFingerprint, parseMutantId } from "./replant.js";
 import { replaceCase, evaluateRewrite, type RewriteArgs } from "./rewrite-gate.js";
+import { blockSpanAt } from "./segments.js";
 import { casesIn, jsCases } from "./runners/cases.js";
 import type { RepoConfig, RunOptions, RunResult, Runner } from "./types.js";
 
@@ -69,6 +70,36 @@ describe("replaceCase", () => {
     const go = ["package rates", "", "func TestA(t *testing.T) {", "\tif A() != 1 {", "\t\tt.Fatal(1)", "\t}", "}", "", "func TestB(t *testing.T) {}", ""].join("\n");
     const out = replaceCase(go, { start: 3, end: 7 }, "func TestA(t *testing.T) {\n\tif A() != 2 {\n\t\tt.Fatal(2)\n\t}\n}", "");
     expect(out).toBe(go.replace("A() != 1", "A() != 2").replace("Fatal(1)", "Fatal(2)"));
+  });
+
+  it("replaces a pytest class method on its span, re-indented under the class, with the decorators the replacement carries", () => {
+    const py = [
+      "class TestFees:",
+      "    @pytest.mark.slow",
+      "    def test_a(self):",
+      "        assert f() == 1",
+      "",
+      "    def test_b(self):",
+      "        assert g()",
+      "",
+    ].join("\n");
+    const span = blockSpanAt("tests/test_fees.py", py.split("\n"), 3);
+    expect(span).toEqual({ start: 2, end: 4 });
+    const code = ["@pytest.mark.parametrize(", '    "n",', "    [1, 2],", ")", "def test_a(self, n):", "    assert f() == n"].join("\n");
+    const out = replaceCase(py, span!, code, "    ").split("\n");
+    expect(out).toEqual([
+      "class TestFees:",
+      "    @pytest.mark.parametrize(",
+      '        "n",',
+      "        [1, 2],",
+      "    )",
+      "    def test_a(self, n):",
+      "        assert f() == n",
+      "",
+      "    def test_b(self):",
+      "        assert g()",
+      "",
+    ]);
   });
 
   it("keeps CRLF line endings, on the replaced lines too", () => {

@@ -204,11 +204,126 @@ function braceBlockAt(lines: string[], index: number): Block | undefined {
   return end === undefined ? undefined : { start: index + 1, end, symbol: symbol === "(anonymous)" ? undefined : symbol };
 }
 
+const PY_DEF = /^[ \t]*(?:async[ \t]+)?def[ \t]+\w/;
+
+/** What a Python line leaves open for the next one: brackets, a string, or a backslash. */
+interface PyState {
+  depth: number;
+  quote: string | undefined;
+  continued: boolean;
+}
+
+const PY_CLEAN: PyState = { depth: 0, quote: undefined, continued: false };
+
+const pyOpen = (s: PyState): boolean => s.depth > 0 || s.quote !== undefined || s.continued;
+
+/**
+ * Read one line from `state`. Enough of the tokenizer to know where a logical
+ * line ends: strings (triple quoted ones may span lines), comments, brackets
+ * and the backslash continuation. A one-quote string the line leaves open is
+ * closed at its end, as Python would refuse it anyway.
+ */
+function scanPyLine(raw: string, state: PyState): PyState {
+  const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+  let { depth, quote } = state;
+  let commented = false;
+  let i = 0;
+  while (i < line.length) {
+    const c = line[i]!;
+    if (quote !== undefined) {
+      if (c === "\\") i += 2;
+      else if (line.startsWith(quote, i)) {
+        i += quote.length;
+        quote = undefined;
+      } else i += 1;
+      continue;
+    }
+    if (c === "#") {
+      commented = true;
+      break;
+    }
+    if (c === '"' || c === "'") {
+      quote = line.startsWith(c.repeat(3), i) ? c.repeat(3) : c;
+      i += quote.length;
+      continue;
+    }
+    if (c === "(" || c === "[" || c === "{") depth += 1;
+    else if (c === ")" || c === "]" || c === "}") depth = Math.max(0, depth - 1);
+    i += 1;
+  }
+  const backslash = !commented && line.endsWith("\\");
+  // A one-quote string runs on only past a backslash; Python refuses any other.
+  if (quote !== undefined && quote.length === 1 && !backslash) quote = undefined;
+  return { depth, quote, continued: quote === undefined && backslash };
+}
+
+const pyBlankOrComment = (line: string): boolean => /^[ \t]*(#.*)?\r?$/.test(line);
+
+/**
+ * True when lines [from, to) are only decorators at `indent` (with any
+ * arguments they carry over several lines) and comments, ending with nothing
+ * left open, so the `def` at `to` is what they decorate.
+ */
+function pyDecoratesOnly(lines: readonly string[], from: number, to: number, indent: number): boolean {
+  let state = PY_CLEAN;
+  for (let i = from; i < to; i += 1) {
+    const line = lines[i] ?? "";
+    if (!pyOpen(state)) {
+      if (pyBlankOrComment(line)) {
+        if (/^[ \t]*\r?$/.test(line)) return false;
+        continue;
+      }
+      if (indentOf(line) !== indent || !/^[ \t]*@/.test(line)) return false;
+    }
+    state = scanPyLine(line, state);
+  }
+  return !pyOpen(state);
+}
+
+/**
+ * The 0-based [start, end] of the Python `def` on `index`: from its first
+ * decorator to its last line indented deeper than the `def`, or still inside
+ * a string or bracket the body opened. Blank lines and comments after that
+ * are left out, and so is anything back at the `def`'s indent, a sibling
+ * method included.
+ */
+function pythonSpanAt(lines: readonly string[], index: number): { start: number; end: number } | undefined {
+  const opener = lines[index] ?? "";
+  if (!PY_DEF.test(opener)) return undefined;
+  const indent = indentOf(opener);
+
+  let start = index;
+  for (let k = index - 1; k >= 0; k -= 1) {
+    const line = lines[k] ?? "";
+    // pyDecoratesOnly refuses a blank line, so no decorator above one can
+    // count: this only ends the walk early.
+    if (/^[ \t]*\r?$/.test(line)) break;
+    if (indentOf(line) === indent && /^[ \t]*@/.test(line) && pyDecoratesOnly(lines, k, index, indent)) start = k;
+  }
+
+  // A signature that runs over several lines leaves its bracket open, so its
+  // lines are kept as any other the opener leaves open.
+  let state = scanPyLine(opener, PY_CLEAN);
+  let end = index;
+  for (let i = index + 1; i < lines.length; i += 1) {
+    const line = lines[i] ?? "";
+    if (pyOpen(state)) end = i;
+    else if (pyBlankOrComment(line)) {
+      if (indentOf(line) > indent && /#/.test(line)) end = i;
+    } else if (indentOf(line) > indent) end = i;
+    else break;
+    state = scanPyLine(line, state);
+  }
+  return { start, end };
+}
+
 /**
  * The 1-based span of the block opening on `line`, closed the way this file
- * closes any other: braces back to zero, or the Ruby `end` at the opener's
- * indent. The segment extractor asks what the opener declares first, and this
- * does not, because a test case opens with a call (`it`, `describe`, `func
+ * closes any other: braces back to zero, the Ruby `end` at the opener's
+ * indent, or for Python the last line indented deeper than the `def`, from
+ * its first decorator (pythonSpanAt). A Python line that is not a `def` gets
+ * no span. The segment extractor asks what the opener declares first, and
+ * this does not, because a test case opens with a call (`it`, `describe`, `func
  * TestX`) rather than a declaration. Go and Rust are read as brace languages
  * here even though the extractor does not read them yet, because the audit
  * lists their cases. A Rust case opens at its first attribute line, and the
@@ -219,6 +334,10 @@ function braceBlockAt(lines: string[], index: number): Block | undefined {
 export function blockSpanAt(path: string, lines: readonly string[], line: number): { start: number; end: number } | undefined {
   const index = line - 1;
   if (index < 0 || index >= lines.length) return undefined;
+  if (/\.py$/i.test(path)) {
+    const span = pythonSpanAt(lines, index);
+    return span === undefined ? undefined : { start: span.start + 1, end: span.end + 1 };
+  }
   const known = languageFor(path);
   const language = known === "unknown" && /\.(go|rs)$/i.test(path) ? "brace" : known;
   // A Ruby brace block has no `end` of its own, so the next `end` at its indent

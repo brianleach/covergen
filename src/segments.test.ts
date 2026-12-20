@@ -424,3 +424,127 @@ describe("blockSpanAt (rust)", () => {
     expect(blockSpanAt("src/a.rs", withAttrs(4), 1)).toBeUndefined();
   });
 });
+
+describe("blockSpanAt (python)", () => {
+  const path = "tests/test_fees.py";
+  const fixture = readFileSync(join(resolve(import.meta.dirname, "..", "fixtures", "audit-pytest"), path), "utf8").split(/\r?\n/);
+  const at = (lines: readonly string[], needle: string): number => lines.findIndex((l) => l.includes(needle)) + 1;
+  const span = (lines: string[], needle: string) => blockSpanAt("t/test_a.py", lines, at(lines, needle));
+
+  it("bounds each case of the fixture spec, a decorated one from its decorator and a method within its class", () => {
+    expect(blockSpanAt(path, fixture, at(fixture, "def test_adds_fee_and_rounds"))).toEqual({ start: 11, end: 12 });
+    expect(blockSpanAt(path, fixture, at(fixture, "def test_waives_member_fee"))).toEqual({ start: 23, end: 28 });
+    expect(blockSpanAt(path, fixture, at(fixture, "def test_leaves_amount_alone"))).toEqual({ start: 34, end: 37 });
+    expect(blockSpanAt(path, fixture, at(fixture, "def test_clamps_below_zero"))).toEqual({ start: 40, end: 42 });
+  });
+
+  it("bounds a module-level case and leaves its trailing blank lines out", () => {
+    const lines = ["def test_a():", "    x = 1", "    assert x == 1", "", "", "def test_b():", "    pass"];
+    expect(span(lines, "def test_a")).toEqual({ start: 1, end: 3 });
+    expect(span(lines, "def test_b")).toEqual({ start: 6, end: 7 });
+  });
+
+  it("keeps a blank line inside the body and leaves only the trailing ones out", () => {
+    const lines = ["def test_a():", "    x = 1", "", "    assert x == 1", "", "x = 2"];
+    expect(span(lines, "def test_a")).toEqual({ start: 1, end: 4 });
+  });
+
+  it("starts at the first of several decorators", () => {
+    const lines = ["import pytest", "", "@pytest.mark.slow", "@pytest.mark.parametrize('a', [1])", "def test_a(a):", "    assert a"];
+    expect(span(lines, "def test_a")).toEqual({ start: 3, end: 6 });
+  });
+
+  it("starts at a decorator whose arguments span several lines, not at the line that closes them", () => {
+    const lines = ["@pytest.mark.parametrize(", "    'a',", "    [1, 2],", ")", "def test_a(a):", "    assert a"];
+    expect(span(lines, "def test_a")).toEqual({ start: 1, end: 6 });
+  });
+
+  it("does not take in the decorator of an earlier function", () => {
+    const lines = ["@pytest.fixture", "def helper():", "    return 1", "@pytest.mark.slow", "def test_a():", "    assert helper()"];
+    expect(span(lines, "def test_a")).toEqual({ start: 4, end: 6 });
+    expect(span(lines.filter((l) => l !== "@pytest.mark.slow"), "def test_a")).toEqual({ start: 4, end: 5 });
+  });
+
+  it("does not take in a decorator at another indent", () => {
+    const lines = ["class TestA:", "    @staticmethod", "    def helper():", "        return 1", "@pytest.mark.slow", "def test_a():", "    pass"];
+    expect(blockSpanAt("t/test_a.py", lines, 6)).toEqual({ start: 5, end: 7 });
+    expect(blockSpanAt("t/test_a.py", lines, 3)).toEqual({ start: 2, end: 4 });
+  });
+
+  it("bounds a class method without its sibling or the class body after it", () => {
+    const lines = ["class TestA:", "    def test_one(self):", "        assert 1", "", "    def test_two(self):", "        assert 2", "", "    limit = 3", "", "x = 1"];
+    expect(span(lines, "def test_one")).toEqual({ start: 2, end: 3 });
+    expect(span(lines, "def test_two")).toEqual({ start: 5, end: 6 });
+  });
+
+  it("reads a signature that continues over several lines", () => {
+    const lines = ["def test_a(", "    a,", "    b,", "):", "    assert a == b", "", "x = 1"];
+    expect(span(lines, "def test_a")).toEqual({ start: 1, end: 5 });
+  });
+
+  it("keeps the lines of a triple-quoted string the body opened, whatever their indent", () => {
+    const lines = ['def test_a():', '    text = """', "first", "def not_a_case():", '"""', "    assert text", "", "x = 1"];
+    expect(span(lines, "def test_a")).toEqual({ start: 1, end: 6 });
+  });
+
+  it("keeps the lines of a bracket the body opened, whatever their indent", () => {
+    const lines = ["def test_a():", "    rows = [", "1,", "2,", "]", "    assert rows", "x = 1"];
+    expect(span(lines, "def test_a")).toEqual({ start: 1, end: 6 });
+  });
+
+  it("does not read a bracket inside a string or a comment as open", () => {
+    const lines = ["def test_a():", "    assert '(' == '(' # [", "x = 1"];
+    expect(span(lines, "def test_a")).toEqual({ start: 1, end: 2 });
+  });
+
+  it("does not read a bracket after an escaped quote as open", () => {
+    const lines = ["def test_a():", '    assert "say \\"(\\"" == x', "x = 1"];
+    expect(span(lines, "def test_a")).toEqual({ start: 1, end: 2 });
+  });
+
+  it("does not let a one-quote string the line leaves open run on", () => {
+    const lines = ["def test_a():", "    s = 'unclosed", "x = 1"];
+    expect(span(lines, "def test_a")).toEqual({ start: 1, end: 2 });
+  });
+
+  it("does not read a backslash at the end of a comment as a continuation", () => {
+    const lines = ["def test_a():", "    assert 1  # see \\", "x = 1"];
+    expect(span(lines, "def test_a")).toEqual({ start: 1, end: 2 });
+  });
+
+  it("keeps a comment indented under the def at the end of its body", () => {
+    const lines = ["def test_a():", "    assert 1", "    # the last word", "", "x = 1"];
+    expect(span(lines, "def test_a")).toEqual({ start: 1, end: 3 });
+  });
+
+  it("keeps a line joined to the body by a backslash", () => {
+    const lines = ["def test_a():", "    x = 1 + \\", "2", "    assert x == 3", "x = 1"];
+    expect(span(lines, "def test_a")).toEqual({ start: 1, end: 4 });
+  });
+
+  it("leaves a trailing comment at the def's indent out", () => {
+    const lines = ["def test_a():", "    assert 1", "# a note on test_b", "def test_b():", "    assert 2"];
+    expect(span(lines, "def test_a")).toEqual({ start: 1, end: 2 });
+  });
+
+  it("bounds an async def and a one-line def", () => {
+    expect(span(["async def test_a():", "    assert 1"], "def test_a")).toEqual({ start: 1, end: 2 });
+    expect(span(["def test_a(): assert 1", "x = 1"], "def test_a")).toEqual({ start: 1, end: 1 });
+  });
+
+  it("bounds a case at the end of a file with no newline, and one read from CRLF text", () => {
+    expect(blockSpanAt("t/test_a.py", "def test_a():\n    assert 1".split(/\r?\n/), 1)).toEqual({ start: 1, end: 2 });
+    const crlf = "@pytest.mark.parametrize(\r\n    'a', [1],\r\n)\r\ndef test_a(a):\r\n    assert a\r\n\r\nx = 1\r\n";
+    expect(blockSpanAt("t/test_a.py", crlf.split(/\r?\n/), 4)).toEqual({ start: 1, end: 5 });
+    // Lines that kept their carriage return are read the same way, a backslash
+    // before one included.
+    expect(blockSpanAt("t/test_a.py", crlf.split("\n"), 4)).toEqual({ start: 1, end: 5 });
+    expect(blockSpanAt("t/test_a.py", "def test_a():\r\n    x = 1 + \\\r\n2\r\nx = 1".split("\n"), 1)).toEqual({ start: 1, end: 3 });
+  });
+
+  it("gives no span for a line that is not a def", () => {
+    expect(blockSpanAt("t/test_a.py", ["@pytest.mark.slow", "def test_a():", "    pass"], 1)).toBeUndefined();
+    expect(blockSpanAt("t/test_a.py", ["class TestA:", "    def test_a(self):", "        pass"], 1)).toBeUndefined();
+    expect(blockSpanAt("t/test_a.py", ["x = 1"], 1)).toBeUndefined();
+  });
+});
