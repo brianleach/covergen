@@ -335,7 +335,9 @@ function pyIndentOf(line: string): number {
   return lead.length - (lead.lastIndexOf("\f") + 1);
 }
 
-const pyBlankOrComment = (line: string): boolean => /^[ \t\f]*(#.*)?\r?$/.test(line);
+// A `#` makes the rest of the line a comment whatever it holds: no `.` here,
+// which in JS stops at U+2028 and U+2029 where Python reads on.
+const pyBlankOrComment = (line: string): boolean => /^[ \t\f]*(?:#|\r?$)/.test(line);
 const PY_DECORATOR = /^[ \t\f]*@/;
 
 /** The lines removal.ts `cutSpans` drops above a span as comments. */
@@ -344,7 +346,7 @@ const CUT_AS_COMMENT = /^\s*(\/\/|#|\*|\/\*)/;
 /** A line that, read without the tokenizer, opens a new statement of its own. */
 const PY_OPENER = /^\s*(async\s+def\b|def\b|class\b|@)/;
 
-let pyMemo: { lines: readonly string[]; states: PyState[] } | undefined;
+let pyMemo: { lines: readonly string[]; states: PyState[]; bareCr: boolean } | undefined;
 let pyLinesRead = 0;
 
 /** Lines the Python tokenizer has read since the module loaded, for the memo's test. */
@@ -362,12 +364,25 @@ const sameLines = (a: readonly string[], b: readonly string[]): boolean =>
  * each case.
  */
 function pyStates(lines: readonly string[]): PyState[] {
-  if (pyMemo && sameLines(pyMemo.lines, lines)) return pyMemo.states;
+  return pyMemoFor(lines).states;
+}
+
+/** True when a line holds a carriage return anywhere but as its last character. */
+function pyBareCr(lines: readonly string[]): boolean {
+  return pyMemoFor(lines).bareCr;
+}
+
+function pyMemoFor(lines: readonly string[]): { states: PyState[]; bareCr: boolean } {
+  if (pyMemo && sameLines(pyMemo.lines, lines)) return pyMemo;
   const states: PyState[] = [PY_CLEAN];
   for (const line of lines) states.push(scanPyLine(line, states[states.length - 1]!));
   pyLinesRead += lines.length;
-  pyMemo = { lines: [...lines], states };
-  return states;
+  const bareCr = lines.some((line) => {
+    const at = line.indexOf("\r");
+    return at !== -1 && at !== line.length - 1;
+  });
+  pyMemo = { lines: [...lines], states, bareCr };
+  return pyMemo;
 }
 
 /**
@@ -393,6 +408,9 @@ function pythonSpanAt(lines: readonly string[], index: number): { start: number;
   const opener = lines[index] ?? "";
   if (!PY_DEF.test(opener)) return undefined;
   const indent = pyIndentOf(opener);
+  // A carriage return not ending its line is a line break to Python that the
+  // caller's split did not make, so this file's lines are not Python's.
+  if (pyBareCr(lines)) return undefined;
   const states = pyStates(lines);
   const at = (k: number): PyState => states[k] ?? PY_CLEAN;
   if (pyOpen(at(index))) return undefined;
@@ -411,7 +429,7 @@ function pythonSpanAt(lines: readonly string[], index: number): { start: number;
   }
 
   for (let k = start - 1; k >= 0 && CUT_AS_COMMENT.test(lines[k] ?? ""); k -= 1) {
-    if (pyOpen(at(k)) || !/^\s*#/.test(lines[k] ?? "")) return undefined;
+    if (pyOpen(at(k)) || !/^[ \t\f]*#/.test(lines[k] ?? "")) return undefined;
   }
 
   // A signature that runs over several lines leaves its bracket open, so its

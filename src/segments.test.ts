@@ -750,6 +750,59 @@ describe("blockSpanAt (python)", () => {
     expect(blockSpanAt("t/test_a.py", ["x = 1 + \\", "def test_a():", "    pass"], 2)).toBeUndefined();
   });
 
+  describe("line and comment characters Python and JS read differently", () => {
+    it("reads a comment holding U+2028 between a decorator and its def as a comment, so the cut takes the decorator", () => {
+      const lines = ["class TestC:", '    @pytest.mark.filterwarnings("ignore")', "    # see below \u2028", "    def test_one(self):", "        assert 1", "", "    def test_two(self):", "        assert 2"];
+      const one = blockSpanAt("t/test_a.py", lines, 4);
+      expect(one).toEqual({ start: 2, end: 5 });
+      const cut = cutSpans(lines.join("\n"), [one!]).split("\n");
+      expect(cut).toEqual(["class TestC:", "    def test_two(self):", "        assert 2"]);
+    });
+
+    it("reads a column-0 comment holding U+2028 or U+2029 inside a body as a comment, so the span keeps the body's tail", () => {
+      for (const odd of ["\u2028", "\u2029", "\u0085", "\v"]) {
+        const lines = ["def test_a():", "    x = 1", `# c${odd}`, "    y = 2", "", "def test_b():", "    pass"];
+        const a = blockSpanAt("t/test_a.py", lines, 1);
+        expect(a).toEqual({ start: 1, end: 4 });
+        const cut = cutSpans(lines.join("\n"), [a!]);
+        expect(cut).not.toContain("y = 2");
+        expect(cut).toContain("def test_b():");
+      }
+      const oneLine = ["class C: pass", "def test_a(): x = 1", "# c\u2028", "    y = 2", "", "z = 1"];
+      const span2 = blockSpanAt("t/test_a.py", oneLine, 2);
+      expect(span2).toEqual({ start: 2, end: 4 });
+      expect(cutSpans(oneLine.join("\n"), [span2!])).not.toContain("y = 2");
+    });
+
+    it("refuses a line above the span that removal drops as a comment unless it opens with Python whitespace and #", () => {
+      expect(blockSpanAt("t/test_a.py", ["x = 1", "\u00a0# not Python whitespace", "def test_a():", "    pass"], 3)).toBeUndefined();
+    });
+
+    it("gives no span anywhere in a file with a carriage return inside a line, which Python reads as a line break", () => {
+      const lines = [
+        "class TestC:",
+        "    def test_leaves_amount_alone(self):",
+        "        assert amount == 200  # note\r    def test_hidden_extra(self):",
+        "        assert clamp(3) == 3",
+        "",
+        "    def test_clamps_below_zero(self):",
+        "        assert clamp(-5) == 0",
+      ];
+      expect(blockSpanAt("t/test_a.py", lines, 2)).toBeUndefined();
+      expect(blockSpanAt("t/test_a.py", lines, 6)).toBeUndefined();
+      // The same file with the hidden line on its own keeps its spans.
+      const split = lines.join("\n").split(/\r\n|\r|\n/);
+      expect(blockSpanAt("t/test_a.py", split, 2)).toEqual({ start: 2, end: 3 });
+    });
+
+    it("keeps every span of a CRLF file whose lines still end in their carriage return", () => {
+      const crlf = ["class TestC:", "    def test_one(self):", "        assert 1", "", "    def test_two(self):", "        assert 2", ""].join("\r\n");
+      const lines = crlf.split("\n");
+      expect(blockSpanAt("t/test_a.py", lines, 2)).toEqual({ start: 2, end: 3 });
+      expect(blockSpanAt("t/test_a.py", lines, 5)).toEqual({ start: 5, end: 6 });
+    });
+  });
+
   it("gives no span for a line that is not a def", () => {
     expect(blockSpanAt("t/test_a.py", ["@pytest.mark.slow", "def test_a():", "    pass"], 1)).toBeUndefined();
     expect(blockSpanAt("t/test_a.py", ["class TestA:", "    def test_a(self):", "        pass"], 1)).toBeUndefined();
