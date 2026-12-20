@@ -259,26 +259,8 @@ function scanPyLine(raw: string, state: PyState): PyState {
 
 const pyBlankOrComment = (line: string): boolean => /^[ \t]*(#.*)?\r?$/.test(line);
 
-/**
- * True when lines [from, to) are only decorators at `indent` (with any
- * arguments they carry over several lines) and comments, ending with nothing
- * left open, so the `def` at `to` is what they decorate.
- */
-function pyDecoratesOnly(lines: readonly string[], from: number, to: number, indent: number): boolean {
-  let state = PY_CLEAN;
-  for (let i = from; i < to; i += 1) {
-    const line = lines[i] ?? "";
-    if (!pyOpen(state)) {
-      if (pyBlankOrComment(line)) {
-        if (/^[ \t]*\r?$/.test(line)) return false;
-        continue;
-      }
-      if (indentOf(line) !== indent || !/^[ \t]*@/.test(line)) return false;
-    }
-    state = scanPyLine(line, state);
-  }
-  return !pyOpen(state);
-}
+/** The lines removal.ts `cutSpans` drops above a span as comments. */
+const CUT_AS_COMMENT = /^\s*(\/\/|#|\*|\/\*)/;
 
 /**
  * The 0-based [start, end] of the Python `def` on `index`: from its first
@@ -286,24 +268,50 @@ function pyDecoratesOnly(lines: readonly string[], from: number, to: number, ind
  * a string or bracket the body opened. Blank lines and comments after that
  * are left out, and so is anything back at the `def`'s indent, a sibling
  * method included.
+ *
+ * A wrong span deletes or overwrites lines of someone's test file, so any
+ * doubt gives no span, and the audit then reports the case and leaves it
+ * alone. The file is read from its top to know whether each line above
+ * starts inside a string or bracket. No span is given for a `def` that does
+ * not start a logical line, for a decorator above the chain at another
+ * indent, or when a removal would take a line above the span as a comment
+ * (`cutSpans` drops every line above that opens with `#`, `//`, `*` or `/*`)
+ * and that line is not a real `#` comment.
  */
 function pythonSpanAt(lines: readonly string[], index: number): { start: number; end: number } | undefined {
   const opener = lines[index] ?? "";
   if (!PY_DEF.test(opener)) return undefined;
   const indent = indentOf(opener);
 
+  // The lexical state each line above starts in.
+  const before: PyState[] = [];
+  let state = PY_CLEAN;
+  for (let k = 0; k < index; k += 1) {
+    before.push(state);
+    state = scanPyLine(lines[k] ?? "", state);
+  }
+  if (pyOpen(state)) return undefined;
+
+  // Walk up one logical line at a time. Blank lines and comments may sit
+  // between decorators and the def, so they are passed over, and the span
+  // starts at the highest decorator before any other statement.
   let start = index;
   for (let k = index - 1; k >= 0; k -= 1) {
+    if (pyOpen(before[k] ?? PY_CLEAN)) continue;
     const line = lines[k] ?? "";
-    // pyDecoratesOnly refuses a blank line, so no decorator above one can
-    // count: this only ends the walk early.
-    if (/^[ \t]*\r?$/.test(line)) break;
-    if (indentOf(line) === indent && /^[ \t]*@/.test(line) && pyDecoratesOnly(lines, k, index, indent)) start = k;
+    if (pyBlankOrComment(line)) continue;
+    if (!/^[ \t]*@/.test(line)) break;
+    if (indentOf(line) !== indent) return undefined;
+    start = k;
+  }
+
+  for (let k = start - 1; k >= 0 && CUT_AS_COMMENT.test(lines[k] ?? ""); k -= 1) {
+    if (pyOpen(before[k] ?? PY_CLEAN) || !/^\s*#/.test(lines[k] ?? "")) return undefined;
   }
 
   // A signature that runs over several lines leaves its bracket open, so its
   // lines are kept as any other the opener leaves open.
-  let state = scanPyLine(opener, PY_CLEAN);
+  state = scanPyLine(opener, PY_CLEAN);
   let end = index;
   for (let i = index + 1; i < lines.length; i += 1) {
     const line = lines[i] ?? "";

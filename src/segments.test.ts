@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { cutSpans } from "./removal.js";
 import { blockSpanAt, buildSegments, numberLines, uncoveredLines } from "./segments.js";
 import type { FileCoverage } from "./types.js";
 
@@ -540,6 +541,48 @@ describe("blockSpanAt (python)", () => {
     // before one included.
     expect(blockSpanAt("t/test_a.py", crlf.split("\n"), 4)).toEqual({ start: 1, end: 5 });
     expect(blockSpanAt("t/test_a.py", "def test_a():\r\n    x = 1 + \\\r\n2\r\nx = 1".split("\n"), 1)).toEqual({ start: 1, end: 3 });
+  });
+
+  it("takes in a decorator a blank line parts from its def, so a cut never leaves it on the next case", () => {
+    const lines = ["class TestA:", "    @pytest.mark.xfail(strict=False)", "", "    def test_one(self):", "        assert 1", "", "    def test_two(self):", "        assert 2"];
+    const one = blockSpanAt("t/test_a.py", lines, 4);
+    expect(one).toEqual({ start: 2, end: 5 });
+    const cut = cutSpans(lines.join("\n"), [one!]);
+    expect(cut).not.toContain("xfail");
+    expect(cut.split("\n")).toEqual(["class TestA:", "    def test_two(self):", "        assert 2"]);
+  });
+
+  it("takes in every decorator of a chain with blank lines and comments between them", () => {
+    const lines = ["x = 1", "", "@pytest.mark.slow", "", "# why", "@pytest.mark.parametrize(", "    'a', [1],", ")", "", "def test_a(a):", "    assert a"];
+    expect(blockSpanAt("t/test_a.py", lines, 10)).toEqual({ start: 3, end: 11 });
+  });
+
+  it("gives no span when a decorator above the chain sits at another indent", () => {
+    expect(blockSpanAt("t/test_a.py", ["  @odd", "@pytest.mark.slow", "def test_a():", "    pass"], 3)).toBeUndefined();
+  });
+
+  it("does not read a line inside a string above as a decorator", () => {
+    const lines = ['X = """', '@fake # """', "def test_b():", "    assert 1"];
+    expect(blockSpanAt("t/test_a.py", lines, 3)).toEqual({ start: 3, end: 4 });
+    const inside = ['X = """', "@fake", "def test_b():", "    assert 1", '"""'];
+    expect(blockSpanAt("t/test_a.py", inside, 3)).toBeUndefined();
+  });
+
+  it("gives no span when a removal would drop a line above as a comment that is code", () => {
+    const star = ["ARGS = [1,", "          *EXTRA]", "def test_a():", "    assert ARGS"];
+    expect(blockSpanAt("t/test_a.py", star, 3)).toBeUndefined();
+    const floor = ["N = (10", "        // 2)", "def test_a():", "    assert N"];
+    expect(blockSpanAt("t/test_a.py", floor, 3)).toBeUndefined();
+    const closing = ['DOC = """', '# text"""', "def test_a():", "    assert DOC"];
+    expect(blockSpanAt("t/test_a.py", closing, 3)).toBeUndefined();
+    // A starred assignment opens with `*` outside any bracket and is still code.
+    expect(blockSpanAt("t/test_a.py", ["*rest, last = [1, 2]", "def test_a():", "    assert last"], 2)).toBeUndefined();
+    // A real comment above is fine: the cut takes it with the case.
+    expect(blockSpanAt("t/test_a.py", ["x = 1", "# about test_a", "def test_a():", "    pass"], 3)).toEqual({ start: 3, end: 4 });
+  });
+
+  it("gives no span for a def that continues a line", () => {
+    expect(blockSpanAt("t/test_a.py", ["x = 1 + \\", "def test_a():", "    pass"], 2)).toBeUndefined();
   });
 
   it("gives no span for a line that is not a def", () => {
