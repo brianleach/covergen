@@ -503,14 +503,121 @@ describe("blockSpanAt (python)", () => {
     expect(span(lines, "def test_a")).toEqual({ start: 1, end: 2 });
   });
 
-  it("does not let a one-quote string the line leaves open run on", () => {
+  it("gives no span when a one-quote string is left open at the end of a line", () => {
     const lines = ["def test_a():", "    s = 'unclosed", "x = 1"];
-    expect(span(lines, "def test_a")).toEqual({ start: 1, end: 2 });
+    expect(span(lines, "def test_a")).toBeUndefined();
+    expect(span(["def test_a():", "    s = 'one", "two'", "z = 1"], "def test_a")).toBeUndefined();
+    // A backslash carries it on, which Python accepts.
+    expect(span(["def test_a():", "    s = 'one \\", "two'", "x = 1"], "def test_a")).toEqual({ start: 1, end: 3 });
+  });
+
+  it("gives no span for a stray closing bracket, which no valid body holds", () => {
+    const lines = ["def test_a():", "    x = 1)", "    y = (", "2)", "    assert y", "z = 1"];
+    expect(span(lines, "def test_a")).toBeUndefined();
+    expect(span(["def test_a():", '    assert f"{x)(}"', "z = 1"], "def test_a")).toBeUndefined();
+  });
+
+  describe("f-strings", () => {
+    // The redundant case holds a Python 3.12 f-string whose field reuses the
+    // string's own quote. Read as ending the string, the `(` would stay open
+    // and the span would run to the end of the file, taking both later cases.
+    const spec = [
+      "def test_weak():",
+      "    band_for(900)",
+      "",
+      "def test_kept_one():",
+      "    assert add_fee(200, 0.05) == 210",
+      "",
+      "def test_redundant():",
+      '    label = f"{"(" + str(amount)}"',
+      "    assert label",
+      "",
+      "def test_kept_two():",
+      "    assert clamp(-5) == 0",
+      "",
+      "def test_kept_three():",
+      "    assert clamp(7) == 7",
+    ];
+
+    it("reads a field that reuses the string's quote, so a cut keeps the cases after it", () => {
+      const at7 = blockSpanAt("t/test_a.py", spec, 7);
+      expect(at7).toEqual({ start: 7, end: 9 });
+      const cut = cutSpans(spec.join("\n"), [at7!]);
+      expect(cut).toContain("def test_kept_two():");
+      expect(cut).toContain("def test_kept_three():");
+      expect(cut).not.toContain("test_redundant");
+    });
+
+    it("reads doubled braces as literal text, not a field", () => {
+      expect(span(["def test_a():", '    assert f"{{(}}" == "{(}"', "x = 1"], "def test_a")).toEqual({ start: 1, end: 2 });
+    });
+
+    it("reads an f-string nested two deep in fields", () => {
+      expect(span(["def test_a():", '    assert f"{f"{f"{"("}"}"}" == "("', "x = 1"], "def test_a")).toEqual({ start: 1, end: 2 });
+    });
+
+    it("reads a format spec, nested field included, as part of its field", () => {
+      expect(span(["def test_a():", '    assert f"{x:(>{w}}" == y', "x = 1"], "def test_a")).toEqual({ start: 1, end: 2 });
+      expect(span(["def test_a():", "    assert f\"{x:'<9}\" == y", "x = 1"], "def test_a")).toEqual({ start: 1, end: 2 });
+      expect(span(["def test_a():", '    assert f"{d["k"]!r:>{w}}" == y', "x = 1"], "def test_a")).toEqual({ start: 1, end: 2 });
+    });
+
+    it("keeps a field that spans lines inside a triple-quoted f-string, whatever their indent", () => {
+      const lines = ["def test_a():", '    s = f"""a {', "x + (1", ")", '} b"""', "    assert s", "", "y = 1"];
+      expect(span(lines, "def test_a")).toEqual({ start: 1, end: 6 });
+    });
+
+    it("leaves a string with no f prefix free of fields, and reads a prefix only at a word's start", () => {
+      expect(span(["def test_a():", '    assert rb"{(" and elif_ == "{("', "x = 1"], "def test_a")).toEqual({ start: 1, end: 2 });
+      expect(span(["def test_a():", '    assert y if"{(" else z', "x = 1"], "def test_a")).toEqual({ start: 1, end: 2 });
+    });
+  });
+
+  describe("fail closed", () => {
+    it("gives no span when something the body opened is still open at the end of the file", () => {
+      expect(span(["def test_a():", "    x = (", "        1,", "    assert x"], "def test_a")).toBeUndefined();
+      expect(span(["def test_a():", '    s = """', "        open"], "def test_a")).toBeUndefined();
+    });
+
+    it("gives no span when a def, class or decorator opener at the def's indent falls inside the span", () => {
+      expect(span(["def test_a():", "    x = [", "def test_b():", "    ]", "z = 1"], "def test_a")).toBeUndefined();
+      expect(span(["class T:", "    def test_a(self):", "        x = [", "    @deco", "        ]", "z = 1"], "def test_a")).toBeUndefined();
+      expect(span(["def test_a():", "    x = (", "class C:", "    )", "z = 1"], "def test_a")).toBeUndefined();
+    });
+  });
+
+  it("reads a form feed as whitespace, so a lone form feed line does not end the body", () => {
+    const lines = ["def test_a():", "    x = 1", "\f", "    assert x", "", "y = 1"];
+    expect(span(lines, "def test_a")).toEqual({ start: 1, end: 4 });
+    // A form feed in the indent resets the column, as Python reads it.
+    expect(span(["def test_a():", "    x = 1", "\f    assert x", "y = 1"], "def test_a")).toEqual({ start: 1, end: 3 });
+    expect(span(["def test_a():", "    x = 1", "    \fy = 1"], "def test_a")).toEqual({ start: 1, end: 2 });
+  });
+
+  it("reads a file's lexical state once for every case in it", () => {
+    const lines: string[] = [];
+    for (let n = 0; n < 2000; n += 1) lines.push(`def test_${n}():`, "    x = (", "        1,", "    )", "    assert x", "", "", "", "", "");
+    // A first read of another text, so the timing below compares reads, not warm-up.
+    blockSpanAt("t/test_a.py", [...lines, "# warm-up"], 1);
+    // Two copies of the same text, as callers that split the file per case pass.
+    const copies = [lines.join("\n").split("\n"), lines.join("\n").split("\n")];
+    const first = performance.now();
+    expect(blockSpanAt("t/test_a.py", copies[0]!, 1)).toEqual({ start: 1, end: 5 });
+    const cold = performance.now() - first;
+    const rest = performance.now();
+    for (let n = 1; n < 2000; n += 1) expect(blockSpanAt("t/test_a.py", copies[n % 2]!, n * 10 + 1)).toEqual({ start: n * 10 + 1, end: n * 10 + 5 });
+    const warm = (performance.now() - rest) / 1999;
+    // Read again per case, each call would cost about what the first did.
+    expect(warm).toBeLessThan(cold / 4);
   });
 
   it("does not read a backslash at the end of a comment as a continuation", () => {
     const lines = ["def test_a():", "    assert 1  # see \\", "x = 1"];
     expect(span(lines, "def test_a")).toEqual({ start: 1, end: 2 });
+  });
+
+  it("leaves out a trailing line of only spaces, even one indented under the def", () => {
+    expect(span(["def test_a():", "    assert 1", "    ", "x = 1"], "def test_a")).toEqual({ start: 1, end: 2 });
   });
 
   it("keeps a comment indented under the def at the end of its body", () => {
