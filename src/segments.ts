@@ -211,7 +211,7 @@ const PY_DEF = /^[ \t\f]*(?:async[ \t]+)?def[ \t]+\w/;
  * replacement fields), or a replacement field inside an f-string, with its
  * own bracket depth and whether it has reached its format spec.
  */
-type PyFrame = { kind: "str"; quote: string; f: boolean } | { kind: "field"; depth: number; spec: boolean };
+type PyFrame = { kind: "str"; quote: string; f: boolean; raw: boolean } | { kind: "field"; depth: number; spec: boolean };
 
 /** What a Python line leaves open for the next one. */
 interface PyState {
@@ -229,6 +229,24 @@ const pyOpen = (s: PyState): boolean => s.depth > 0 || s.frames.length > 0 || s.
 
 /** String prefix letters (r, b, u, f and t, in any case); an f or t prefix makes the string hold fields. */
 const PY_PREFIX = /(?:^|[^\w])([rRbBuUfFtT]{1,2})$/;
+
+/**
+ * How many characters the backslash at `i` takes with it inside a string. In
+ * a raw string it keeps only the next quote (or backslash) from being read as
+ * such. In an f- or t-string it never takes a brace, which still opens or
+ * closes a field, except as part of a `\N{...}` named character in a string
+ * that is not raw.
+ */
+function pyEscapeLength(line: string, i: number, frame: { quote: string; f: boolean; raw: boolean }): number {
+  const next = line[i + 1];
+  if (frame.raw) return next === frame.quote[0] || next === "\\" ? 2 : 1;
+  if (frame.f && next === "N" && line[i + 2] === "{") {
+    const close = line.indexOf("}", i + 3);
+    return close === -1 ? 1 : close - i + 1;
+  }
+  if (frame.f && (next === "{" || next === "}")) return 1;
+  return 2;
+}
 
 /**
  * Read one line from `state`. Enough of the tokenizer to know where a logical
@@ -249,7 +267,7 @@ function scanPyLine(raw: string, state: PyState): PyState {
     const c = line[i]!;
     const top = frames[frames.length - 1];
     if (top?.kind === "str") {
-      if (c === "\\") i += 2;
+      if (c === "\\") i += pyEscapeLength(line, i, top);
       else if (line.startsWith(top.quote, i)) {
         frames.pop();
         i += top.quote.length;
@@ -277,7 +295,7 @@ function scanPyLine(raw: string, state: PyState): PyState {
     if (c === '"' || c === "'") {
       const quote = line.startsWith(c.repeat(3), i) ? c.repeat(3) : c;
       const prefix = PY_PREFIX.exec(line.slice(0, i))?.[1] ?? "";
-      frames.push({ kind: "str", quote, f: /[fFtT]/.test(prefix) });
+      frames.push({ kind: "str", quote, f: /[fFtT]/.test(prefix), raw: /[rR]/.test(prefix) });
       i += quote.length;
       continue;
     }
@@ -324,9 +342,15 @@ const PY_DECORATOR = /^[ \t\f]*@/;
 const CUT_AS_COMMENT = /^\s*(\/\/|#|\*|\/\*)/;
 
 /** A line that, read without the tokenizer, opens a new statement of its own. */
-const PY_OPENER = /^\s*(async\s+def|def|class|@)/;
+const PY_OPENER = /^\s*(async\s+def\b|def\b|class\b|@)/;
 
 let pyMemo: { lines: readonly string[]; states: PyState[] } | undefined;
+let pyLinesRead = 0;
+
+/** Lines the Python tokenizer has read since the module loaded, for the memo's test. */
+export function pythonLinesRead(): number {
+  return pyLinesRead;
+}
 
 const sameLines = (a: readonly string[], b: readonly string[]): boolean =>
   a === b || (a.length === b.length && a.every((line, i) => line === b[i]));
@@ -341,6 +365,7 @@ function pyStates(lines: readonly string[]): PyState[] {
   if (pyMemo && sameLines(pyMemo.lines, lines)) return pyMemo.states;
   const states: PyState[] = [PY_CLEAN];
   for (const line of lines) states.push(scanPyLine(line, states[states.length - 1]!));
+  pyLinesRead += lines.length;
   pyMemo = { lines: [...lines], states };
   return states;
 }
@@ -358,11 +383,11 @@ function pyStates(lines: readonly string[]): PyState[] {
  * a decorator above the chain at another indent, when a removal would take a
  * line above the span as a comment (`cutSpans` drops every line above that
  * opens with `#`, `//`, `*` or `/*`) and that line is not a real `#` comment,
- * when anything is still open after the span's last line, or when a line in
+ * when anything is still open after the span's last line, or when any line in
  * the span after the `def` opens a `def`, `class` or decorator at the `def`'s
- * indent or less outside a triple-quoted string the span both opens and
- * closes. That last check reads no tokenizer state, so a hole in the
- * tokenizer cannot carry a span over a sibling.
+ * indent or less, even inside a string. That last check reads no tokenizer
+ * state, so a hole in the tokenizer cannot carry a span over a sibling; a
+ * case whose docstring holds such a line gets no span.
  */
 function pythonSpanAt(lines: readonly string[], index: number): { start: number; end: number } | undefined {
   const opener = lines[index] ?? "";
@@ -402,15 +427,9 @@ function pythonSpanAt(lines: readonly string[], index: number): { start: number;
   }
   if (pyOpen(at(end + 1))) return undefined;
 
-  const triples = (k: number): number => (lines[k] ?? "").match(/"""|'''/g)?.length ?? 0;
-  let total = 0;
-  for (let k = start; k <= end; k += 1) total += triples(k);
-  let seen = 0;
-  for (let k = start; k <= end; k += 1) {
+  for (let k = index + 1; k <= end; k += 1) {
     const line = lines[k] ?? "";
-    const insideTriple = seen % 2 === 1 && total % 2 === 0;
-    if (k > index && pyIndentOf(line) <= indent && PY_OPENER.test(line) && !insideTriple) return undefined;
-    seen += triples(k);
+    if (pyIndentOf(line) <= indent && PY_OPENER.test(line)) return undefined;
   }
   return { start, end };
 }
