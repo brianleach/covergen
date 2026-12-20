@@ -702,10 +702,9 @@ describe("blockSpanAt (python)", () => {
     expect(blockSpanAt("t/test_a.py", "def test_a():\n    assert 1".split(/\r?\n/), 1)).toEqual({ start: 1, end: 2 });
     const crlf = "@pytest.mark.parametrize(\r\n    'a', [1],\r\n)\r\ndef test_a(a):\r\n    assert a\r\n\r\nx = 1\r\n";
     expect(blockSpanAt("t/test_a.py", crlf.split(/\r?\n/), 4)).toEqual({ start: 1, end: 5 });
-    // Lines that kept their carriage return are read the same way, a backslash
-    // before one included.
-    expect(blockSpanAt("t/test_a.py", crlf.split("\n"), 4)).toEqual({ start: 1, end: 5 });
-    expect(blockSpanAt("t/test_a.py", "def test_a():\r\n    x = 1 + \\\r\n2\r\nx = 1".split("\n"), 1)).toEqual({ start: 1, end: 3 });
+    expect(blockSpanAt("t/test_a.py", "def test_a():\r\n    x = 1 + \\\r\n2\r\nx = 1".split(/\r?\n/), 1)).toEqual({ start: 1, end: 3 });
+    // Lines that kept a carriage return may not be Python's lines, so they get none.
+    expect(blockSpanAt("t/test_a.py", crlf.split("\n"), 4)).toBeUndefined();
   });
 
   it("takes in a decorator a blank line parts from its def, so a cut never leaves it on the next case", () => {
@@ -778,7 +777,7 @@ describe("blockSpanAt (python)", () => {
       expect(blockSpanAt("t/test_a.py", ["x = 1", "\u00a0# not Python whitespace", "def test_a():", "    pass"], 3)).toBeUndefined();
     });
 
-    it("gives no span anywhere in a file with a carriage return inside a line, which Python reads as a line break", () => {
+    it("gives no span anywhere in a file with a carriage return in any line, which Python reads as a line break", () => {
       const lines = [
         "class TestC:",
         "    def test_leaves_amount_alone(self):",
@@ -795,11 +794,36 @@ describe("blockSpanAt (python)", () => {
       expect(blockSpanAt("t/test_a.py", split, 2)).toEqual({ start: 2, end: 3 });
     });
 
-    it("keeps every span of a CRLF file whose lines still end in their carriage return", () => {
+    it("keeps every span of a CRLF file split as callers split it, and gives none to lines that kept their carriage return", () => {
       const crlf = ["class TestC:", "    def test_one(self):", "        assert 1", "", "    def test_two(self):", "        assert 2", ""].join("\r\n");
-      const lines = crlf.split("\n");
+      const lines = crlf.split(/\r?\n/);
       expect(blockSpanAt("t/test_a.py", lines, 2)).toEqual({ start: 2, end: 3 });
       expect(blockSpanAt("t/test_a.py", lines, 5)).toEqual({ start: 5, end: 6 });
+      expect(blockSpanAt("t/test_a.py", crlf.split("\n"), 2)).toBeUndefined();
+    });
+
+    it("gives no span when a line ends in a backslash and two carriage returns, which Python reads as an empty line joined", () => {
+      const text = [
+        "class TestC:",
+        "    def test_leaves_amount_alone(self):",
+        "        amount = 200",
+        "        assert amount == 200 \\\r\r",
+        '    pytestmark = [pytest.mark.filterwarnings("ignore")]',
+        "",
+        "    def test_clamps_below_zero(self):",
+        "        assert clamp(-5) == 0",
+      ].join("\n");
+      const lines = text.split(/\r?\n/);
+      expect(lines[3]?.endsWith("\r")).toBe(true);
+      expect(blockSpanAt("t/test_a.py", lines, 2)).toBeUndefined();
+      expect(blockSpanAt("t/test_a.py", lines, 7)).toBeUndefined();
+    });
+
+    it("gives no span anywhere in a file that opens with a byte order mark, which Python strips", () => {
+      const lines = ["\uFEFF@(lambda f: f)", "def test_dup_alone():", "    assert 1", "", "def test_zz_kept():", "    assert 2"];
+      expect(blockSpanAt("t/test_a.py", lines, 2)).toBeUndefined();
+      expect(blockSpanAt("t/test_a.py", lines, 5)).toBeUndefined();
+      expect(blockSpanAt("t/test_a.py", ["@(lambda f: f)", ...lines.slice(1)], 2)).toEqual({ start: 1, end: 3 });
     });
   });
 

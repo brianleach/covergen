@@ -255,9 +255,8 @@ function pyEscapeLength(line: string, i: number, frame: { quote: string; f: bool
  * brackets and the backslash continuation. Anything it cannot place marks
  * the state broken, which gives no span.
  */
-function scanPyLine(raw: string, state: PyState): PyState {
+function scanPyLine(line: string, state: PyState): PyState {
   if (state.broken) return state;
-  const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
   let depth = state.depth;
   const frames: PyFrame[] = state.frames.map((f) => ({ ...f }));
   let commented = false;
@@ -346,7 +345,7 @@ const CUT_AS_COMMENT = /^\s*(\/\/|#|\*|\/\*)/;
 /** A line that, read without the tokenizer, opens a new statement of its own. */
 const PY_OPENER = /^\s*(async\s+def\b|def\b|class\b|@)/;
 
-let pyMemo: { lines: readonly string[]; states: PyState[]; bareCr: boolean } | undefined;
+let pyMemo: { lines: readonly string[]; states: PyState[]; unreadable: boolean } | undefined;
 let pyLinesRead = 0;
 
 /** Lines the Python tokenizer has read since the module loaded, for the memo's test. */
@@ -367,21 +366,23 @@ function pyStates(lines: readonly string[]): PyState[] {
   return pyMemoFor(lines).states;
 }
 
-/** True when a line holds a carriage return anywhere but as its last character. */
-function pyBareCr(lines: readonly string[]): boolean {
-  return pyMemoFor(lines).bareCr;
+/**
+ * True when this file's lines may not be Python's: a line holds a carriage
+ * return, which Python reads as a line break and callers split only before a
+ * newline, or the first line opens with a byte order mark, which Python
+ * strips and a UTF-8 read keeps.
+ */
+function pyUnreadable(lines: readonly string[]): boolean {
+  return pyMemoFor(lines).unreadable;
 }
 
-function pyMemoFor(lines: readonly string[]): { states: PyState[]; bareCr: boolean } {
+function pyMemoFor(lines: readonly string[]): { states: PyState[]; unreadable: boolean } {
   if (pyMemo && sameLines(pyMemo.lines, lines)) return pyMemo;
   const states: PyState[] = [PY_CLEAN];
   for (const line of lines) states.push(scanPyLine(line, states[states.length - 1]!));
   pyLinesRead += lines.length;
-  const bareCr = lines.some((line) => {
-    const at = line.indexOf("\r");
-    return at !== -1 && at !== line.length - 1;
-  });
-  pyMemo = { lines: [...lines], states, bareCr };
+  const unreadable = (lines[0] ?? "").startsWith("\uFEFF") || lines.some((line) => line.includes("\r"));
+  pyMemo = { lines: [...lines], states, unreadable };
   return pyMemo;
 }
 
@@ -408,9 +409,7 @@ function pythonSpanAt(lines: readonly string[], index: number): { start: number;
   const opener = lines[index] ?? "";
   if (!PY_DEF.test(opener)) return undefined;
   const indent = pyIndentOf(opener);
-  // A carriage return not ending its line is a line break to Python that the
-  // caller's split did not make, so this file's lines are not Python's.
-  if (pyBareCr(lines)) return undefined;
+  if (pyUnreadable(lines)) return undefined;
   const states = pyStates(lines);
   const at = (k: number): PyState => states[k] ?? PY_CLEAN;
   if (pyOpen(at(index))) return undefined;
