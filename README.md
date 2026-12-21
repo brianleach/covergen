@@ -217,9 +217,10 @@ its own `#[cfg(test)]` module, is judged like any other but never rewritten or
 removed: `audit --fix` leaves it untouched with the reason "test inside its
 source file", and `audit --pr` never proposes it. An rspec case is a named `it`/`specify`/`example` block
 opened with `do`; a brace one-liner (`it("x") { ... }`) has no `end` of its own
-to bound it, so it is not listed and the audit never judges it. A pytest case is judged one by one but never removed or
-rewritten: the block a Python case spans cannot be bounded yet, so `audit --fix`
-leaves it untouched with the reason "no span".
+to bound it, so it is not listed and the audit never judges it. A pytest case
+is rewritten and removed like any other: its span runs from its first decorator
+to the last line indented deeper than its `def`, so a method stops at its next
+sibling in the class.
 
 Three passes, cheapest first:
 

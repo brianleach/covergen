@@ -19,6 +19,7 @@ import { planFixes } from "./audit-fix.js";
 import { findRepo, loadConfig } from "./config.js";
 import { diffCoverage, discardCoverageDir, readLcov } from "./lcov.js";
 import { createLogger } from "./logger.js";
+import { planRemovals, proveRemoval } from "./removal.js";
 import { ruleViolations } from "./rules.js";
 import { getRunner } from "./runners/index.js";
 import { buildSegments } from "./segments.js";
@@ -327,6 +328,83 @@ describe("the audit on a bun spec", () => {
       }
     },
     120_000,
+  );
+});
+
+/**
+ * pytest names a single case with -k, so the audit judges each case of a
+ * pytest spec on its own. Before Python cases had a span, the fix plan left
+ * every one untouched as "no span" and the removal plan dropped them; now a
+ * weak case is planned for a rewrite and a redundant one inside a test class
+ * is cut, leaving its sibling method and the decorated case whole.
+ */
+describe("the audit on a pytest spec", () => {
+  const available = hasPytestCov("audit-pytest");
+  const run = available ? it : it.skip;
+  const skipped = available ? "" : " (skipped: hasPytestCov: `python3 -m pytest --version --version` lists no pytest-cov)";
+
+  run(
+    `judges each case of audit-pytest on its own, and the fix and removal plans act on them by span${skipped}`,
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "covergen-audit-pytest-"));
+      try {
+        cpSync(findRepo(config, "audit-pytest").cwd, dir, { recursive: true });
+        const repo: RepoConfig = { ...findRepo(config, "audit-pytest"), root: dir, cwd: dir };
+        const log = createLogger({ level: "silent" });
+        const report = await runAudit({ config, repo, log, deep: false, limit: 0 });
+        const [only] = report.repos;
+        expect(only?.granularity).toBe("case");
+        const cases = only?.auditedCases ?? [];
+        expect(cases.map((c) => [c.case, c.line, c.verdict])).toEqual([
+          ["test_adds_fee_and_rounds", 11, "keeps"],
+          ["test_bands_large_amount", 18, "weak_dynamic"],
+          ["test_waives_member_fee", 27, "keeps"],
+          ["test_leaves_amount_alone", 34, "redundant"],
+          ["test_clamps_below_zero", 40, "keeps"],
+        ]);
+        const weak = cases.find((c) => c.case === "test_bands_large_amount");
+        // It asserts nothing, so it is flagged statically and catches none of the
+        // bugs planted in band_for, whose lines only it reaches.
+        expect(weak?.flags).toEqual(["weak_static", "weak_dynamic"]);
+        expect(weak?.uniqueLines).toBe(2);
+        expect(weak?.caughtIds).toEqual([]);
+
+        const spec = "tests/test_fees.py";
+        const text = readFileSync(join(dir, spec), "utf8");
+        const texts = new Map([[spec, text]]);
+        const plan = planFixes(report, texts, repo);
+        expect(plan.rewrite.map((c) => [c.case, c.start, c.end])).toEqual([["test_bands_large_amount", 18, 19]]);
+        expect(plan.remove.map((c) => [c.case, c.start, c.end])).toEqual([["test_leaves_amount_alone", 34, 37]]);
+        expect(plan.untouched.map((u) => [u.case.case, u.reason])).toEqual([
+          ["test_adds_fee_and_rounds", "keeps"],
+          ["test_waives_member_fee", "keeps"],
+          ["test_clamps_below_zero", "keeps"],
+        ]);
+        expect(plan.untouched.some((u) => u.reason === "no span")).toBe(false);
+
+        const removals = planRemovals(report, texts, repo);
+        expect(removals.remove.map((c) => [c.case, c.start, c.end])).toEqual([["test_leaves_amount_alone", 34, 37]]);
+        const proof = await proveRemoval({ config, repo, log, runner: getRunner("pytest"), report, plan: removals, texts });
+        expect(proof.status, proof.reason).toBe("proven");
+        const after = readFileSync(join(dir, spec), "utf8");
+        expect(after).not.toContain("test_leaves_amount_alone");
+        expect(after).toContain("    def test_clamps_below_zero(self):");
+        expect(after).toContain("@pytest.mark.parametrize(");
+        // The spec still collects: every case but the cut one, nothing else.
+        const listed = await getRunner("pytest").listCases!(repo, spec);
+        expect(listed.map((c) => c.name)).toEqual(["test_adds_fee_and_rounds", "test_bands_large_amount", "test_waives_member_fee", "test_clamps_below_zero"]);
+        const collected = spawnSync("python3", ["-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", spec], {
+          cwd: dir,
+          encoding: "utf8",
+          env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
+        });
+        expect(collected.status, collected.stdout).toBe(0);
+        expect(collected.stdout).toMatch(/5 tests collected/);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    180_000,
   );
 });
 
