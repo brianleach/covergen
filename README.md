@@ -314,8 +314,11 @@ the run leaves that file alone, and a resume against any other version of one,
 a whitespace-only edit included, is refused, naming the file. A journal
 written before sources were hashed resumes as before, and each rewrite still
 stops on its own when a line its planted bugs edit has moved. A journal from
-the release that hashed sources with whitespace collapsed is accepted once
-under that hash, then its source hashes are rewritten over raw bytes. `--fix` exits `0` when it rewrote or removed at least one case, `2`
+the release that hashed sources with whitespace collapsed is refused, naming
+each source and saying the journal predates raw source hashes, even when the
+source is byte-identical: that hash collapses newlines too, so it cannot tell
+an untouched file from one with blank lines inserted above a planted line, and
+the audit has to be run again. `--fix` exits `0` when it rewrote or removed at least one case, `2`
 when it made no change, `130` on a signal, and `1` on dirty specs or a refused
 resume.
 

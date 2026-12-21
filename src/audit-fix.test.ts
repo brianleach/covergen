@@ -468,17 +468,31 @@ describe("runAuditFix", () => {
     );
   });
 
-  it("resumes once past a whitespace edit a journal with normalized source hashes cannot see, and rewrites them raw", async () => {
+  it("refuses to resume a journal whose source hashes are whitespace collapsed, a line-shifting edit or none, and leaves it as it was", async () => {
     const cut = await fix({ abortOnCall: 2 });
     const journal = await journalOf(cut.summary);
     expect(journal.sourceHashKind).toBe("raw");
     // What a journal from before raw source hashes holds: whitespace-collapsed hashes and no kind.
     const { sourceHashKind: _k, ...older } = journal;
     older.sourceHashes = { [SOURCE]: (await specFileHash(cut.repo.cwd, SOURCE)) as string };
-    await writeFile(cut.summary.journal, JSON.stringify(older), "utf8");
+    const olderText = JSON.stringify(older);
+    await writeFile(cut.summary.journal, olderText, "utf8");
     const path = join(cut.repo.cwd, SOURCE);
-    await writeFile(path, (await readFile(path, "utf8")).replace("\n", "  \n"), "utf8");
+    const original = await readFile(path, "utf8");
     const ownEdit = async (_c: string, args: string[]): Promise<GitExecResult> => ({ stdout: args.includes("status") ? ` M ${SPEC}\n` : "", stderr: "", exitCode: 0 });
+    const refused = new AuditFixRefused(
+      `cannot resume ${cut.summary.journal}: ${SOURCE} was hashed by a journal that predates raw source hashes, so it cannot be shown unchanged: run the audit again`,
+    );
+    // Two blank lines above every planted line: the collapsed hash still matches, and each re-plant would land two lines off.
+    await writeFile(path, `\n\n${original}`, "utf8");
+    expect(await specFileHash(cut.repo.cwd, SOURCE)).toBe(older.sourceHashes[SOURCE]);
+    await expect(fix({ repo: cut.repo, resume: cut.summary.journal, replies: [], exec: ownEdit })).rejects.toThrow(refused);
+    // Byte-identical to what the run measured: the collapsed hash cannot tell this from the shift above, so it refuses too.
+    await writeFile(path, original, "utf8");
+    await expect(fix({ repo: cut.repo, resume: cut.summary.journal, replies: [], exec: ownEdit })).rejects.toThrow(refused);
+    expect(await readFile(cut.summary.journal, "utf8")).toBe(olderText);
+    // The same run's raw journal still resumes against that source.
+    await writeFile(cut.summary.journal, JSON.stringify(journal), "utf8");
     const resumed = await fix({ repo: cut.repo, resume: cut.summary.journal, replies: [exportsRewrite.code], exec: ownEdit });
     expect(resumed.summary.status).toBe("finished");
     const after = await journalOf(resumed.summary);

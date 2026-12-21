@@ -14,7 +14,6 @@ import {
   journalFlowMap,
   journalTitle,
   newJournal,
-  rawSourceHashes,
   readJournal,
   sourceFileHash,
   specFileHash,
@@ -200,15 +199,36 @@ describe("driftedAuditSources", () => {
     expect(await driftedAuditSources(dir, journal)).toEqual(["a.ts has changed since the fix run started"]);
   });
 
-  it("accepts a whitespace edit against a journal whose source hashes are whitespace collapsed, and nothing more", async () => {
+  it("refuses every source of a journal whose source hashes are whitespace collapsed, since it cannot show a line kept its place", async () => {
     const dir = await mkdtemp(join(tmpdir(), "covergen-source-drift-legacy-"));
-    await writeFile(join(dir, "a.ts"), "export const a = 1;\n", "utf8");
+    const original = "export const a = 1;\nexport const b = a + 1;\n";
+    await writeFile(join(dir, "a.ts"), original, "utf8");
     const journal: RunJournal = { ...newJournal("r", "j"), kind: "audit", sourceHashes: { "a.ts": (await specFileHash(dir, "a.ts")) as string } };
-    await writeFile(join(dir, "a.ts"), "export  const a = 1;\n", "utf8");
-    expect(await driftedAuditSources(dir, journal)).toEqual([]);
-    expect(await rawSourceHashes(dir, journal)).toEqual({ "a.ts": await sourceFileHash(dir, "a.ts") });
+    const predates = "a.ts was hashed by a journal that predates raw source hashes, so it cannot be shown unchanged: run the audit again";
+    // Byte-identical: the collapsed hash matches, but it would match a shifted file just the same.
+    expect(await driftedAuditSources(dir, journal)).toEqual([predates]);
+    // Two blank lines above the planted line: the collapsed hash still matches, every line has moved.
+    await writeFile(join(dir, "a.ts"), `\n\n${original}`, "utf8");
+    expect(await specFileHash(dir, "a.ts")).toBe(journal.sourceHashes?.["a.ts"]);
+    expect(await driftedAuditSources(dir, journal)).toEqual([predates]);
     await writeFile(join(dir, "a.ts"), "export const a = 2;\n", "utf8");
+    expect(await driftedAuditSources(dir, journal)).toEqual([predates]);
+    await rm(join(dir, "a.ts"));
+    expect(await driftedAuditSources(dir, journal)).toEqual(["a.ts is gone from the checkout"]);
+  });
+
+  it("leaves a journal with raw source hashes to the raw comparison alone", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "covergen-source-drift-raw-same-"));
+    await writeFile(join(dir, "a.ts"), "export const a = 1;\n", "utf8");
+    const journal: RunJournal = { ...newJournal("r", "j"), kind: "audit", sourceHashes: { "a.ts": (await sourceFileHash(dir, "a.ts")) as string }, sourceHashKind: "raw" };
+    expect(await driftedAuditSources(dir, journal)).toEqual([]);
+    await writeFile(join(dir, "a.ts"), "\n\nexport const a = 1;\n", "utf8");
     expect(await driftedAuditSources(dir, journal)).toEqual(["a.ts has changed since the fix run started"]);
+  });
+
+  it("finds nothing to check in a journal whose source hashes are collapsed but empty", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "covergen-source-drift-legacy-empty-"));
+    expect(await driftedAuditSources(dir, { ...newJournal("r", "j"), kind: "audit", sourceHashes: {} })).toEqual([]);
   });
 
   it("hashes a source over its raw bytes", async () => {
