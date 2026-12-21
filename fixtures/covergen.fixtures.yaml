@@ -46,6 +46,17 @@ repos:
     pytest:
       # python3 rather than the default python, which many distributions omit.
       command: ["python3", "-m", "pytest"]
+  # pytest names a single case with -k, so this one is audited case by case and
+  # `audit --fix` can act on each case, decorated and class method ones
+  # included. Driven against a temp copy.
+  - name: audit-pytest
+    root: ..
+    cwd: fixtures/audit-pytest
+    runner: pytest
+    sources: ["src/**/*.py"]
+    sweep: false
+    pytest:
+      command: ["python3", "-m", "pytest"]
   - name: go-min
     root: ..
     cwd: fixtures/go-min
