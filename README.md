@@ -306,12 +306,16 @@ skipped. The journal at `<state dir>/runs/<id>.json` is rewritten after every
 decision and names the JSON report the run decided from (written next to it as
 `<id>.audit.json`). On SIGINT or SIGTERM the spec and sources in flight are put
 back, the rewrites already written stay, and the command prints the
-`--resume` line; a resume refuses a journal whose specs or sources changed
-since the run wrote or measured them: the run records a hash of every source
-its planned cases cover or had bugs planted in, and a resume against any
-other version of one is refused, naming the file. A journal written before
-sources were hashed resumes as before, and each rewrite still stops on its own
-when a line its planted bugs edit has moved. `--fix` exits `0` when it rewrote or removed at least one case, `2`
+`--resume` line; a resume refuses a journal whose specs changed since the run
+wrote them, or whose sources changed since the fix run started: when the fix
+step starts, the run hashes the raw bytes of every source its planned cases
+cover or had bugs planted in, including a file that holds its own tests when
+the run leaves that file alone, and a resume against any other version of one,
+a whitespace-only edit included, is refused, naming the file. A journal
+written before sources were hashed resumes as before, and each rewrite still
+stops on its own when a line its planted bugs edit has moved. A journal from
+the release that hashed sources with whitespace collapsed is accepted once
+under that hash, then its source hashes are rewritten over raw bytes. `--fix` exits `0` when it rewrote or removed at least one case, `2`
 when it made no change, `130` on a signal, and `1` on dirty specs or a refused
 resume.
 
@@ -369,7 +373,7 @@ removed src/fees.test.ts:26 "leaves the amount alone": caught 0 of 2 on the re-c
 ...
   keeps       src/fees.test.ts "bands a large amount": 5 planted bugs, 4 caught
 ...
-edited one line of src/fees.ts, then --resume: refused: cannot resume <tmp>/bun-killed/.covergen/runs/<id>.json: src/fees.ts has changed since the audit measured it
+edited one line of src/fees.ts, then --resume: refused: cannot resume <tmp>/bun-killed/.covergen/runs/<id>.json: src/fees.ts has changed since the fix run started
 put the line back, then --resume: finished, 1 rewrite decision, 1 removal
 same spec text as the uninterrupted run: true
 same journal entries as the uninterrupted run: true

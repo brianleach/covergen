@@ -14,7 +14,9 @@ import {
   journalFlowMap,
   journalTitle,
   newJournal,
+  rawSourceHashes,
   readJournal,
+  sourceFileHash,
   specFileHash,
   writeJournal,
   JOURNAL_VERSION,
@@ -178,16 +180,44 @@ describe("driftedAuditSources", () => {
     await mkdir(join(dir, "src"), { recursive: true });
     for (const name of ["same.ts", "edited.ts", "gone.ts"]) await writeFile(join(dir, "src", name), `export const ${name.split(".")[0]} = 1;\n`, "utf8");
     const hashes: Record<string, string> = {};
-    for (const name of ["same.ts", "edited.ts", "gone.ts"]) hashes[`src/${name}`] = (await specFileHash(dir, `src/${name}`)) as string;
-    const journal: RunJournal = { ...newJournal("r", "j"), kind: "audit", sourceHashes: hashes };
+    for (const name of ["same.ts", "edited.ts", "gone.ts"]) hashes[`src/${name}`] = (await sourceFileHash(dir, `src/${name}`)) as string;
+    const journal: RunJournal = { ...newJournal("r", "j"), kind: "audit", sourceHashes: hashes, sourceHashKind: "raw" };
     expect(await driftedAuditSources(dir, journal)).toEqual([]);
 
     await writeFile(join(dir, "src", "edited.ts"), "export const edited = 2;\n", "utf8");
     await rm(join(dir, "src", "gone.ts"));
     expect(await driftedAuditSources(dir, journal)).toEqual([
-      "src/edited.ts has changed since the audit measured it",
+      "src/edited.ts has changed since the fix run started",
       "src/gone.ts is gone from the checkout",
     ]);
+  });
+
+  it("names a source that changed only in whitespace", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "covergen-source-drift-raw-"));
+    await writeFile(join(dir, "a.ts"), "export const a = 1;\n", "utf8");
+    const journal: RunJournal = { ...newJournal("r", "j"), kind: "audit", sourceHashes: { "a.ts": (await sourceFileHash(dir, "a.ts")) as string }, sourceHashKind: "raw" };
+    await writeFile(join(dir, "a.ts"), "export  const a = 1;\n", "utf8");
+    expect(await driftedAuditSources(dir, journal)).toEqual(["a.ts has changed since the fix run started"]);
+  });
+
+  it("accepts a whitespace edit against a journal whose source hashes are whitespace collapsed, and nothing more", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "covergen-source-drift-legacy-"));
+    await writeFile(join(dir, "a.ts"), "export const a = 1;\n", "utf8");
+    const journal: RunJournal = { ...newJournal("r", "j"), kind: "audit", sourceHashes: { "a.ts": (await specFileHash(dir, "a.ts")) as string } };
+    await writeFile(join(dir, "a.ts"), "export  const a = 1;\n", "utf8");
+    expect(await driftedAuditSources(dir, journal)).toEqual([]);
+    expect(await rawSourceHashes(dir, journal)).toEqual({ "a.ts": await sourceFileHash(dir, "a.ts") });
+    await writeFile(join(dir, "a.ts"), "export const a = 2;\n", "utf8");
+    expect(await driftedAuditSources(dir, journal)).toEqual(["a.ts has changed since the fix run started"]);
+  });
+
+  it("hashes a source over its raw bytes", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "covergen-source-hash-"));
+    await writeFile(join(dir, "a.ts"), "a  b\n", "utf8");
+    await writeFile(join(dir, "b.ts"), "a b\n", "utf8");
+    expect(await sourceFileHash(dir, "a.ts")).not.toBe(await sourceFileHash(dir, "b.ts"));
+    expect(await specFileHash(dir, "a.ts")).toBe(await specFileHash(dir, "b.ts"));
+    expect(await sourceFileHash(dir, "missing.ts")).toBeUndefined();
   });
 
   it("finds nothing to check in a journal written before sources were hashed", async () => {

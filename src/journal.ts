@@ -8,6 +8,7 @@
  * later command, or a person, needs to finish what the run started.
  */
 
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Flow } from "./explore.js";
@@ -188,11 +189,17 @@ export interface RunJournal {
   specHashes?: Record<string, string | null>;
   /**
    * Audit only: each source the planned cases cover or had bugs planted in,
-   * hashed when the run started, never a spec. What `--resume` checks so a
-   * case is not decided against a source the audit did not measure. Absent on
-   * journals written before the field existed.
+   * hashed when the fix run started, never a spec the run can change. What
+   * `--resume` checks so a case is not decided against a source the audit did
+   * not measure. Absent on journals written before the field existed.
    */
   sourceHashes?: Record<string, string>;
+  /**
+   * Audit only: "raw" when `sourceHashes` are over raw bytes. Absent on
+   * journals whose source hashes collapsed whitespace, which a resume accepts
+   * once under that hash and rewrites raw.
+   */
+  sourceHashKind?: "raw";
   /** Explore only: every route crawled, ranked, capped at max_pages. */
   flowMap?: FlowMapEntry[];
   /** Explore only: flows the gate refused, after repair. */
@@ -266,6 +273,17 @@ export async function specFileHash(cwd: string, spec: string): Promise<string | 
 }
 
 /**
+ * A source file as it sits in the checkout, hashed over its raw bytes, so a
+ * whitespace edit or a shifted line reads as a change. Missing reads as
+ * undefined. Removals re-plant bugs by `path:line`, so a source gets none of
+ * the reformat tolerance a spec gets.
+ */
+export async function sourceFileHash(cwd: string, path: string): Promise<string | undefined> {
+  const bytes = await readFile(join(cwd, path)).catch(() => undefined);
+  return bytes === undefined ? undefined : createHash("sha256").update(bytes).digest("hex");
+}
+
+/**
  * Why each spec the journal named can no longer be trusted, empty when they all
  * can. Checked per file rather than per entry: two tests in one spec leave two
  * entries and only the later hash describes the file.
@@ -300,14 +318,31 @@ export async function driftedAuditSpecs(cwd: string, journal: RunJournal): Promi
 
 /**
  * Why each source an audit journal measured can no longer be trusted, empty
- * when they all can, or when the journal recorded none.
+ * when they all can, or when the journal recorded none. A journal whose source
+ * hashes collapsed whitespace is also checked under that hash, so it resumes
+ * past a whitespace edit it could not have seen.
  */
 export async function driftedAuditSources(cwd: string, journal: RunJournal): Promise<string[]> {
   const out: string[] = [];
   for (const [source, hash] of Object.entries(journal.sourceHashes ?? {})) {
-    const now = await specFileHash(cwd, source);
+    const now = await sourceFileHash(cwd, source);
     if (now === undefined) out.push(`${source} is gone from the checkout`);
-    else if (now !== hash) out.push(`${source} has changed since the audit measured it`);
+    else if (now !== hash && (journal.sourceHashKind === "raw" || (await specFileHash(cwd, source)) !== hash)) {
+      out.push(`${source} has changed since the fix run started`);
+    }
+  }
+  return out;
+}
+
+/**
+ * The journal's sources hashed over raw bytes as they are now, for a resume to
+ * write in place of whitespace-collapsed hashes once they passed the drift check.
+ */
+export async function rawSourceHashes(cwd: string, journal: RunJournal): Promise<Record<string, string>> {
+  const out: Record<string, string> = {};
+  for (const source of Object.keys(journal.sourceHashes ?? {})) {
+    const hash = await sourceFileHash(cwd, source);
+    if (hash !== undefined) out[source] = hash;
   }
   return out;
 }
