@@ -29,7 +29,6 @@ import {
   journalId,
   journalPath,
   newJournal,
-  rawSourceHashes,
   readJournal,
   sourceFileHash,
   specFileHash,
@@ -251,9 +250,6 @@ export async function runAuditFix(args: AuditFixArgs): Promise<AuditFixSummary> 
     if (drift.length > 0) throw new AuditFixRefused(`cannot resume ${path}: ${drift.join("; ")}`);
     const sourceDrift = await driftedAuditSources(repo.cwd, journal);
     if (sourceDrift.length > 0) throw new AuditFixRefused(`cannot resume ${path}: ${sourceDrift.join("; ")}`);
-    if (journal.sourceHashes && journal.sourceHashKind !== "raw") {
-      journal = { ...journal, sourceHashes: await rawSourceHashes(repo.cwd, journal), sourceHashKind: "raw" };
-    }
     journal = { ...journal, rewritten: journal.rewritten ?? [], specHashes: journal.specHashes ?? {} };
   } else {
     if (!args.report) throw new Error("runAuditFix needs a report or a journal to resume");

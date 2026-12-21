@@ -14,7 +14,6 @@ import {
   journalFlowMap,
   journalTitle,
   newJournal,
-  rawSourceHashes,
   readJournal,
   sourceFileHash,
   specFileHash,
@@ -213,7 +212,7 @@ describe("driftedAuditSources", () => {
     expect(await specFileHash(dir, "a.ts")).toBe(journal.sourceHashes?.["a.ts"]);
     expect(await driftedAuditSources(dir, journal)).toEqual([predates]);
     await writeFile(join(dir, "a.ts"), "export const a = 2;\n", "utf8");
-    expect(await driftedAuditSources(dir, journal)).toEqual(["a.ts has changed since the fix run started"]);
+    expect(await driftedAuditSources(dir, journal)).toEqual([predates]);
     await rm(join(dir, "a.ts"));
     expect(await driftedAuditSources(dir, journal)).toEqual(["a.ts is gone from the checkout"]);
   });

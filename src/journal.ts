@@ -196,8 +196,8 @@ export interface RunJournal {
   sourceHashes?: Record<string, string>;
   /**
    * Audit only: "raw" when `sourceHashes` are over raw bytes. Absent on
-   * journals whose source hashes collapsed whitespace, which a resume accepts
-   * once under that hash and rewrites raw.
+   * journals whose source hashes collapsed whitespace, which a resume refuses:
+   * that hash collapses newlines too, so it cannot show a line kept its place.
    */
   sourceHashKind?: "raw";
   /** Explore only: every route crawled, ranked, capped at max_pages. */
@@ -319,30 +319,18 @@ export async function driftedAuditSpecs(cwd: string, journal: RunJournal): Promi
 /**
  * Why each source an audit journal measured can no longer be trusted, empty
  * when they all can, or when the journal recorded none. A journal whose source
- * hashes collapsed whitespace is also checked under that hash, so it resumes
- * past a whitespace edit it could not have seen.
+ * hashes collapsed whitespace can trust none of them: that hash also collapses
+ * newlines, so a byte-identical file and one with blank lines inserted above a
+ * planted line read the same, and a removal re-plants bugs by `path:line`.
  */
 export async function driftedAuditSources(cwd: string, journal: RunJournal): Promise<string[]> {
   const out: string[] = [];
   for (const [source, hash] of Object.entries(journal.sourceHashes ?? {})) {
     const now = await sourceFileHash(cwd, source);
     if (now === undefined) out.push(`${source} is gone from the checkout`);
-    else if (now !== hash && (journal.sourceHashKind === "raw" || (await specFileHash(cwd, source)) !== hash)) {
-      out.push(`${source} has changed since the fix run started`);
-    }
-  }
-  return out;
-}
-
-/**
- * The journal's sources hashed over raw bytes as they are now, for a resume to
- * write in place of whitespace-collapsed hashes once they passed the drift check.
- */
-export async function rawSourceHashes(cwd: string, journal: RunJournal): Promise<Record<string, string>> {
-  const out: Record<string, string> = {};
-  for (const source of Object.keys(journal.sourceHashes ?? {})) {
-    const hash = await sourceFileHash(cwd, source);
-    if (hash !== undefined) out[source] = hash;
+    else if (journal.sourceHashKind !== "raw") {
+      out.push(`${source} was hashed by a journal that predates raw source hashes, so it cannot be shown unchanged: run the audit again`);
+    } else if (now !== hash) out.push(`${source} has changed since the fix run started`);
   }
   return out;
 }
