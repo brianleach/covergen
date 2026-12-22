@@ -492,3 +492,6 @@ and named, so on those runners `--fix` only reports. Equivalent mutants exist, s
 killed" is not demanded of a rewrite; the configured thresholds are. A rewrite can only add
 covered lines, never trade one for another. Because the journal is written before anything is
 pushed, a push that fails leaves the work in the checkout and a journal `pr --from` can finish.
+
+Update 2026-12-22: pytest, bun, cargo and rspec all have named, bounded cases now, so `--fix` rewrites
+and removes on those runners too.

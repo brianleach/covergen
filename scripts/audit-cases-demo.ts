@@ -1,16 +1,17 @@
 /**
- * The case-by-case audit demo: bun, cargo and rspec audited case by case with
- * their real runners, one bun `audit --fix` with the replay generator, a kill
- * and a resume that is refused while a source differs from what the audit
- * measured, then finishes once it is put back. No model.
+ * The case-by-case audit demo: bun, pytest, cargo and rspec audited case by
+ * case with their real runners, one bun and one pytest `audit --fix` with the
+ * replay generator, and on bun a kill and a resume that is refused while a
+ * source differs from what the audit measured, then finishes once it is put
+ * back. No model.
  *
  *   npm run demo:audit-cases
  *
  * Each fixture is copied to a temp directory (the checkout is never written)
  * and audited there. A fixture whose toolchain probe fails is named with the
- * probe and skipped, never failed. The bun fix runs on committed copies, with
- * a fixed synthetic identity, as the audit fix demo does. Prints all of it and
- * exits 1 when any expected outcome is missing.
+ * probe and skipped, never failed. The bun and pytest fixes run on committed
+ * copies, with a fixed synthetic identity, as the audit fix demo does. Prints
+ * all of it and exits 1 when any expected outcome is missing.
  */
 
 import { spawnSync } from "node:child_process";
@@ -28,13 +29,14 @@ import { findRepo, loadConfig, type Config } from "../src/config.js";
 import { readJournal, type RunJournal } from "../src/journal.js";
 import { createLimits } from "../src/limits.js";
 import type { Logger } from "../src/logger.js";
+import { pytestSettings } from "../src/runners/pytest.js";
 import type { RepoConfig } from "../src/types.js";
 
 const CHECKOUT = resolve(import.meta.dirname, "..");
 const FIXTURES = join(CHECKOUT, "fixtures");
 
-/** The three fixtures this demo audits, in the order it prints them. */
-export const FIXTURE_NAMES = ["audit-bun", "audit-rust", "audit-rspec"] as const;
+/** The fixtures this demo audits, in the order it prints them. */
+export const FIXTURE_NAMES = ["audit-bun", "audit-pytest", "audit-rust", "audit-rspec"] as const;
 export type FixtureName = (typeof FIXTURE_NAMES)[number];
 
 /** The verdict the audit gives each case, in the order the runner lists them. */
@@ -43,6 +45,13 @@ export const EXPECTED_VERDICTS: Readonly<Record<FixtureName, [string, string][]>
     ["adds the fee and rounds", "keeps"],
     ["bands a large amount", "weak_static"],
     ["leaves the amount alone", "redundant"],
+  ],
+  "audit-pytest": [
+    ["test_adds_fee_and_rounds", "keeps"],
+    ["test_bands_large_amount", "weak_dynamic"],
+    ["test_waives_member_fee", "keeps"],
+    ["test_leaves_amount_alone", "redundant"],
+    ["test_clamps_below_zero", "keeps"],
   ],
   "audit-rust": [
     ["adds_the_fee", "keeps"],
@@ -61,6 +70,12 @@ export const BUN_SOURCE = "src/fees.ts";
 export const WEAK = "bands a large amount";
 export const REDUNDANT = "leaves the amount alone";
 export const REPLIES = join(FIXTURES, "audit-bun", "replies");
+export const PYTEST_SPEC = "tests/test_fees.py";
+export const PYTEST_SOURCE = "src/tally/fees.py";
+export const PYTEST_WEAK = "test_bands_large_amount";
+export const PYTEST_REDUNDANT = "test_leaves_amount_alone";
+/** What the pytest fix must leave in the spec: the removed case's sibling method and the decorated case. */
+export const PYTEST_UNTOUCHED = ["    def test_clamps_below_zero(self):", "@pytest.mark.parametrize("];
 /** The one line the demo edits in the bun source between the kill and the resume. */
 const EDITED_FROM = "/** Called by the kept case and the redundant one, checked by the kept case only. */";
 const EDITED_TO = "/** Called by the kept case and the redundant one, and edited after the audit measured it. */";
@@ -80,6 +95,13 @@ function runs(cmd: string, args: string[], cwd?: string): boolean {
  */
 export function probeFailure(name: FixtureName): string | undefined {
   if (name === "audit-bun") return runs("bun", ["--version"]) ? undefined : "`bun --version` failed: bun is not on PATH";
+  if (name === "audit-pytest") {
+    const [file, ...rest] = pytestSettings(findRepo(config, name)).command;
+    const command = [file, ...rest, "--version", "--version"].join(" ");
+    // The exit status is 0 without pytest-cov too; the banner lists the plugins.
+    const res = spawnSync(file!, [...rest, "--version", "--version"], { encoding: "utf8" });
+    return /pytest[-_]cov/i.test(`${res.stdout ?? ""}${res.stderr ?? ""}`) ? undefined : `\`${command}\` lists no pytest-cov: pytest-cov is missing`;
+  }
   if (name === "audit-rust") {
     if (!runs("cargo", ["llvm-cov", "--version"])) return "`cargo llvm-cov --version` failed: cargo-llvm-cov is not installed";
     if (process.env.LLVM_COV && process.env.LLVM_PROFDATA) return undefined;
@@ -140,7 +162,8 @@ function captureLogger(onLine?: (line: { msg?: string }) => void): Logger {
 /** One fixture's audit, or why it was skipped. */
 export type FixtureAudit = { fixture: FixtureName; skipped: string } | { fixture: FixtureName; report: AuditReport };
 
-export interface BunFix {
+/** One fixture's `audit --fix` on a committed copy. */
+interface FixRun {
   before: AuditReport;
   fix: AuditFixSummary;
   /** The audit again on the fixed copy. */
@@ -149,6 +172,8 @@ export interface BunFix {
   journal: RunJournal;
   calls: ReplayCall[];
 }
+
+export type BunFix = FixRun;
 
 export interface KillResume {
   killed: AuditFixSummary;
@@ -163,24 +188,31 @@ export interface CasesDemo {
   audits: FixtureAudit[];
   /** Absent when bun is not on PATH. */
   bun?: { fix: BunFix; killResume: KillResume };
+  /** Absent when pytest-cov is missing. */
+  pytest?: FixRun;
 }
 
 const config: Config = loadConfig(join(FIXTURES, "covergen.fixtures.yaml"));
 
-async function bunFixAndKill(root: string): Promise<{ fix: BunFix; killResume: KillResume }> {
-  const fixture = findRepo(config, "audit-bun");
-  const copy = await copyFixture(root, "audit-bun", "bun-whole", true);
-  const repo: RepoConfig = { ...fixture, root: copy, cwd: copy };
+/** Audit a committed copy, fix it with the canned replies, then audit it again. */
+async function fixOnCopy(root: string, name: "audit-bun" | "audit-pytest", copyName: string, spec: string): Promise<FixRun> {
+  const copy = await copyFixture(root, name, copyName, true);
+  const repo: RepoConfig = { ...findRepo(config, name), root: copy, cwd: copy };
   const log = captureLogger();
   const before = await runAudit({ config, repo, log, deep: false, limit: 0 });
-  const generator = replayGenerator(REPLIES);
+  const generator = replayGenerator(join(FIXTURES, name, "replies"));
   const gens = { generator: generator as never, repairer: generator as never };
   const fix = await runAuditFix({ config, repo, log, report: before, limits: createLimits({}), maxFixes: 10, generators: gens, abort: silentAbort() });
-  const specAfter = await readFile(join(copy, BUN_SPEC), "utf8");
+  const specAfter = await readFile(join(copy, spec), "utf8");
   // --deep, so the kept cases have bugs planted against them too.
   const after = await runAudit({ config, repo, log, deep: true, limit: 0 });
-  const journal = await readJournal(fix.journal);
+  return { before, fix, after, specAfter, journal: await readJournal(fix.journal), calls: generator.calls };
+}
 
+async function bunFixAndKill(root: string): Promise<{ fix: BunFix; killResume: KillResume }> {
+  const fix = await fixOnCopy(root, "audit-bun", "bun-whole", BUN_SPEC);
+  const fixture = findRepo(config, "audit-bun");
+  const log = captureLogger();
   const killedCopy = await copyFixture(root, "audit-bun", "bun-killed", true);
   const killedRepo: RepoConfig = { ...fixture, root: killedCopy, cwd: killedCopy };
   const signals = fakeSignals();
@@ -193,7 +225,7 @@ async function bunFixAndKill(root: string): Promise<{ fix: BunFix; killResume: K
   });
   const replay = replayGenerator(REPLIES);
   const replayGens = { generator: replay as never, repairer: replay as never };
-  const killed = await runAuditFix({ config, repo: killedRepo, log: killLog, report: before, limits: createLimits({}), maxFixes: 10, generators: replayGens, abort: watchForAbort(signals.source) });
+  const killed = await runAuditFix({ config, repo: killedRepo, log: killLog, report: fix.before, limits: createLimits({}), maxFixes: 10, generators: replayGens, abort: watchForAbort(signals.source) });
 
   const source = join(killedCopy, BUN_SOURCE);
   const original = await readFile(source, "utf8");
@@ -211,7 +243,7 @@ async function bunFixAndKill(root: string): Promise<{ fix: BunFix; killResume: K
   const resumedText = await readFile(join(killedCopy, BUN_SPEC), "utf8");
   const resumedJournal = await readJournal(resumed.journal);
   return {
-    fix: { before, fix, after, specAfter, journal, calls: generator.calls },
+    fix,
     killResume: { killed, ...(refused === undefined ? {} : { refused }), resumed, resumedText, resumedJournal },
   };
 }
@@ -232,7 +264,8 @@ export async function runCasesDemo<T>(inspect: (run: CasesDemo) => Promise<T>, o
       audits.push({ fixture: name, report: await runAudit({ config, repo, log: captureLogger(), deep: false, limit: 0 }) });
     }
     const bun = only.includes("audit-bun") && probeFailure("audit-bun") === undefined ? await bunFixAndKill(root) : undefined;
-    return await inspect({ audits, ...(bun ? { bun } : {}) });
+    const pytest = only.includes("audit-pytest") && probeFailure("audit-pytest") === undefined ? await fixOnCopy(root, "audit-pytest", "pytest-whole", PYTEST_SPEC) : undefined;
+    return await inspect({ audits, ...(bun ? { bun } : {}), ...(pytest ? { pytest } : {}) });
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -254,26 +287,50 @@ export function missingOutcomes(run: CasesDemo): string[] {
     want(a.report.repos[0]?.granularity === "case", `${a.fixture}: case granularity`);
     want(JSON.stringify(verdicts(a.report)) === JSON.stringify(EXPECTED_VERDICTS[a.fixture]), `${a.fixture}: verdicts ${EXPECTED_VERDICTS[a.fixture].map(([, v]) => v).join(", ")}`);
   }
-  if (!run.bun) return missing;
-  const { fix, killResume: k } = run.bun;
-  want(JSON.stringify(fix.fix.rewritten.map((e) => [e.case, e.status])) === JSON.stringify([[WEAK, "accepted"]]), `bun fix: "${WEAK}" rewrite accepted`);
-  want(JSON.stringify(fix.fix.removed.map((e) => e.case)) === JSON.stringify([REDUNDANT]), `bun fix: "${REDUNDANT}" removal proven`);
-  want(fix.after.repos[0]?.auditedCases.find((c) => c.case === WEAK)?.verdict === "keeps", `bun fix: "${WEAK}" keeps on the second audit`);
-  want(!fix.specAfter.includes(REDUNDANT), `bun fix: "${REDUNDANT}" is gone from the spec`);
-  want(fix.journal.status === "finished", "bun fix: journal finished");
-  want(Object.keys(fix.journal.sourceHashes ?? {}).join(",") === BUN_SOURCE, `bun fix: journal hashes ${BUN_SOURCE} and nothing else`);
-  want(k.killed.status === "aborted" && k.killed.rewritten.length === 1 && k.killed.removed.length === 0, "kill: aborted after the first decision");
-  want(k.refused?.includes(`${BUN_SOURCE} has changed since the fix run started`) === true, `resume refused naming ${BUN_SOURCE}`);
-  want(k.resumed.status === "finished", "resume finished once the line was put back");
-  want(k.resumedText === fix.specAfter, "resume reaches the same spec text");
-  want(JSON.stringify(entriesOf(k.resumedJournal)) === JSON.stringify(entriesOf(fix.journal)), "resume reaches the same journal entries");
+  if (run.bun) {
+    const { fix, killResume: k } = run.bun;
+    want(JSON.stringify(fix.fix.rewritten.map((e) => [e.case, e.status])) === JSON.stringify([[WEAK, "accepted"]]), `bun fix: "${WEAK}" rewrite accepted`);
+    want(JSON.stringify(fix.fix.removed.map((e) => e.case)) === JSON.stringify([REDUNDANT]), `bun fix: "${REDUNDANT}" removal proven`);
+    want(fix.after.repos[0]?.auditedCases.find((c) => c.case === WEAK)?.verdict === "keeps", `bun fix: "${WEAK}" keeps on the second audit`);
+    want(!fix.specAfter.includes(REDUNDANT), `bun fix: "${REDUNDANT}" is gone from the spec`);
+    want(fix.journal.status === "finished", "bun fix: journal finished");
+    want(Object.keys(fix.journal.sourceHashes ?? {}).join(",") === BUN_SOURCE, `bun fix: journal hashes ${BUN_SOURCE} and nothing else`);
+    want(k.killed.status === "aborted" && k.killed.rewritten.length === 1 && k.killed.removed.length === 0, "kill: aborted after the first decision");
+    want(k.refused?.includes(`${BUN_SOURCE} has changed since the fix run started`) === true, `resume refused naming ${BUN_SOURCE}`);
+    want(k.resumed.status === "finished", "resume finished once the line was put back");
+    want(k.resumedText === fix.specAfter, "resume reaches the same spec text");
+    want(JSON.stringify(entriesOf(k.resumedJournal)) === JSON.stringify(entriesOf(fix.journal)), "resume reaches the same journal entries");
+  }
+  if (run.pytest) {
+    const { fix, after, specAfter, journal } = run.pytest;
+    want(JSON.stringify(fix.rewritten.map((e) => [e.case, e.status])) === JSON.stringify([[PYTEST_WEAK, "accepted"]]), `pytest fix: "${PYTEST_WEAK}" rewrite accepted`);
+    want(JSON.stringify(fix.removed.map((e) => e.case)) === JSON.stringify([PYTEST_REDUNDANT]), `pytest fix: "${PYTEST_REDUNDANT}" removal proven`);
+    want(!specAfter.includes(PYTEST_REDUNDANT), `pytest fix: "${PYTEST_REDUNDANT}" is gone from the spec`);
+    for (const text of PYTEST_UNTOUCHED) want(specAfter.includes(text), `pytest fix: "${text.trim()}" is still in the spec`);
+    want(after.repos[0]?.auditedCases.find((c) => c.case === PYTEST_WEAK)?.verdict === "keeps", `pytest fix: "${PYTEST_WEAK}" keeps on the second audit`);
+    want(journal.status === "finished", "pytest fix: journal finished");
+    want(Object.keys(journal.sourceHashes ?? {}).join(",") === PYTEST_SOURCE, `pytest fix: journal hashes ${PYTEST_SOURCE} and nothing else`);
+  }
   return missing;
 }
 
 function auditLines(report: AuditReport): string[] {
   const repo = report.repos[0];
   if (!repo) return ["  no repo in the report"];
-  return [`  ${repo.repo} (${repo.runner}): ${repo.granularity} granularity, ${repo.auditedCases.length} cases`, ...repo.auditedCases.map((c) => `  ${c.verdict.padEnd(11)} ${c.spec} "${c.case}": ${c.planted} planted bugs, ${c.caught} caught`)];
+  return [`  ${repo.repo} (${repo.runner}): ${repo.granularity} granularity, ${repo.auditedCases.length} cases`, ...repo.auditedCases.map((c) => `  ${c.verdict.padEnd(12)} ${c.spec} "${c.case}": ${c.planted} planted bugs, ${c.caught} caught`)];
+}
+
+function fixLines(name: FixtureName, run: FixRun, temp: (text: string) => string): string[] {
+  return [
+    `## covergen audit --fix on ${name} (replayed generator), one line per decision`,
+    "",
+    temp(auditFixLines(run.fix)).trimEnd(),
+    "",
+    "## covergen audit --deep on the fixed copy",
+    "",
+    ...auditLines(run.after),
+    "",
+  ];
 }
 
 /** What `main` prints, with the temp directory taken out by `temp`. */
@@ -284,29 +341,26 @@ export function demoOutput(run: CasesDemo, temp: (text: string) => string = (t) 
     else out.push(...auditLines(a.report));
     out.push("");
   }
-  if (!run.bun) {
+  if (run.bun) {
+    const { fix, killResume: k } = run.bun;
+    out.push(
+      ...fixLines("audit-bun", fix, temp),
+      "## Kill, a source edit, and resume",
+      "",
+      `killed after the first decision: ${k.killed.status} (${k.killed.aborted ?? ""}), ${k.killed.rewritten.length} rewrite on disk, ${k.killed.removed.length} removed`,
+      `edited one line of ${BUN_SOURCE}, then --resume: ${k.refused ? `refused: ${temp(k.refused)}` : "NOT refused"}`,
+      `put the line back, then --resume: ${k.resumed.status}, ${k.resumed.rewritten.length} rewrite decision, ${k.resumed.removed.length} removal`,
+      `same spec text as the uninterrupted run: ${k.resumedText === fix.specAfter}`,
+      `same journal entries as the uninterrupted run: ${JSON.stringify(entriesOf(k.resumedJournal)) === JSON.stringify(entriesOf(fix.journal))}`,
+      "",
+    );
+  } else {
     out.push("## bun audit --fix: skipped, bun is not on PATH", "");
-    return out.join("\n");
   }
-  const { fix, killResume: k } = run.bun;
-  out.push(
-    "## covergen audit --fix on audit-bun (replayed generator), one line per decision",
-    "",
-    temp(auditFixLines(fix.fix)).trimEnd(),
-    "",
-    "## covergen audit --deep on the fixed copy",
-    "",
-    ...auditLines(fix.after),
-    "",
-    "## Kill, a source edit, and resume",
-    "",
-    `killed after the first decision: ${k.killed.status} (${k.killed.aborted ?? ""}), ${k.killed.rewritten.length} rewrite on disk, ${k.killed.removed.length} removed`,
-    `edited one line of ${BUN_SOURCE}, then --resume: ${k.refused ? `refused: ${temp(k.refused)}` : "NOT refused"}`,
-    `put the line back, then --resume: ${k.resumed.status}, ${k.resumed.rewritten.length} rewrite decision, ${k.resumed.removed.length} removal`,
-    `same spec text as the uninterrupted run: ${k.resumedText === fix.specAfter}`,
-    `same journal entries as the uninterrupted run: ${JSON.stringify(entriesOf(k.resumedJournal)) === JSON.stringify(entriesOf(fix.journal))}`,
-    "",
-  );
+  if (run.pytest) out.push(...fixLines("audit-pytest", run.pytest, temp));
+  for (const a of run.audits) {
+    if (a.fixture === "audit-pytest" && "skipped" in a) out.push(`## pytest audit --fix: skipped, ${a.skipped}`, "");
+  }
   return out.join("\n");
 }
 

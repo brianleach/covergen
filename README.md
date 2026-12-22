@@ -357,30 +357,43 @@ npm run demo:audit-cases
 ```
 
 The same loop on the other case-by-case runners, again with no model: each of
-`fixtures/audit-bun`, `fixtures/audit-rust` and `fixtures/audit-rspec` is
-audited in a temp copy with its real runner (bun, cargo llvm-cov, rspec under
-bundler), and a fixture whose toolchain probe fails is printed with that probe
-and skipped. Then a committed bun copy gets `--fix` with replies replayed from
-`fixtures/audit-bun/replies/`, and the audit again with `--deep`; a second copy
+`fixtures/audit-bun`, `fixtures/audit-pytest`, `fixtures/audit-rust` and
+`fixtures/audit-rspec` is audited in a temp copy with its real runner (bun,
+pytest with pytest-cov, cargo llvm-cov, rspec under bundler), and a fixture whose
+toolchain probe fails is printed with that probe and skipped. Then a committed
+bun copy and a committed pytest copy each get `--fix` with replies replayed from
+the fixture's `replies/`, and the audit again with `--deep`. A second bun copy
 is stopped after its first decision, one line of `src/fees.ts` is edited, the
 resume is refused, the line is put back and the resume finishes. It reads:
 
 ```
   audit-bun (bun): case granularity, 3 cases
-  keeps       src/fees.test.ts "adds the fee and rounds": 2 planted bugs, 2 caught
-  weak_static src/fees.test.ts "bands a large amount": 4 planted bugs, 1 caught
-  redundant   src/fees.test.ts "leaves the amount alone": 2 planted bugs, 0 caught
+  keeps        src/fees.test.ts "adds the fee and rounds": 2 planted bugs, 2 caught
+  weak_static  src/fees.test.ts "bands a large amount": 4 planted bugs, 1 caught
+  redundant    src/fees.test.ts "leaves the amount alone": 2 planted bugs, 0 caught
+
+  audit-pytest (pytest): case granularity, 5 cases
+  keeps        tests/test_fees.py "test_adds_fee_and_rounds": 2 planted bugs, 2 caught
+  weak_dynamic tests/test_fees.py "test_bands_large_amount": 4 planted bugs, 0 caught
+  keeps        tests/test_fees.py "test_waives_member_fee": 0 planted bugs, 0 caught
+  redundant    tests/test_fees.py "test_leaves_amount_alone": 2 planted bugs, 0 caught
+  keeps        tests/test_fees.py "test_clamps_below_zero": 0 planted bugs, 0 caught
 ...
 rewritten src/fees.test.ts:19 "bands a large amount": caught 1 of 4 -> 4 of 5, passes 3 of 3
 removed src/fees.test.ts:26 "leaves the amount alone": caught 0 of 2 on the re-check, no covered line lost
 ...
-  keeps       src/fees.test.ts "bands a large amount": 5 planted bugs, 4 caught
+  keeps        src/fees.test.ts "bands a large amount": 5 planted bugs, 4 caught
 ...
 edited one line of src/fees.ts, then --resume: refused: cannot resume <tmp>/bun-killed/.covergen/runs/<id>.json: src/fees.ts has changed since the fix run started
 put the line back, then --resume: finished, 1 rewrite decision, 1 removal
 same spec text as the uninterrupted run: true
 same journal entries as the uninterrupted run: true
-
+...
+rewritten tests/test_fees.py:18 "test_bands_large_amount": caught 0 of 4 -> 5 of 5, passes 3 of 3
+removed tests/test_fees.py:35 "test_leaves_amount_alone": caught 0 of 2 on the re-check, no covered line lost
+...
+  keeps        tests/test_fees.py "test_bands_large_amount": 5 planted bugs, 5 caught
+...
 audit cases demo: every expected outcome was produced
 ```
 
