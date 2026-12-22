@@ -13,17 +13,23 @@ import { spawnSync } from "node:child_process";
 import { copyFileSync, cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { describe, expect, it } from "vitest";
-import { runAudit } from "./audit.js";
-import { planFixes } from "./audit-fix.js";
+import pino from "pino";
+import { beforeAll, describe, expect, it } from "vitest";
+import { replayGenerator, type ReplayCall } from "../fixtures/audit-fix/replay.js";
+import { entriesOf } from "../scripts/audit-cases-demo.js";
+import { watchForAbort, type SignalSource } from "./abort.js";
+import { runAudit, type AuditReport } from "./audit.js";
+import { auditFixLines, planFixes, runAuditFix, type AuditFixSummary } from "./audit-fix.js";
 import { findRepo, loadConfig } from "./config.js";
+import { readJournal, type RunJournal } from "./journal.js";
 import { diffCoverage, discardCoverageDir, readLcov } from "./lcov.js";
-import { createLogger } from "./logger.js";
+import { createLimits } from "./limits.js";
+import { createLogger, type Logger } from "./logger.js";
 import { planRemovals, proveRemoval } from "./removal.js";
 import { ruleViolations } from "./rules.js";
 import { getRunner } from "./runners/index.js";
 import { buildSegments } from "./segments.js";
-import type { RepoConfig } from "./types.js";
+import type { RepoConfig, TestCase } from "./types.js";
 
 const CONFIG = resolve(import.meta.dirname, "..", "fixtures", "covergen.fixtures.yaml");
 const config = loadConfig(CONFIG);
@@ -645,6 +651,169 @@ func TestRefundFeeAgainstProcfs(t *testing.T) {
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
+    },
+    300_000,
+  );
+});
+
+/**
+ * `audit --fix` on a pytest spec with the real runner and a replayed generator,
+ * so no model is called: the weak case is rewritten through every step of the
+ * rewrite gate, the redundant one is cut, and a run killed after the rewrite
+ * resumes to the same spec and journal without asking for the rewrite again.
+ * Each run works on a committed temp copy, since the fix run reads git.
+ */
+describe("audit --fix on the audit-pytest fixture", () => {
+  const fixture = findRepo(config, "audit-pytest");
+  const missing = !hasPytestCov("audit-pytest")
+    ? "hasPytestCov: `python3 -m pytest --version --version` lists no pytest-cov"
+    : !onPath("git")
+      ? "`git --version` failed: the fix run needs committed copies"
+      : undefined;
+  const run = missing ? it.skip : it;
+  const skipped = missing ? ` (skipped: ${missing})` : "";
+
+  const SPEC = "tests/test_fees.py";
+  const WEAK = "test_bands_large_amount";
+  const REDUNDANT = "test_leaves_amount_alone";
+  const REPLIES = join(fixture.cwd, "replies");
+  const PY_ENV = { ...process.env, PYTHONDONTWRITEBYTECODE: "1" };
+  const GIT_ENV = {
+    ...process.env,
+    GIT_AUTHOR_NAME: "covergen test",
+    GIT_AUTHOR_EMAIL: "test@example.invalid",
+    GIT_COMMITTER_NAME: "covergen test",
+    GIT_COMMITTER_EMAIL: "test@example.invalid",
+  };
+
+  async function onCommittedCopy<T>(use: (repo: RepoConfig) => Promise<T>): Promise<T> {
+    const dir = mkdtempSync(join(tmpdir(), "covergen-audit-pytest-fix-"));
+    try {
+      cpSync(fixture.cwd, dir, { recursive: true, filter: (src) => !/[\\/](replies|__pycache__|\.covergen)$/.test(src) });
+      writeFileSync(join(dir, ".gitignore"), ".covergen/\n");
+      for (const args of [["init", "--quiet"], ["add", "-A"], ["-c", "commit.gpgsign=false", "commit", "--quiet", "--no-verify", "-m", "fixture"]]) {
+        const res = spawnSync("git", args, { cwd: dir, encoding: "utf8", env: GIT_ENV });
+        if (res.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${res.stderr}`);
+      }
+      return await use({ ...fixture, root: dir, cwd: dir });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  /** A signal source the test fires itself, so no real signal is sent. */
+  function fakeSignals(): { source: SignalSource; fire: (signal: NodeJS.Signals) => void } {
+    const handlers = new Map<NodeJS.Signals, (signal: NodeJS.Signals) => void>();
+    return {
+      source: { on: (signal, handler) => handlers.set(signal, handler), off: (signal) => handlers.delete(signal) },
+      fire: (signal) => handlers.get(signal)?.(signal),
+    };
+  }
+
+  function fix(repo: RepoConfig, from: { report: AuditReport } | { resume: string }, generator: ReturnType<typeof replayGenerator>, signals = fakeSignals().source, log: Logger = createLogger({ level: "silent" })): Promise<AuditFixSummary> {
+    const generators = { generator: generator as never, repairer: generator as never };
+    return runAuditFix({ config, repo, log, ...from, limits: createLimits({}), maxFixes: 10, generators, abort: watchForAbort(signals) });
+  }
+
+  const pytest = (repo: RepoConfig, ...args: string[]) =>
+    spawnSync("python3", ["-m", "pytest", ...args, "-q", "-p", "no:cacheprovider", SPEC], { cwd: repo.cwd, encoding: "utf8", env: PY_ENV });
+
+  let whole: {
+    before: AuditReport;
+    summary: AuditFixSummary;
+    journal: RunJournal;
+    calls: ReplayCall[];
+    text: string;
+    cases: TestCase[];
+    collected: ReturnType<typeof pytest>;
+    ran: ReturnType<typeof pytest>;
+    after: AuditReport;
+  };
+
+  // The uninterrupted run, which both tests read. Not run when both are skipped.
+  beforeAll(async () => {
+    if (missing) return;
+    whole = await onCommittedCopy(async (repo) => {
+      const log = createLogger({ level: "silent" });
+      const before = await runAudit({ config, repo, log, deep: false, limit: 0 });
+      const generator = replayGenerator(REPLIES);
+      const summary = await fix(repo, { report: before }, generator);
+      return {
+        before,
+        summary,
+        journal: await readJournal(summary.journal),
+        calls: generator.calls,
+        text: readFileSync(join(repo.cwd, SPEC), "utf8"),
+        cases: await getRunner("pytest").listCases!(repo, SPEC),
+        collected: pytest(repo, "--collect-only"),
+        ran: pytest(repo),
+        // deep, so the kept cases have bugs planted against them too.
+        after: await runAudit({ config, repo, log, deep: true, limit: 0 }),
+      };
+    });
+  }, 600_000);
+
+  run(`rewrites the weak audit-pytest case with the replayed reply and removes the redundant one${skipped}`, () => {
+    const { summary, journal, calls, text, cases, collected, ran, after } = whole;
+    expect(summary.rewritten.map((e) => [e.case, e.status]), auditFixLines(summary)).toEqual([[WEAK, "accepted"]]);
+    expect(calls).toEqual([{ case: WEAK, round: 1 }]);
+    // The four bugs the audit planted in band_for, all let through by the
+    // original, and one fresh bug on the line only the rewrite reaches.
+    expect(summary.rewritten.map((e) => [e.caughtBefore, e.plantedBefore, e.caughtAfter, e.plantedAfter])).toEqual([[0, 4, 5, 5]]);
+    expect(summary.removed.map((e) => e.case), auditFixLines(summary)).toEqual([REDUNDANT]);
+    expect(journal.status).toBe("finished");
+    expect(Object.keys(journal.sourceHashes ?? {})).toEqual(["src/tally/fees.py"]);
+
+    const reply = readFileSync(join(REPLIES, "test-bands-large-amount.1.md"), "utf8");
+    const code = (/```python\n([\s\S]*?)\n```/.exec(reply)?.[1] ?? "").split("\n");
+    expect(code[0]).toBe(`def ${WEAK}():`);
+    // The weak case opened at line 18, below two blank lines and its comment.
+    expect(text.split("\n").slice(17, 17 + code.length)).toEqual(code);
+    expect(text).not.toContain(REDUNDANT);
+    expect(text).toContain("@pytest.mark.parametrize(");
+    expect(text).toContain("    def test_clamps_below_zero(self):");
+    expect(collected.status, collected.stdout).toBe(0);
+    // Four cases are left, and the parametrized one collects as two items.
+    expect(cases.map((c) => c.name)).toEqual(["test_adds_fee_and_rounds", WEAK, "test_waives_member_fee", "test_clamps_below_zero"]);
+    expect(collected.stdout).toMatch(/\b5 tests collected/);
+    expect(ran.status, ran.stdout).toBe(0);
+
+    expect(after.repos[0]?.auditedCases.find((c) => c.case === WEAK)?.verdict).toBe("keeps");
+  });
+
+  run(
+    `resumes an audit-pytest run killed after the rewrite to the same spec and journal, without asking for it again${skipped}`,
+    async () => {
+      await onCommittedCopy(async (repo) => {
+        const generator = replayGenerator(REPLIES);
+        const signals = fakeSignals();
+        const killLog: Logger = pino(
+          { level: "info" },
+          {
+            write: (line: string) => {
+              if ((JSON.parse(line) as { msg?: string }).msg === "rewrite decided") signals.fire("SIGTERM");
+            },
+          },
+        );
+        const killed = await fix(repo, { report: whole.before }, generator, signals.source, killLog);
+        expect(killed.status).toBe("aborted");
+        expect(killed.aborted).toBe("SIGTERM");
+        expect(killed.rewritten.map((e) => [e.case, e.status])).toEqual([[WEAK, "accepted"]]);
+        expect(killed.removed).toEqual([]);
+        const onDisk = await readJournal(killed.journal);
+        expect(onDisk.status).toBe("aborted");
+        expect(onDisk.rewritten?.map((e) => e.case)).toEqual([WEAK]);
+        // Unset, not empty: the removal step is still to run.
+        expect(onDisk.removed).toBeUndefined();
+        expect(readFileSync(join(repo.cwd, SPEC), "utf8")).toContain(REDUNDANT);
+
+        const resumed = await fix(repo, { resume: killed.journal }, generator);
+        expect(resumed.status).toBe("finished");
+        expect(resumed.journal).toBe(killed.journal);
+        expect(readFileSync(join(repo.cwd, SPEC), "utf8")).toBe(whole.text);
+        expect(entriesOf(await readJournal(resumed.journal))).toEqual(entriesOf(whole.journal));
+        expect(generator.calls).toEqual([{ case: WEAK, round: 1 }]);
+      });
     },
     300_000,
   );
