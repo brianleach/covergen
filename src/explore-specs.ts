@@ -95,20 +95,39 @@ function routeOf(address: string, baseUrl: string): string | undefined {
   }
 }
 
-/** The address in the literal that is the whole first argument at `open`, or undefined when that argument says nothing exact. */
-function arrivalAddress(text: string, masked: string, open: number): string | undefined {
+/** An address as written, and what it fits when that may be more than one page. */
+interface Address {
+  path: string;
+  fits?: RegExp;
+}
+
+const escaped = (path: string): string => path.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** A plain address. With an interpolated segment it fits any value there. */
+function plainAddress(raw: string): Address {
+  const path = stripInterpolation(raw);
+  return raw.includes("${") ? { path, fits: new RegExp(`^${escaped(path).replaceAll(":id", ".+")}$`, "i") } : { path };
+}
+
+/** The address in the literal that is the whole first argument at `open`, or undefined when that argument names no one page. */
+function arrivalAddress(text: string, masked: string, open: number): Address | undefined {
   const quote = masked[open] ?? "";
   if (!"\"'`/".includes(quote) || quote === "") return undefined;
   const close = masked.indexOf(quote, open + 1);
-  if (close === -1 || !/^[a-z]*\s*[,)]/.test(masked.slice(close + 1))) return undefined;
+  const flags = masked.slice(close + 1).match(/^([a-z]*)\s*[,)]/)?.[1];
+  if (close === -1 || flags === undefined) return undefined;
   const raw = text.slice(open + 1, close);
   if (quote === "/") {
     const path = raw.replace(/^\^/, "").replace(/\$$/, "").replaceAll("\\/", "/");
     // A lone slash matches every address that ends in one, so it names no page.
-    return /^\/[\w~%@,/-]+$/.test(path) ? path : undefined;
+    return /^\/[\w~%@,/-]+$/.test(path) ? { path, fits: new RegExp(raw, flags.includes("i") ? "i" : "") } : undefined;
   }
-  const path = stripInterpolation(raw).replace(/[?#].*$/s, "").replace(/^\*\*(?=\/.)/, "");
-  return /[*{}]/.test(path) ? undefined : path;
+  const { path: full, fits } = plainAddress(raw);
+  const bare = full.replace(/[?#].*$/s, "");
+  const path = bare.replace(/^\*\*(?=\/.)/, "");
+  if (/[*{}]/.test(path)) return undefined;
+  if (path !== bare) return { path, fits: new RegExp(`${escaped(path).replaceAll(":id", ".+")}$`, "i") };
+  return { path, ...(fits ? { fits } : {}) };
 }
 
 /** One place a spec names the page it is on, and where in the text it does. */
@@ -117,21 +136,23 @@ export interface SpecAddress {
   index: number;
   /** `goto` opened the route; `arrival` is an address the spec checked or waited for. */
   via: "goto" | "arrival";
+  /** Set when the address is a pattern: it may fit routes other than `route`. */
+  fits?: RegExp;
 }
 
 /**
  * Every address a spec names, gotos first. A `goto` or a check whose argument is
  * a bare variable yields nothing: the scanner cannot know where it went. Neither
- * does a negated check, a pattern that fits more than one page, or a check in a comment.
+ * does a negated check, a pattern with a wildcard in it, or a check in a comment.
  */
 export function specAddresses(text: string, baseUrl: string): SpecAddress[] {
   const out: SpecAddress[] = [];
-  const add = (address: string | undefined, index: number, via: SpecAddress["via"]) => {
-    const route = address ? routeOf(address, baseUrl) : undefined;
-    if (route !== undefined) out.push({ route, index, via });
+  const add = (address: Address | undefined, index: number, via: SpecAddress["via"]) => {
+    const route = address?.path ? routeOf(address.path, baseUrl) : undefined;
+    if (route !== undefined) out.push({ route, index, via, ...(address?.fits ? { fits: address.fits } : {}) });
   };
   for (const match of text.matchAll(GOTO)) {
-    add(stripInterpolation(match[1] ?? match[2] ?? match[3] ?? ""), match.index, "goto");
+    add(plainAddress(match[1] ?? match[2] ?? match[3] ?? ""), match.index, "goto");
   }
   const masked = maskLiterals(text);
   for (const match of masked.matchAll(ARRIVAL)) {

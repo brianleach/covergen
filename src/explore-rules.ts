@@ -238,6 +238,8 @@ interface ActedTarget {
   index: number;
   /** Where it is acted on: `index` itself, or each use of the const it is bound to. */
   uses: number[];
+  /** The name the const it is bound to was read from, or empty. */
+  receiver: string;
 }
 
 const BY_ROLE = /\bgetByRole\s*\(\s*(?:"([^"]*)"|'([^']*)')\s*(?:,\s*\{([^}]*)\})?\s*\)/g;
@@ -252,7 +254,7 @@ export function actedTargets(code: string): ActedTarget[] {
     const name = (m[3] ?? "").match(NAME_OPTION);
     const end = (m.index ?? 0) + m[0].length;
     const direct = new RegExp(`^${ACTION}`).test(code.slice(end));
-    const bound = code.slice(0, m.index).match(/\b(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:await\s+)?[\w$.]*$/);
+    const bound = code.slice(0, m.index).match(/\b(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:await\s+)?([\w$.]*?)\.?$/);
     const viaVar = bound ? [...code.slice(end).matchAll(new RegExp(String.raw`\b${bound[1]?.replaceAll("$", "\\$")}${ACTION}`, "g"))] : [];
     const uses = direct ? [m.index] : viaVar.map((u) => end + u.index);
     if (uses.length === 0) continue;
@@ -264,7 +266,7 @@ export function actedTargets(code: string): ActedTarget[] {
         pattern = undefined;
       }
     }
-    out.push({ role, name: name ? (name[1] ?? name[2] ?? name[3] ?? name[4] ?? "") : "", ...(pattern ? { pattern } : {}), index: m.index ?? 0, uses });
+    out.push({ role, name: name ? (name[1] ?? name[2] ?? name[3] ?? name[4] ?? "") : "", ...(pattern ? { pattern } : {}), index: m.index ?? 0, uses, receiver: bound?.[2] ?? "" });
   }
   return out;
 }
@@ -277,47 +279,100 @@ function targetMatches(t: ActedTarget, e: FlowElement): boolean {
 
 /** An action that can open another page. Enter pressed on a link is a click. */
 const CLICK = /\.\s*(?:click|dblclick|tap|press|dispatchEvent)\s*\(/;
-/** Calls that leave the page where it is. toHaveURL is not one: the spec is checking whether the page moved. */
-const STAYS = /^(?:await|getBy\w+|locator|first|last|nth|filter|fill|clear|check|uncheck|setChecked|setInputFiles|focus|expect|to(?!HaveURL$)[A-Z]\w*|waitForResponse|waitForLoadState|all)$/;
-const SECOND_PAGE = /\.\s*(?:newPage|waitForEvent|pages|on|once)\s*\(/;
 
-/**
- * True when nothing in the masked text can have opened another page: every call
- * is one that stays, and no function starts, since its body may run later. The
- * predicate of a waitForResponse is not such a function: it only reads a response.
- * Anything not recognized counts as leaving.
- */
-function staysOnPage(masked: string): boolean {
-  let text = masked;
-  for (const m of masked.matchAll(/\bwaitForResponse\s*\(/g)) {
-    const from = m.index + m[0].length;
-    const to = from + argsAt(masked, from - 1).length;
-    // Unclosed, the action itself is inside it.
-    if (masked[to] === ")") text = text.slice(0, from) + " ".repeat(to - from) + text.slice(to);
+const GET_BY = String.raw`(?:getBy(?:Role|Text|Label|Placeholder|AltText|Title|TestId)|locator)`;
+const PAGE = String.raw`(?<![\w$.])page`;
+/** `page.getByRole(...)` and what narrows it, reduced to `@`, which stands for a locator. */
+const LOCATOR = new RegExp(String.raw`(?:${PAGE}|@)\s*\.\s*${GET_BY}\s*\([^()]*\)|@\s*\.\s*(?:first|last|nth|filter)\s*\([^()]*\)`, "g");
+/** Whole calls that leave the page where it is. toHaveURL is not one: the spec is checking whether the page moved. */
+const STAYS = new RegExp(
+  [
+    String.raw`(?:${PAGE}|@)\s*\.\s*(?:fill|clear|pressSequentially|check|uncheck|setChecked|setInputFiles|focus|waitForResponse|waitForRequest|waitForSelector|waitForLoadState)\s*\([^()]*\)`,
+    String.raw`(?<![\w$.])expect\s*\([^()]*\)\s*(?:\.\s*not\s*)?\.\s*to(?!HaveURL\b)[A-Z]\w*\s*\([^()]*\)`,
+    String.raw`(?<![\w$.])Promise\s*\.\s*all\s*\([^()]*\)`,
+  ].join("|"),
+  "g",
+);
+
+/** The consts bound to a locator of `page`, directly or through another such const. A name declared twice is left out. */
+function locatorNames(masked: string): Set<string> {
+  const names = new Set<string>();
+  for (const m of masked.matchAll(new RegExp(String.raw`\bconst\s+([\w$]+)\s*=\s*([\w$]+)\s*\.\s*${GET_BY}\s*\(`, "g"))) {
+    const [, name = "", root = ""] = m;
+    const declared = masked.match(new RegExp(String.raw`\b(?:const|let|var)\s+${name.replaceAll("$", "\\$")}(?![\w$])`, "g")) ?? [];
+    if (declared.length === 1 && (root === "page" || names.has(root))) names.add(name);
   }
-  if (/=>|\bdo\b|[\w$\])]\s*`/.test(text)) return false;
-  return [...text.matchAll(/([\w$]+|[\])>.])?\s*\(/g)].every((m) => m[1] === undefined || STAYS.test(m[1]));
+  return names;
 }
 
 /**
- * The addresses that prove where the spec is, in order: awaited, outside comments
- * and strings, and exact. A soft check does not stop the test, so it proves nothing.
+ * The masked text with every call that is known to leave the page where it is
+ * taken out, on `page`, on a locator or on `expect`. Undefined when any other call
+ * is left, or when a function starts here, since its body may run later.
  */
-function provenAddresses(code: string, masked: string, baseUrl: string): SpecAddress[] {
-  return specAddresses(code, baseUrl)
-    .filter((a) => {
-      const statement = masked.slice(0, a.index).match(/[^;{}]*$/)?.[0] ?? "";
-      const exact = a.via === "arrival" || /^goto\s*\(\s*(["'`])\s*\1\s*[,)]/.test(masked.slice(a.index));
-      return exact && /\bawait\b/.test(statement) && !/\.\s*soft\s*\([^()]*\)\s*$/.test(statement);
-    })
-    .sort((a, b) => a.index - b.index);
+function withoutStays(since: string, locators: ReadonlySet<string>): string | undefined {
+  let text = since;
+  // The predicate of a wait only reads a response. An action inside it leaves the wait unclosed, which counts below.
+  for (const m of since.matchAll(/\bwaitFor(?:Response|Request)\s*\(/g)) {
+    const from = m.index + m[0].length;
+    const to = from + argsAt(since, from - 1).length;
+    text = text.slice(0, from) + " ".repeat(to - from) + text.slice(to);
+  }
+  if (/=>|\b(?:do|new)\b|\bpage\s*=(?!=)|[\w$\])]\s*`/.test(text)) return undefined;
+  // Beside the action in one Promise.all, a wait for an address waits for what the action does.
+  text = text.replace(/(?<![\w$.])Promise\s*\.\s*all\s*\(\s*\[([^\]]*)$/, (_, beside: string) => beside.replace(new RegExp(String.raw`${PAGE}\s*\.\s*waitForURL\s*\([^()]*\)`, "g"), ""));
+  text = text.replace(/(?<![\w$.])[\w$]+(?=\s*\.)/g, (name) => (locators.has(name) ? "@" : name));
+  for (let before = ""; before !== text; ) {
+    before = text;
+    text = text.replace(LOCATOR, "@").replace(STAYS, "");
+  }
+  return text.includes("(") ? undefined : text;
+}
+
+/** Where the block holding `index` ends, or the end of the text outside any block. */
+function blockEnd(masked: string, index: number): number {
+  let depth = 0;
+  for (let i = index; i < masked.length; i++) {
+    if (masked[i] === "{") depth += 1;
+    else if (masked[i] === "}" && --depth < 0) return i;
+  }
+  return masked.length;
+}
+
+/** An address that settles which page is open, from the end of its statement to the end of the block it is in. */
+interface Settled {
+  route: string;
+  from: number;
+  to: number;
+}
+
+/**
+ * The addresses that settle which page `page` is on, in order: a whole awaited
+ * statement, on `page` itself, whose address fits no other known route. It holds
+ * to the end of its block: past a branch, a try or a helper it may not have run,
+ * and inside a Promise combinator it may have failed unnoticed.
+ */
+function settledAddresses(masked: string, addresses: readonly SpecAddress[], flows: readonly Flow[]): Settled[] {
+  const out: Settled[] = [];
+  for (const a of addresses) {
+    if (a.fits && flows.some((f) => f.route !== a.route && (a.fits?.test(f.route) || a.fits?.test(f.url)))) continue;
+    const before = masked.slice(0, a.index);
+    if (!/(?:^|[;{}])\s*(?:const\s+[\w$]+\s*=\s*)?await\s+(?:page\s*\.\s*|page\s*|expect\s*\(\s*page\s*(?:,[^()]*)?\)\s*)$/.test(before)) continue;
+    // A goto of an expression that only starts with a literal.
+    if (a.via === "goto" && !/^goto\s*\(\s*(["'`])\s*\1\s*[,)]/.test(masked.slice(a.index))) continue;
+    const args = masked.indexOf("(", a.index);
+    const from = args + argsAt(masked, args).length + 2;
+    if (!/^\s*(?:[;}]|$)/.test(masked.slice(from))) continue;
+    out.push({ route: a.route, from, to: blockEnd(masked, from) });
+  }
+  return out.sort((a, b) => a.from - b.from);
 }
 
 /**
  * mutation_not_allowed: acting on a mutating element of a visited route that is
  * not writable, or on a destructive name off a writable flow. A route the spec
  * arrived at counts as visited, except for an action on the writable page the
- * spec last named, with nothing since that could have left it: saving there and
+ * spec last settled on, with only calls since that stay there: saving there and
  * landing on a read-only page with a control of the same name writes only to the
  * first. After a click the spec may be on a page it never names, so an element
  * that no page named before the action has is refused when a read-only route has
@@ -328,19 +383,22 @@ export function mutationViolation(code: string, ctx: Pick<RuleContext, "baseUrl"
   const addresses = specAddresses(code, ctx.baseUrl);
   const opened = new Set([ctx.flow.route, ...addresses.filter((a) => a.via === "goto").map((a) => a.route)]);
   const visited = new Set([...opened, ...addresses.map((a) => a.route)]);
-  const proven = provenAddresses(code, masked, ctx.baseUrl);
+  const settled = settledAddresses(masked, addresses, ctx.flows);
+  const locators = locatorNames(masked);
   const firstClick = masked.search(CLICK);
   const has = (f: Flow, t: ActedTarget): boolean => f.elements.some((e) => targetMatches(t, e));
   const writes = (f: Flow, t: ActedTarget): boolean => !f.writable && f.elements.some((e) => e.mutating && targetMatches(t, e));
   const onWritablePage = (t: ActedTarget, use: number): boolean => {
-    const page = proven.filter((a) => a.index < use).at(-1);
-    if (!page || SECOND_PAGE.test(masked)) return false;
-    const since = masked.slice(page.index, use).replace(/^\.?\s*\w+\s*\(/, "");
-    return staysOnPage(since) && ctx.flows.some((f) => f.route === page.route && f.writable && has(f, t));
+    const page = settled.filter((a) => a.from <= use && use < a.to).at(-1);
+    const rest = page && withoutStays(masked.slice(page.from, use), locators);
+    if (!page || rest === undefined) return false;
+    // The action has to be on `page` too: another page may be open beside it.
+    const own = use === t.index ? /(?:(?<![\w$.])page|@)\s*\.\s*$/.test(rest) : t.receiver === "page" || locators.has(t.receiver);
+    return own && ctx.flows.some((f) => f.route === page.route && f.writable && has(f, t));
   };
   const onUnnamedPage = (t: ActedTarget, use: number): boolean => {
     if (firstClick === -1 || firstClick >= use || masked[use] === " ") return false;
-    const named = new Set(proven.filter((a) => a.index < use).map((a) => a.route));
+    const named = new Set(settled.filter((a) => a.from <= use && use < a.to).map((a) => a.route));
     return !ctx.flows.some((f) => named.has(f.route) && has(f, t));
   };
   for (const t of actedTargets(code)) {

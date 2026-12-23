@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { buildFlows } from "./explore.js";
 import type { Flow, PageSnapshot } from "./explore.js";
 import { credentialViolation, duplicateViolation, mutationViolation, offSiteViolation } from "./explore-rules.js";
-import { indexSpecs } from "./explore-specs.js";
+import { indexSpecs, scanSpec } from "./explore-specs.js";
 import type { SpecFile } from "./explore-specs.js";
 
 // Synthetic values only.
@@ -217,6 +217,7 @@ describe("mutation_not_allowed on a page reached by a click", () => {
     ["a check that it left", ['await expect(page).not.toHaveURL("/settings/profile");']],
     ["a loop", ["for (const n of [1, 2])"]],
     ["a do loop", ["do"]],
+    ["page set to another page", ["page = other;"]],
     ["a tagged template", ["await leave`now`;"]],
     ["a helper that is also a predicate", ["const saved = page.waitForResponse(leave);", "await leave(page);"]],
     ["an optional call", ["await leave?.(page);"]],
@@ -230,7 +231,7 @@ describe("mutation_not_allowed on a page reached by a click", () => {
   }
 
   it("refuses a save in a function that is called after the page was left, and one in a second page", () => {
-    const later = spec("/settings/profile", `const save = p => p.${SAVE.slice("await page.".length)}`, 'await page.getByText("Team").click();', "await save(page);", LANDS);
+    const later = spec("/settings/profile", `const save = _ => ${SAVE.slice("await ".length)}`, 'await page.getByText("Team").click();', "await save(page);", LANDS);
     expect(check(later, PROFILE, "/settings/profile")?.line).toBe(5);
     const popup = ['const opened = page.waitForEvent("popup");', 'await page.getByText("Team").click();', "const other = await opened;", 'await page.goto("/settings/profile");', SAVE.replace("page", "other"), LANDS.replace("page", "other")];
     expect(check(spec("/settings", ...popup), PROFILE, "/settings/profile")?.line).toBe(9);
@@ -270,8 +271,113 @@ describe("mutation_not_allowed on a page reached by a click", () => {
     expect(refused(SAVE, 'await page.goto("/settings/team");')?.line).toBe(6);
     expect(refused(SAVE, named)?.line).toBe(6);
     expect(refused(named.replace("expect(", "expect.soft("), SAVE)?.line).toBe(7);
+    expect(refused('await page.waitForURL("/settings/team").catch(() => {});', SAVE)?.line).toBe(7);
+    expect(refused(`if (wide) { ${named} }`, SAVE)?.line).toBe(7);
     expect(refused(named, SAVE)).toBeUndefined();
     expect(refused('await page.goto("/settings/team");', SAVE)).toBeUndefined();
+  });
+
+  // /settings is writable here, /settings/profile and /admin/settings are not, and all three have the button.
+  const three: PageSnapshot[] = [
+    { url: `${BASE}/settings`, title: "", links: [], elements: [save] },
+    { url: `${BASE}/settings/profile`, title: "", links: [], elements: [save] },
+    { url: `${BASE}/admin/settings`, title: "", links: [], elements: [save] },
+  ];
+  const threeMap = buildFlows(three, BASE, indexSpecs([], BASE), ["/settings"]);
+  const onSettings = (...body: string[]) =>
+    mutationViolation(spec("/settings", ...body, 'await expect(page).toHaveURL("/settings/profile");'), { baseUrl: BASE, flow: threeMap.find((f) => f.route === "/settings") as Flow, flows: threeMap })?.line;
+  const AWAY = 'await page.getByText("Profile").click();';
+  const HERE = 'await expect(page).toHaveURL("/settings");';
+
+  const loose = [
+    "await expect(page).toHaveURL(/\\/settings/);",
+    "await expect(page).toHaveURL(/^\\/settings/i);",
+    "await page.waitForURL(/\\/settings/);",
+    "await expect(page).toHaveURL(/\\/settings$/);",
+    'await page.waitForURL("**/settings");',
+  ];
+  for (const address of loose) {
+    it(`does not take ${address} for the writable page, since it fits a read-only one`, () => {
+      expect(onSettings(AWAY, address, SAVE)).toBe(7);
+      // It still counts as a visit.
+      expect(scanSpec({ path: "", text: address }, BASE).routes).toEqual(["/settings"]);
+    });
+  }
+
+  it("takes a pattern that fits no other known page, and not an interpolated one that does", () => {
+    const at = (address: string) => check(spec("/settings", OPEN, address, SAVE, LANDS), PROFILE, "/settings/profile")?.line;
+    expect(at("await expect(page).toHaveURL(/\\/profile$/);")).toBe(7);
+    expect(at("await expect(page).toHaveURL(/\\/settings\\/profile$/);")).toBeUndefined();
+    expect(at('await page.waitForURL("**/settings/profile");')).toBeUndefined();
+    const deep = ["/items/7", "/items/7/edit"].map((path) => ({ url: BASE + path, title: "", links: [], elements: [save] }));
+    const deepMap = buildFlows(deep, BASE, indexSpecs([], BASE), ["/items/:id"]);
+    const landed = spec("/elsewhere", "await expect(page).toHaveURL(/\\/items\\/7/);", SAVE, 'await expect(page).toHaveURL("/items/7/edit");');
+    expect(mutationViolation(landed, { baseUrl: BASE, flow: deepMap.find((f) => f.writable) as Flow, flows: deepMap })?.line).toBe(6);
+    const items = ["/items/7", "/items/new"].map((path) => ({ url: BASE + path, title: "", links: [], elements: [save] }));
+    const map = buildFlows(items, BASE, indexSpecs([], BASE), ["/items/:id"]);
+    const code = spec("/elsewhere", "await page.goto(`/items/${id}`);", SAVE, 'await expect(page).toHaveURL("/items/new");');
+    expect(mutationViolation(code, { baseUrl: BASE, flow: map.find((f) => f.writable) as Flow, flows: map })?.line).toBe(6);
+  });
+
+  const named: [string, string[]][] = [
+    ["a bare to* helper", ["await toProfile(page);"]],
+    ["a to* method", ["await nav.toProfile();"]],
+    ["a bare check helper", ["await check(page);"]],
+    ["a check method of a page object", ["await nav.check();"]],
+    ["a bare getBy helper", ["await getByNav(page);"]],
+    ["a page object that shares a locator's name", ['if (narrow) { const nav = page.getByRole("navigation"); }', "const nav = new Nav(page);", HERE, "await nav.focus();"]],
+    ["a constructor", ["new Leave;"]],
+  ];
+  for (const [how, lines] of named) {
+    it(`refuses a save after ${how}`, () => expect(onSettings(...lines, SAVE)).toBe(5 + lines.length));
+  }
+
+  const unsettled: [string, string[]][] = [
+    ["an if block", [`if (wide) { ${HERE} }`]],
+    ["an if with no block", ['if (wide) await page.goto("/settings");']],
+    ["an if on the line before", ["if (wide)", 'await page.goto("/settings");']],
+    ["an else", ["if (wide) { note(1); } else", 'await page.goto("/settings");']],
+    ["a try", [`try { ${HERE} } catch {}`]],
+    ["a finally", [`try { note(1); } finally { ${HERE} }`]],
+    ["a catch on the call", ['await page.waitForURL("/settings").catch(() => {});']],
+    ["an or", ['await page.goto("/settings") || note(1);']],
+    ["Promise.allSettled", ['await Promise.allSettled([expect(page).toHaveURL("/settings")]);']],
+    ["Promise.any", ['await Promise.any([page.waitForURL("/settings"), page.waitForURL("/x")]);']],
+    ["a helper", [`const back = async () => { ${HERE} };`]],
+    ["a check of another page", [HERE.replace("page", "other")]],
+  ];
+  for (const [how, lines] of unsettled) {
+    it(`does not take an address in ${how} for where the page is`, () => expect(onSettings(AWAY, ...lines, SAVE)).toBe(6 + lines.length));
+  }
+
+  it("does not carry an address from one test into the next", () => {
+    const first = spec("/settings/team", 'await page.getByText("x").click();');
+    const second = spec("/settings", OPEN, SAVE);
+    expect(check(`${first}\n${second}`, TEAM_TOO, "/settings/team")?.line).toBe(12);
+  });
+
+  it("allows waiting and typing on the page, and a wait for the landing address beside the save", () => {
+    const lines = [
+      'await page.waitForSelector("form");',
+      'const form = page.getByRole("form");',
+      'const title = form.getByLabel("Title");',
+      'await title.pressSequentially("Demo");',
+      'const sent = page.waitForRequest((r) => r.url().includes("/api"));',
+    ];
+    expect(onSettings(...lines, SAVE)).toBeUndefined();
+    const click = SAVE.replace("await ", "").replace(";", "");
+    expect(onSettings(`await Promise.all([page.waitForURL("/settings/profile"), ${click}]);`)).toBeUndefined();
+    expect(onSettings(`await Promise.all([${click}, page.waitForURL("/settings/profile")]);`)).toBeUndefined();
+    expect(onSettings(`await Promise.all([page.waitForURL("/settings/profile"), page.getByText("Profile").click()]);`, SAVE)).toBe(6);
+    expect(onSettings(SAVE.replace("page.", 'page.getByRole("dialog").'))).toBeUndefined();
+    expect(onSettings('const form = page.getByRole("form");', 'const save = form.getByRole("button", { name: "Save profile" });', "await save.click();")).toBeUndefined();
+  });
+
+  it("is cleared by naming the writable page again right before the save", () => {
+    for (const lines of [[AWAY], ["await toProfile(page);"], ['page.on("dialog", accept);', AWAY], ["for (const x of rows) { await open(x); }"]]) {
+      expect(onSettings(...lines, SAVE)).toBe(5 + lines.length);
+      expect(onSettings(...lines, HERE, SAVE)).toBeUndefined();
+    }
   });
 
   it("takes dispatchEvent for a click", () => {
