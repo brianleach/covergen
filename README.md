@@ -401,6 +401,57 @@ or exits `1` naming what was missing. `src/audit-cases-demo.test.ts` runs the
 same thing under `npm test`, one part per runner, each skipping on its own
 probe.
 
+```bash
+npm run demo:untested
+```
+
+This one is about generation rather than the audit: two node:test source files
+no test loads each get their first spec. Again there is no model, no key and no
+network. A committed temp copy of `fixtures/untested-node` is measured, its
+targets are ordered as `sweep --order gap` orders them, the canned specs in
+`replies/` go through the real gate, and it is measured again. It reads:
+
+```
+## Before: covergen baseline (real node:test)
+
+untested-node sources: 2/27 lines covered (7.4%) across 3 files
+
+   score  uncov    pct  branch  churn  imports  file
+    2.09      8    0.0    0.69      0        0  src/shipping.ts
+    1.86      6   25.0    0.58      0        2  src/rates.ts
+    1.37     11    0.0    0.36      0        0  src/ledger.ts
+
+## Targets, most uncovered lines first
+
+1. src/ledger.ts
+2. src/shipping.ts
+3. src/rates.ts
+
+## Generated specs (replayed generator), one line per verdict
+
+accepted src/ledger.test.ts: 8 lines newly covered, 5 of 5 planted bugs caught
+accepted src/shipping.test.ts: 8 lines newly covered, 5 of 5 planted bugs caught
+
+## After: covergen baseline
+
+untested-node sources: 18/27 lines covered (66.7%) across 3 files
+
+   score  uncov    pct  branch  churn  imports  file
+    1.86      6   25.0    0.58      0        2  src/rates.ts
+    1.24      3   72.7    0.67      0        0  src/ledger.ts
+    0.00      0  100.0    0.00      0        0  src/shipping.ts
+
+src/shipping.ts: 8 of 8 lines covered, uncovered: none
+src/ledger.ts: 8 of 11 lines covered, uncovered: 4, 5, 7
+
+untested file demo: every expected outcome was produced
+```
+
+or exits `1` naming what was missing. Node can count the opening
+line of `applyRate` in `src/rates.ts` as run or not from one run to the next, so
+that row and the total vary and are not checked. `src/untested-demo.test.ts` runs the same thing under
+`npm test`.
+
 Exit codes: `0` at least one test was accepted, `2` nothing was accepted (a
 normal outcome, not an error), `1` something broke, `130` a signal stopped the run
 (see "Killing a run"). `preflight` exits `0` on OK and `1` on FAIL. `audit` exits
@@ -768,6 +819,9 @@ coverage back onto the `.ts` lines.
   loads. Covergen drops them from every node-test report, so an existing repo's
   figure moves once without any test changing: `src/rates.ts` in
   `fixtures/node-test-min` went from 33.3% to 25.0%.
+- **Functions nobody called stay uncovered.** On Node 25 and 26 a class makes Node
+  report the bodies of functions above it as run once the file loads, though it
+  counts 0 calls to them. Covergen goes by the call count.
 
 ### The Rust runner
 
