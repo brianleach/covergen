@@ -339,6 +339,29 @@ function blockEnd(masked: string, index: number): number {
   return masked.length;
 }
 
+/** `await page.goto` and the like, up to the name of the call, as the last thing in the text. */
+const AWAITED = /(?:const\s+[\w$]+\s*=\s*)?await\s+(?:page\s*\.\s*|page\s*|expect\s*\(\s*page\s*(?:,[^()]*)?\)\s*)$/;
+/** The rest of the text after a whole statement: a semicolon, a closing brace, or a new line that does not carry it on. */
+const ENDED = /^\s*(?:[;}]|$)|^[^\S\n]*\n\s*(?!(?:in|instanceof|as|satisfies)\b)[\w$"']/;
+
+/**
+ * True when a new statement can start after this text. Without a semicolon the
+ * line has to end in a whole expression, and the parenthesis that ends it must
+ * not be the head of an `if` or a loop, whose body the next line would be.
+ */
+function startsStatement(before: string): boolean {
+  if (/(?:^|[;{}])\s*$/.test(before)) return true;
+  const line = before.trimEnd();
+  if (!before.slice(line.length).includes("\n")) return false;
+  if (!line.endsWith(")")) return /[\w$\]"'`]$/.test(line) && !/(?<![\w$.])(?:else|do|await|return|case|in|of|new|typeof|void|instanceof)$/.test(line);
+  let open = line.length - 1;
+  for (let depth = 0; open >= 0; open--) {
+    if (line[open] === ")") depth += 1;
+    else if (line[open] === "(" && --depth === 0) break;
+  }
+  return !/(?<![\w$.])(?:if|while|with|for(?:\s+await)?)\s*$/.test(line.slice(0, open));
+}
+
 /** An address that settles which page is open, from the end of its statement to the end of the block it is in. */
 interface Settled {
   route: string;
@@ -357,12 +380,13 @@ function settledAddresses(masked: string, addresses: readonly SpecAddress[], flo
   for (const a of addresses) {
     if (a.fits && flows.some((f) => f.route !== a.route && (a.fits?.test(f.route) || a.fits?.test(f.url)))) continue;
     const before = masked.slice(0, a.index);
-    if (!/(?:^|[;{}])\s*(?:const\s+[\w$]+\s*=\s*)?await\s+(?:page\s*\.\s*|page\s*|expect\s*\(\s*page\s*(?:,[^()]*)?\)\s*)$/.test(before)) continue;
+    const statement = before.search(AWAITED);
+    if (statement === -1 || !startsStatement(before.slice(0, statement))) continue;
     // A goto of an expression that only starts with a literal.
     if (a.via === "goto" && !/^goto\s*\(\s*(["'`])\s*\1\s*[,)]/.test(masked.slice(a.index))) continue;
     const args = masked.indexOf("(", a.index);
     const from = args + argsAt(masked, args).length + 2;
-    if (!/^\s*(?:[;}]|$)/.test(masked.slice(from))) continue;
+    if (!ENDED.test(masked.slice(from))) continue;
     out.push({ route: a.route, from, to: blockEnd(masked, from) });
   }
   return out.sort((a, b) => a.from - b.from);

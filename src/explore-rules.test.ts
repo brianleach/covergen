@@ -380,6 +380,55 @@ describe("mutation_not_allowed on a page reached by a click", () => {
     }
   });
 
+  describe("without semicolons", () => {
+    // /items/new is writable; /items/:id and /settings/profile are not, and all three have the button.
+    const items: PageSnapshot[] = ["/items/new", "/items/7", "/settings/profile"].map((path) => ({ url: BASE + path, title: "", links: [], elements: [save] }));
+    const map = buildFlows(items, BASE, indexSpecs([], BASE), ["/items/new"]);
+    const line = (...body: string[]) => {
+      const code = ["test('flow', async ({ page }) => {", ...body.map((b) => `  ${b}`), "})"].join("\n").replaceAll(";", "");
+      return mutationViolation(code, { baseUrl: BASE, flow: map.find((f) => f.writable) as Flow, flows: map })?.line;
+    };
+    const NEW = 'await page.goto("/items/new")';
+    const AT_NEW = 'await expect(page).toHaveURL("/items/new")';
+    const TICK = 'await page.getByRole("checkbox", { name: "Public" }).click()';
+    const FILL = 'await page.getByLabel("Title").fill("Demo")';
+    const LANDED = 'await expect(page).toHaveURL("/items/7")';
+
+    it("allows a save on a page the spec names, however it got there", () => {
+      const click = 'await page.getByRole("link", { name: "New item" }).click()';
+      expect(line('await page.goto("/items")', click, AT_NEW, SAVE)).toBeUndefined();
+      expect(line('await page.goto("/items")', click, 'await page.waitForURL("/items/new")', SAVE)).toBeUndefined();
+      expect(line(NEW, TICK, SAVE)).toBeUndefined();
+      expect(line(NEW, FILL, SAVE, LANDED)).toBeUndefined();
+      expect(line(NEW, TICK, AT_NEW, SAVE, LANDED)).toBeUndefined();
+      expect(line(NEW, "// the form", FILL, "// done", SAVE, LANDED)).toBeUndefined();
+      expect(line("const title = `Demo`", NEW, SAVE, LANDED)).toBeUndefined();
+      expect(line("if (wide) note(1)", NEW, SAVE, LANDED)).toBeUndefined();
+    });
+
+    it("still refuses a save after the page may have been left", () => {
+      expect(line(NEW, TICK, SAVE, LANDED)).toBe(4);
+      expect(line('await page.goto("/items")', TICK, SAVE)).toBe(4);
+    });
+
+    const heads = ["if (wide)", "if (is(wide)) // only then", "else", "while (next())", "for (const x of rows)", "for await (const x of rows)", "do", "wide &&", "wide ||", "wide ?", "const back = () =>", "again:"];
+    for (const head of heads) {
+      it(`does not take an address on the line after ${head} for where the page is`, () => {
+        expect(line(NEW, TICK, head, NEW, SAVE, LANDED)).toBe(6);
+        expect(line('await page.goto("/items")', TICK, head, NEW, SAVE)).toBe(6);
+      });
+    }
+
+    const tails = ["|| note(1)", "&& note(1)", ".catch(ignore)", "?.ok()", "? 1 : 2", ", note(1)", "in rows", "// first\n  || note(1)"];
+    for (const tail of tails) {
+      it(`does not take an address that the next line carries on with ${tail.replace("\n ", "")} for where the page is`, () => {
+        const at = 6 + tail.split("\n").length - 1;
+        expect(line(NEW, TICK, NEW, tail, SAVE, LANDED)).toBe(at);
+        expect(line('await page.goto("/items")', TICK, NEW, tail, SAVE)).toBe(at);
+      });
+    }
+  });
+
   it("takes dispatchEvent for a click", () => {
     expect(check(spec("/settings", OPEN.replace("click()", 'dispatchEvent("click")'), SAVE), [])?.line).toBe(6);
   });
