@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
+import type { Duplex } from "node:stream";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { browserAvailable, openBrowserReader } from "./explore-browser.js";
 import { parseSnapshot, staticReader } from "./explore-html.js";
@@ -8,6 +10,7 @@ import {
   buildFlows,
   blockedReason,
   crawl,
+  crawlSite,
   exploreEnv,
   fetchSitemap,
   inScope,
@@ -18,7 +21,7 @@ import {
   renderReport,
   sessionFailure,
 } from "./explore.js";
-import type { PageReader, PageSnapshot } from "./explore.js";
+import type { ClickResult, ClickStats, Control, FlowElement, PageReader, PageSnapshot } from "./explore.js";
 
 /**
  * A tiny site, served over loopback from a temp server, standing in for a web app
@@ -320,6 +323,238 @@ describe("exploreEnv", () => {
   });
 });
 
+/** A page of an invented app: the controls it shows, the links it has, and where a click on each control goes. */
+interface AppPage {
+  controls?: string[];
+  /** Control name to a route, or to the controls a click reveals. */
+  on?: Record<string, string | string[]>;
+  links?: string[];
+  mutating?: string[];
+  /** What the server answers for the address. Default 200. */
+  status?: number;
+  /** Opened a worker or the like, so the reader refuses to click. */
+  unguarded?: boolean;
+}
+
+/** A reader over an invented app that can click, recording every call it gets. */
+function clickingReader(app: Record<string, AppPage>, calls: string[]): PageReader & { click: NonNullable<PageReader["click"]> } {
+  const origin = "https://app.test";
+  const shot = (route: string, revealed: string[] = []): PageSnapshot => {
+    const page = app[route] ?? {};
+    const visible: Control[] = [...(page.controls ?? []), ...revealed].map((name) => ({ role: "button", name }));
+    const elements: FlowElement[] = visible.map((c) => ({ ...c, mutating: page.mutating?.includes(c.name) ?? false }));
+    return { url: origin + route, title: route, links: (page.links ?? []).map((l) => origin + l), elements, visible };
+  };
+  return {
+    async read(url) {
+      const route = new URL(url).pathname;
+      calls.push(`read ${route}`);
+      return { ...shot(route), status: app[route]?.status ?? 200 };
+    },
+    async click(url, clicks): Promise<ClickResult> {
+      let route = new URL(url).pathname;
+      calls.push(`click ${route} ${clicks.map((c) => c.name).join(" > ")}`);
+      if (app[route]?.unguarded) return { blocked: 0, unguarded: true };
+      let revealed: string[] = [];
+      for (const { name } of clicks) {
+        const to = app[route]?.on?.[name];
+        if (typeof to === "string") route = to;
+        revealed = Array.isArray(to) ? to : [];
+      }
+      return { page: shot(route, revealed), blocked: 0 };
+    },
+    async close() {},
+  };
+}
+
+describe("the click pass", () => {
+  const site = { baseUrl: "https://app.test/", maxPages: 20, ignore: IGNORE };
+  const run = async (app: Record<string, AppPage>, opts: { maxClicks: number; maxPages?: number }) => {
+    const calls: string[] = [];
+    const { pages, clicks } = await crawlSite(clickingReader(app, calls), { ...site, ...opts });
+    const flows = buildFlows(pages, site.baseUrl, indexSpecs([], site.baseUrl), []);
+    const report = renderReport(flows, { baseUrl: site.baseUrl, pages: pages.length, maxPages: 20, clicks });
+    return { calls, clicked: calls.filter((c) => c.startsWith("click ")), pages, flows, clicks: clicks as ClickStats, report };
+  };
+  const via = (pages: PageSnapshot[], route: string) => pages.find((p) => new URL(p.url).pathname === route)?.via;
+
+  it("at 0 makes the same calls and prints the same bytes as the link crawl", async () => {
+    const app: Record<string, AppPage> = {
+      "/": { controls: ["Reports"], on: { Reports: "/reports" }, links: ["/items"] },
+      "/items": { controls: ["Filter"] },
+    };
+    const calls: string[] = [];
+    const before = await crawl(clickingReader(app, calls), site);
+    const off = await run(app, { maxClicks: 0 });
+    expect(off.calls).toEqual(calls);
+    expect(off.calls).toEqual(["read /", "read /items"]);
+    expect(off.clicks).toBeUndefined();
+    // The report main printed for these two pages, byte for byte.
+    expect(off.report).toBe(
+      [
+        "explore https://app.test/: 2 routes crawled (max 20), 0 covered, 2 uncovered",
+        "",
+        "  value  cov  route                               els  why",
+        "   4.24  no   /                                     1  entry point",
+        "   1.41  no   /items                                1  ",
+        "",
+        "2 flows a generation pass would target:",
+        '  /: button "Reports"',
+        '  /items: button "Filter"',
+        "",
+      ].join("\n"),
+    );
+    expect(renderReport(buildFlows(before, site.baseUrl, indexSpecs([], site.baseUrl), []), { baseUrl: site.baseUrl, pages: 2, maxPages: 20 })).toBe(off.report);
+  });
+
+  it("says clicks were not tried when the reader cannot click", async () => {
+    const { pages, clicks } = await crawlSite(fakeReader([]), { ...site, maxClicks: 5 });
+    expect(clicks).toBe("untried");
+    expect(renderReport([], { baseUrl: site.baseUrl, pages: pages.length, maxPages: 20, clicks })).toContain("clicks: not tried");
+  });
+
+  it("finds a page behind one click and behind two, after the link crawl, and reports how", async () => {
+    const { calls, pages, flows, clicks, report } = await run(
+      {
+        "/": { controls: ["Reports", "Menu"], on: { Reports: "/reports", Menu: ["Exports"], Exports: "/exports" }, links: ["/items"] },
+        "/items": {},
+        "/exports": { status: 404 },
+      },
+      { maxClicks: 10 },
+    );
+    expect(calls.slice(0, 3)).toEqual(["read /", "read /items", "click / Reports"]);
+    expect(calls).toContain("click / Menu > Exports");
+    expect(via(pages, "/reports")).toEqual({ from: "/", clicks: [{ role: "button", name: "Reports" }], direct: true });
+    expect(via(pages, "/exports")?.direct).toBe(false);
+    expect(via(pages, "/items")).toBeUndefined();
+    const reasons = Object.fromEntries(flows.map((f) => [f.route, f.reasons]));
+    expect(reasons).toEqual({ "/": ["entry point"], "/items": [], "/reports": ["click-only"], "/exports": ["click-only"] });
+    // No weight: a click-only page is worth what the same page found by a link is.
+    expect(flows.find((f) => f.route === "/reports")?.value).toBe(flows.find((f) => f.route === "/items")?.value);
+    expect(report).toContain('\n/reports: button "Reports" on /\n');
+    expect(report).toContain('\n/exports: button "Menu", then button "Exports" on /, cannot be opened directly\n');
+    expect(clicks).toEqual({ tried: 3, found: 2, blocked: 0, skippedMutating: 0, unguarded: 0 });
+    expect(report).toContain("\nclicks: 3 tried, 2 pages found, 0 requests blocked, 0 controls skipped as mutating\n");
+  });
+
+  it("is not direct when the address opens on another route, or does not open at all", async () => {
+    const app: Record<string, AppPage> = { "/": { controls: ["Reports"], on: { Reports: "/reports" } } };
+    for (const reply of ["elsewhere", "throws"]) {
+      const inner = clickingReader(app, []);
+      const reader: PageReader = {
+        ...inner,
+        async read(url) {
+          if (!url.endsWith("/reports")) return inner.read(url);
+          if (reply === "throws") throw new Error("net::ERR_ABORTED");
+          return inner.read("https://app.test/");
+        },
+      };
+      const { pages } = await crawlSite(reader, { ...site, maxClicks: 1 });
+      expect(via(pages, "/reports")?.direct).toBe(false);
+      expect(pages[1]?.url).toBe("https://app.test/reports");
+    }
+  });
+
+  it("does not call a page a link reaches click-only, even when a click reaches it too", async () => {
+    const { pages, clicks } = await run({ "/": { controls: ["Items"], on: { Items: "/items" }, links: ["/items"] }, "/items": {} }, { maxClicks: 5 });
+    expect(pages).toHaveLength(2);
+    expect(via(pages, "/items")).toBeUndefined();
+    expect(clicks.found).toBe(0);
+  });
+
+  it("knows a page by the address a link asked for and by the one it was sent on to", async () => {
+    for (const to of ["/old", "/new"]) {
+      const inner = clickingReader({ "/": { controls: ["Go"], on: { Go: to }, links: ["/old"] } }, []);
+      const reader: PageReader = { ...inner, read: (url) => inner.read(url.replace("/old", "/new")) };
+      const { pages } = await crawlSite(reader, { ...site, maxClicks: 5 });
+      expect(pages.map((p) => new URL(p.url).pathname), to).toEqual(["/", "/new"]);
+      expect(pages[1]?.via, to).toBeUndefined();
+    }
+  });
+
+  it("follows the links and the controls of a page it found, from the page that opens when it does not itself", async () => {
+    const { calls, pages, clicked } = await run(
+      {
+        "/": { controls: ["Wizard"], on: { Wizard: "/wizard" } },
+        "/wizard": { controls: ["Next"], on: { Next: "/wizard/two" }, links: ["/help"], status: 404 },
+        "/wizard/two": { controls: ["Finish"], on: { Finish: "/wizard/three" }, status: 404 },
+      },
+      { maxClicks: 10 },
+    );
+    expect(calls).toContain("read /help");
+    expect(via(pages, "/help")).toBeUndefined();
+    expect(via(pages, "/wizard/two")).toMatchObject({ from: "/", clicks: [{ name: "Wizard" }, { name: "Next" }] });
+    // /wizard/three would be a third click from a page that opens, so it is out of reach.
+    expect(clicked).toEqual(["click / Wizard", "click / Wizard > Next"]);
+  });
+
+  it("starts the count again on a page that opens directly", async () => {
+    const { clicked } = await run(
+      { "/": { controls: ["A"], on: { A: ["B"], B: "/b" } }, "/b": { controls: ["C"], on: { C: "/c" } } },
+      { maxClicks: 10 },
+    );
+    expect(clicked).toEqual(["click / A", "click / A > B", "click /b C"]);
+  });
+
+  it("stops at max_clicks and at max_pages", async () => {
+    const app: Record<string, AppPage> = { "/": { controls: ["A", "B", "C"], on: { A: "/a", B: "/b", C: "/c" } } };
+    expect((await run(app, { maxClicks: 2 })).clicked).toEqual(["click / A", "click / B"]);
+    const capped = await run(app, { maxClicks: 10, maxPages: 2 });
+    expect(capped.pages).toHaveLength(2);
+    expect(capped.clicked).toEqual(["click / A"]);
+    expect((await run(app, { maxClicks: 10, maxPages: 1 })).clicked).toEqual([]);
+  });
+
+  it("tries a control it has clicked elsewhere only after every new one", async () => {
+    const { clicked } = await run(
+      { "/": { controls: ["Header", "One"], links: ["/x", "/y"] }, "/x": { controls: ["Header", "Two"] }, "/y": { controls: ["Header", "Three"] } },
+      { maxClicks: 6 },
+    );
+    expect(clicked).toEqual(["click / Header", "click / One", "click /x Two", "click /y Three", "click /x Header", "click /y Header"]);
+  });
+
+  it("leaves alone a mutating control, a destructive name, a nameless one, a doubled one and one not visible", async () => {
+    const calls: string[] = [];
+    const inner = clickingReader({ "/": {} }, calls);
+    const el = (role: string, name: string, mutating = false): FlowElement => ({ role, name, mutating });
+    const elements = [
+      el("button", "Save", true),
+      // The parser flagged this one harmless before its name was corrected.
+      el("button", "Log out"),
+      // The same name on a harmless and a mutating control: no telling which is which.
+      el("tab", "Archive"),
+      el("tab", "Archive", true),
+      el("button", ""),
+      el("button", "Twice"),
+      el("button", "Twice"),
+      el("menuitem", "Closed menu item"),
+      el("textbox", "Search"),
+      el("button", "Filter"),
+    ];
+    const visible = [...elements.filter((e) => e.name !== "Closed menu item" && e.name !== "Archive"), el("tab", "Archive")].map(({ role, name }) => ({ role, name }));
+    const reader: PageReader = { ...inner, read: async (url) => ({ url, title: "", links: [], elements, visible, status: 200 }) };
+    const { clicks } = await crawlSite(reader, { ...site, maxClicks: 20 });
+    expect(calls).toEqual(["click / Filter"]);
+    expect((clicks as ClickStats).skippedMutating).toBe(3);
+  });
+
+  it("drops a page whose click landed on an ignored route or off the origin", async () => {
+    const { pages, clicks } = await run({ "/": { controls: ["Bye"], on: { Bye: "/logout" } } }, { maxClicks: 5 });
+    expect(pages).toHaveLength(1);
+    expect(clicks.found).toBe(0);
+  });
+
+  it("gives up on a page the guard cannot cover after one try, and says so", async () => {
+    const { clicked, clicks, report } = await run(
+      { "/": { controls: ["A", "B"], unguarded: true, links: ["/x"] }, "/x": { controls: ["C"] } },
+      { maxClicks: 9 },
+    );
+    expect(clicked).toEqual(["click / A", "click /x C"]);
+    expect(clicks.unguarded).toBe(1);
+    expect(report).toContain("1 page not clicked because the guard could not cover it");
+  });
+});
+
 // CI has no browser. The crawl, the matching and the report are proven above
 // without one; this is the seam that says the browser reader returns the same
 // snapshot shape from the same site when a browser does exist.
@@ -353,5 +588,208 @@ describe.skipIf(!hasBrowser)("the browser reader's aria correction", () => {
     } finally {
       await reader.close();
     }
+  }, 60_000);
+});
+
+/**
+ * An app whose controls do what a click can do to a server. Every request,
+ * socket and socket message is recorded, so a write that got past the guard shows.
+ */
+const CLICK_APP: Record<string, string> = {
+  "/": `<html><body>
+    <div role="tablist"><button role="tab" type="button" data-to="/reports">Reports</button></div>
+    <button type="button" data-to="/team">Team</button>
+    <button type="button" onclick="document.querySelector('[role=menu]').hidden = false">Menu</button>
+    <div role="menu" hidden><button role="menuitem" type="button" data-to="/exports">Exports</button></div>
+    <a href="/linked">Linked</a> <button type="button" data-to="/linked">Also linked</button>
+    <script>for (const el of document.querySelectorAll("[data-to]")) el.onclick = () => history.pushState({}, "", el.dataset.to);</script></body></html>`,
+  "/writes": `<html><body><button type="button">Share board</button><button type="button">Leave board</button>
+    <script>
+      const open = new WebSocket("ws://" + location.host + "/live");
+      open.onopen = () => open.send("loaded");
+      const [share, leave] = document.querySelectorAll("button");
+      share.onclick = () => {
+        fetch("/api/share", { method: "POST", body: "{}" }).catch(() => {});
+        navigator.sendBeacon("/api/seen", "x");
+        open.send("shared on the open socket");
+        const fresh = new WebSocket("ws://" + location.host + "/new");
+        fresh.onopen = () => fresh.send("shared on a new socket");
+        const frame = document.createElement("iframe");
+        document.body.append(frame);
+        frame.contentWindow.fetch("/api/frame", { method: "POST" }).catch(() => {});
+        try { new Worker("/worker.js"); } catch {}
+      };
+      leave.onclick = () => { location.href = "/next"; };
+      addEventListener("pagehide", () => {
+        navigator.sendBeacon("/api/left", "x");
+        fetch("/api/left-fetch", { method: "POST", keepalive: true }).catch(() => {});
+        const xhr = new XMLHttpRequest();
+        xhr.open("POST", "/api/left-xhr");
+        xhr.send("x");
+      });
+      document.addEventListener("visibilitychange", () => navigator.sendBeacon("/api/hidden", "x"));
+    </script></body></html>`,
+  "/next": `<html><body><script>new Worker("/worker.js").postMessage("write");</script></body></html>`,
+  "/doors": `<html><body>
+    <button type="button" onclick="location.href='/logout'">Exit</button>
+    <button type="button" onclick="location.href='/bounce'">Bounce</button>
+    <button type="button" onclick="location.href='/hop'">Hop</button>
+    <button type="button" onclick="location.href='/away'">Away</button>
+    <button type="button" onclick="location.href='/loop'">Loop</button>
+    <button type="button" onclick="location.href='http://localhost:' + location.port + '/elsewhere'">Partner</button>
+    <button type="button" onclick="fetch('/clicked?logout')">Log out</button>
+    <form action="/clicked"><button name="form">Apply</button></form>
+    <button form="late" onclick="fetch('/clicked?owned')">Owned</button><form id="late" action="/clicked"></form>
+    <button type="button" disabled>Off</button>
+    <button type="button" onclick="fetch('/clicked?twin')">Twin</button><button type="button" onclick="fetch('/clicked?twin')">Twin</button>
+    </body></html>`,
+  "/memory": `<html><body><button type="button">Remember</button><p></p><script>
+      const seen = localStorage.getItem("seen") ?? document.cookie;
+      document.querySelector("button").onclick = () => {
+        history.pushState({}, "", seen ? "/remembered" : "/fresh");
+        localStorage.setItem("seen", "yes"); document.cookie = "seen=yes";
+      };</script></body></html>`,
+  "/worker": `<html><body><button type="button">Go</button><script>
+      const worker = new Worker("/worker.js");
+      document.querySelector("button").onclick = () => worker.postMessage("write");</script></body></html>`,
+  "/shared": `<html><body><button type="button">Go</button><script>
+      const worker = new SharedWorker("/shared.js");
+      document.querySelector("button").onclick = () => worker.port.postMessage("write");</script></body></html>`,
+  "/service": `<html><body><button type="button">Go</button><script>
+      navigator.serviceWorker.register("/service.js");
+      document.querySelector("button").onclick = async () => (await navigator.serviceWorker.getRegistration())?.active?.postMessage("write");</script></body></html>`,
+  "/linked": `<html><body>Linked</body></html>`,
+};
+
+describe.skipIf(!hasBrowser)("clicking in a real browser", () => {
+  const seen: string[] = [];
+  const sockets = new Set<Duplex>();
+  let app: Server;
+  let origin = "";
+  let reader: PageReader & { click: NonNullable<PageReader["click"]> };
+  const button = (name: string): Control => ({ role: "button", name });
+  const writes = () => seen.filter((line) => !/^(GET|HEAD) /.test(line) && line !== "WS /live" && line !== "MSG loaded");
+
+  beforeAll(async () => {
+    app = createServer((req, res) => {
+      const path = new URL(req.url ?? "/", "http://localhost").pathname;
+      seen.push(`${req.method} ${req.url}`);
+      const redirect = { "/bounce": "/logout", "/hop": "/linked", "/loop": "/loop", "/away": `http://localhost:${(app.address() as AddressInfo).port}/elsewhere` }[path];
+      if (redirect) return void res.writeHead(302, { location: redirect }).end();
+      if (path.endsWith(".js")) {
+        res.writeHead(200, { "content-type": "text/javascript" });
+        const write = `const s = new WebSocket("ws://" + location.host + "/worker-socket"); s.onopen = () => s.send("from a worker"); fetch("/api/worker", { method: "POST" });`;
+        return void res.end(path === "/shared.js" ? `onconnect = (e) => { e.ports[0].onmessage = () => { ${write} }; };` : `onmessage = () => { ${write} };`);
+      }
+      const body = CLICK_APP[path];
+      res.writeHead(body ? 200 : 404, { "content-type": "text/html" });
+      res.end(body ?? "<html><title>Not found</title></html>");
+    });
+    // The smallest WebSocket server that can say what it was sent: one masked text frame per message.
+    app.on("upgrade", (req, socket) => {
+      seen.push(`WS ${req.url}`);
+      sockets.add(socket);
+      const accept = createHash("sha1").update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+      socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+      socket.on("error", () => undefined);
+      socket.on("data", (frame: Buffer) => {
+        if (((frame[0] ?? 0) & 15) !== 1) return;
+        const mask = frame.subarray(2, 6);
+        const text = frame.subarray(6, 6 + ((frame[1] ?? 0) & 127)).map((byte, i) => byte ^ (mask[i % 4] ?? 0));
+        seen.push(`MSG ${Buffer.from(text).toString("utf8")}`);
+      });
+    });
+    await new Promise<void>((done) => app.listen(0, "127.0.0.1", done));
+    origin = `http://127.0.0.1:${(app.address() as AddressInfo).port}`;
+    reader = (await openBrowserReader({ timeoutMs: 10_000, scope: { baseUrl: `${origin}/`, ignore: IGNORE } })) as typeof reader;
+  });
+  afterAll(async () => {
+    await reader.close();
+    app.closeAllConnections();
+    // An upgraded connection is no longer the server's to close.
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>((done) => app.close(() => done()));
+  });
+
+  it("has no click without a scope to hold the clicks to", async () => {
+    const plain = await openBrowserReader();
+    await plain.close();
+    expect(plain.click).toBeUndefined();
+  }, 60_000);
+
+  it("finds the pages behind a tab, a button and a two-click menu item, and not one a link reaches", async () => {
+    const { pages, clicks } = await crawlSite(reader, { baseUrl: `${origin}/`, maxPages: 20, ignore: IGNORE, maxClicks: 10 });
+    const found = Object.fromEntries(pages.filter((p) => p.via).map((p) => [new URL(p.url).pathname, p.via]));
+    expect(found).toEqual({
+      "/reports": { from: "/", clicks: [{ role: "tab", name: "Reports" }], direct: false },
+      "/team": { from: "/", clicks: [button("Team")], direct: false },
+      "/exports": { from: "/", clicks: [button("Menu"), { role: "menuitem", name: "Exports" }], direct: false },
+    });
+    expect(pages.map((p) => new URL(p.url).pathname)).toContain("/linked");
+    expect((clicks as ClickStats).found).toBe(3);
+  }, 120_000);
+
+  it("lets no write out of a harmless-looking button: POST, beacon, open socket, new socket, frame or worker", async () => {
+    seen.length = 0;
+    const result = await reader.click(`${origin}/writes`, [button("Share board")]);
+    // The page loaded as it normally does, its own socket message included.
+    expect(seen).toEqual(expect.arrayContaining(["WS /live", "MSG loaded"]));
+    expect(writes()).toEqual([]);
+    expect(seen).not.toContain("GET /worker.js");
+    expect(result.page?.url).toBe(`${origin}/writes`);
+    expect(result.blocked).toBe(5);
+  }, 60_000);
+
+  it("lets nothing out while the page is being left, nor from the page it opens", async () => {
+    seen.length = 0;
+    const result = await reader.click(`${origin}/writes`, [button("Leave board")]);
+    expect(result.page?.url).toBe(`${origin}/next`);
+    expect(writes()).toEqual([]);
+  }, 60_000);
+
+  it("does not follow a click to an ignored route or off the origin, straight or through a redirect", async () => {
+    for (const [name, asked] of [["Exit", undefined], ["Bounce", "GET /bounce"], ["Away", "GET /away"], ["Partner", undefined]] as const) {
+      seen.length = 0;
+      const result = await reader.click(`${origin}/doors`, [button(name)]);
+      expect(result.page?.url, name).toBe(`${origin}/doors`);
+      expect(result.blocked, name).toBe(1);
+      expect(seen.filter((l) => l !== "GET /doors" && l !== "GET /favicon.ico"), name).toEqual(asked ? [asked] : []);
+    }
+    // A redirect that does not end cannot be checked, so it is not followed either.
+    expect(await reader.click(`${origin}/doors`, [button("Loop")])).toMatchObject({ blocked: 1, page: { url: `${origin}/doors` } });
+    // A redirect that stays inside is followed.
+    expect((await reader.click(`${origin}/doors`, [button("Hop")])).page?.url).toBe(`${origin}/linked`);
+  }, 120_000);
+
+  it("does not click a control a form owns, a disabled one, or one of two with the same name", async () => {
+    seen.length = 0;
+    for (const name of ["Apply", "Owned", "Off", "Twin"]) {
+      expect((await reader.click(`${origin}/doors`, [button(name)])).page, name).toBeUndefined();
+    }
+    const { clicks } = await crawlSite(reader, { baseUrl: `${origin}/doors`, maxPages: 5, ignore: IGNORE, maxClicks: 20 });
+    // Exit, Bounce, Hop, Away, Loop, Partner, Owned and Off were tried; Log out, Apply and the twins never were.
+    expect((clicks as ClickStats).tried).toBe(8);
+    expect((clicks as ClickStats).skippedMutating).toBe(2);
+    expect(seen.filter((l) => l.includes("/clicked"))).toEqual([]);
+  }, 180_000);
+
+  it("forgets what one click stored before the next", async () => {
+    for (let i = 0; i < 2; i += 1) {
+      expect((await reader.click(`${origin}/memory`, [button("Remember")])).page?.url).toBe(`${origin}/fresh`);
+    }
+  }, 60_000);
+
+  it("does not click on a page that has opened a worker, whose sockets nothing here can see", async () => {
+    for (const path of ["/worker", "/shared"]) {
+      seen.length = 0;
+      expect(await reader.click(origin + path, [button("Go")]), path).toEqual({ blocked: 0, unguarded: true });
+      expect(writes(), path).toEqual([]);
+    }
+  }, 120_000);
+
+  it("runs no service worker, whose requests the guard would not see", async () => {
+    seen.length = 0;
+    expect((await reader.click(`${origin}/service`, [button("Go")])).page?.url).toBe(`${origin}/service`);
+    expect(writes()).toEqual([]);
   }, 60_000);
 });

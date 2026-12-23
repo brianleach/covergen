@@ -98,6 +98,8 @@ export interface ExploreOptions {
   k: number;
   /** Ceiling on one run of testCommand. */
   timeoutMs: number;
+  /** Most clicks one crawl may try, for pages no link reaches. Absent or 0 means it never clicks. */
+  maxClicks?: number;
   /** Most flows one explore run generates specs for. Optional for options built by hand. */
   maxSpecs?: number;
 }

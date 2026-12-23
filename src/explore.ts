@@ -9,6 +9,7 @@
  * testable against a fixture site with no browser.
  */
 
+import { DESTRUCTIVE } from "./explore-html.js";
 import { targetKey } from "./explore-specs.js";
 import type { ExploreOptions } from "./types.js";
 
@@ -22,6 +23,22 @@ export interface FlowElement {
   mutating: boolean;
 }
 
+/** A control addressed by role and exact name, which is how a click finds it again. */
+export interface Control {
+  role: string;
+  name: string;
+}
+
+/** How a click reached a page no link reaches. */
+export interface ClickRoute {
+  /** The route the clicks start on, one that opens by its address. */
+  from: string;
+  /** The one or two controls clicked, in order. */
+  clicks: Control[];
+  /** True when opening the page's own address works too. */
+  direct: boolean;
+}
+
 /** What a reader returns for one page: its shape, never its body. */
 export interface PageSnapshot {
   /** Absolute URL after redirects. */
@@ -32,11 +49,29 @@ export interface PageSnapshot {
   elements: FlowElement[];
   /** True when the crawl first reached this page from explore.seed_routes or the sitemap. */
   seeded?: boolean;
+  /** HTTP status of the page, when the reader opened it by its address. */
+  status?: number;
+  /** The interactive controls in the accessibility tree, so a closed menu's items are not here. */
+  visible?: Control[];
+  /** Set when only clicks reached this page. */
+  via?: ClickRoute;
+}
+
+/** What one click attempt came to. */
+export interface ClickResult {
+  /** The page after the last click. Absent when a click could not be made. */
+  page?: PageSnapshot;
+  /** Requests, sockets and socket messages the guard stopped. */
+  blocked: number;
+  /** True when the page had opened a channel the guard cannot see into, so nothing was clicked. */
+  unguarded?: boolean;
 }
 
 /** Reads pages read-only. One implementation per backend, browser or static. */
 export interface PageReader {
   read(url: string): Promise<PageSnapshot>;
+  /** Open the page fresh, click one or two controls with writes blocked, and read what is there. */
+  click?(url: string, clicks: readonly Control[]): Promise<ClickResult>;
   close(): Promise<void>;
 }
 
@@ -59,6 +94,8 @@ export interface Flow {
   covered: boolean;
   /** True when explore.allow_mutations covers this route. */
   writable: boolean;
+  /** Set when only clicks reached this page. */
+  via?: ClickRoute;
 }
 
 const MONEY = /\b(checkout|billing|payment|pay|invoice|subscription|subscribe|order|cart|refund)\b/;
@@ -106,8 +143,8 @@ export function inScope(url: string, base: string, ignore: readonly string[]): b
 }
 
 /**
- * Breadth first from the base URL, one page per route, read-only throughout: the
- * reader navigates and reads, it never clicks, fills or submits. A route already
+ * Breadth first from the base URL, one page per route, by links alone: the reader
+ * navigates and reads, it never clicks, fills or submits (crawlSite adds clicks). A route already
  * seen is not read again, so a list of a thousand items costs one page. Stops at
  * `maxPages`, which is the only thing between a crawl and a whole site.
  *
@@ -116,16 +153,22 @@ export function inScope(url: string, base: string, ignore: readonly string[]): b
  * and ignore checks and the same ceiling. `verify` sees the first page before
  * anything else is read, and stops the crawl by throwing.
  */
-export async function crawl(
-  reader: PageReader,
-  opts: {
-    baseUrl: string;
-    maxPages: number;
-    ignore: readonly string[];
-    seeds?: readonly string[];
-    verify?: (first: PageSnapshot) => void;
-  },
-): Promise<PageSnapshot[]> {
+export async function crawl(reader: PageReader, opts: CrawlOptions): Promise<PageSnapshot[]> {
+  const links = linkCrawl(reader, opts);
+  await links.drain();
+  return links.pages;
+}
+
+export interface CrawlOptions {
+  baseUrl: string;
+  maxPages: number;
+  ignore: readonly string[];
+  seeds?: readonly string[];
+  verify?: (first: PageSnapshot) => void;
+}
+
+/** The link crawl's state, so the click pass can add a page and follow its links under the same rules. */
+function linkCrawl(reader: PageReader, opts: CrawlOptions) {
   const seen = new Set<string>();
   const queue: { url: string; seeded: boolean }[] = [{ url: opts.baseUrl, seeded: false }];
   for (const seed of opts.seeds ?? []) {
@@ -136,22 +179,153 @@ export async function crawl(
     }
   }
   const pages: PageSnapshot[] = [];
-  while (queue.length > 0 && pages.length < opts.maxPages) {
-    const next = queue.shift() as { url: string; seeded: boolean };
-    if (!inScope(next.url, opts.baseUrl, opts.ignore)) continue;
-    const route = normalizeRoute(next.url, opts.baseUrl);
-    if (seen.has(route)) continue;
-    seen.add(route);
-    const snapshot = await reader.read(next.url);
-    pages.push(next.seeded ? { ...snapshot, seeded: true } : snapshot);
-    if (pages.length === 1) opts.verify?.(snapshot);
+  const enqueue = (snapshot: PageSnapshot): void => {
     for (const link of snapshot.links) {
       if (!inScope(link, opts.baseUrl, opts.ignore)) continue;
       if (seen.has(normalizeRoute(link, opts.baseUrl))) continue;
       queue.push({ url: new URL(link, opts.baseUrl).href, seeded: false });
     }
+  };
+  const drain = async (): Promise<void> => {
+    while (queue.length > 0 && pages.length < opts.maxPages) {
+      const next = queue.shift() as { url: string; seeded: boolean };
+      if (!inScope(next.url, opts.baseUrl, opts.ignore)) continue;
+      const route = normalizeRoute(next.url, opts.baseUrl);
+      if (seen.has(route)) continue;
+      seen.add(route);
+      const snapshot = await reader.read(next.url);
+      pages.push(next.seeded ? { ...snapshot, seeded: true } : snapshot);
+      if (pages.length === 1) opts.verify?.(snapshot);
+      enqueue(snapshot);
+    }
+  };
+  return { seen, pages, enqueue, drain };
+}
+
+/** What the click pass did, for the report's summary line. */
+export interface ClickStats {
+  tried: number;
+  found: number;
+  blocked: number;
+  /** Distinct controls, by role and name, left alone because using them writes. */
+  skippedMutating: number;
+  /** Pages nothing was clicked on, because they had opened a channel the guard cannot see into. */
+  unguarded: number;
+}
+
+/** What `explore.max_clicks` came to: absent when it is 0, "untried" when the reader cannot click. */
+export type ClickOutcome = ClickStats | "untried" | undefined;
+
+const CLICKABLE = new Set(["button", "tab", "menuitem"]);
+const MAX_CLICKS_TO_A_PAGE = 2;
+const controlKey = (c: Control): string => `${c.role} ${c.name}`;
+
+/**
+ * The visible controls of a page, split into those a click may use and those
+ * that write. The parser's `mutating` flag is not enough by itself: the names
+ * are corrected from the accessibility tree afterwards, so a control can carry a
+ * destructive name with a harmless flag, and one whose name also belongs to a
+ * mutating control cannot be told apart from it.
+ */
+function clickableControls(page: PageSnapshot): { allowed: Control[]; mutating: Control[] } {
+  const visible = (page.visible ?? []).filter((c) => CLICKABLE.has(c.role) && c.name.length > 0);
+  const count = new Map<string, number>();
+  for (const c of visible) count.set(controlKey(c), (count.get(controlKey(c)) ?? 0) + 1);
+  const writes = new Set(page.elements.filter((e) => e.mutating).map(controlKey));
+  const isMutating = (c: Control): boolean => writes.has(controlKey(c)) || DESTRUCTIVE.test(c.name);
+  return {
+    allowed: visible.filter((c) => count.get(controlKey(c)) === 1 && !isMutating(c)),
+    mutating: visible.filter(isMutating),
+  };
+}
+
+/** One click still to try: the page it starts from, the clicks that lead there, and the last one to make. */
+interface Attempt {
+  /** Index of the page the last click is made on, which is the crawl order. */
+  page: number;
+  url: string;
+  from: string;
+  clicks: Control[];
+  last: Control;
+}
+
+/**
+ * The link crawl, then, with `maxClicks` above 0, a bounded pass over the
+ * harmless controls of the pages it found, for the routes a client-side router
+ * opens from a click. A page found that way joins the crawl: its links are
+ * followed and its controls tried, under the same `maxPages`.
+ */
+export async function crawlSite(
+  reader: PageReader,
+  opts: CrawlOptions & { maxClicks: number },
+): Promise<{ pages: PageSnapshot[]; clicks: ClickOutcome }> {
+  const { seen, pages, enqueue, drain } = linkCrawl(reader, opts);
+  await drain();
+  if (opts.maxClicks <= 0) return { pages, clicks: undefined };
+  if (!reader.click) return { pages, clicks: "untried" };
+
+  const routeOf = (url: string): string => normalizeRoute(url, opts.baseUrl);
+  const stats: ClickStats = { tried: 0, found: 0, blocked: 0, skippedMutating: 0, unguarded: 0 };
+  const skipped = new Set<string>();
+  const tried = new Set<string>();
+  let pending: Attempt[] = [];
+  const add = (controls: Control[], at: Omit<Attempt, "last">): void => {
+    if (at.clicks.length >= MAX_CLICKS_TO_A_PAGE) return;
+    pending.push(...controls.map((last) => ({ ...at, last })));
+    pending.sort((a, b) => a.page - b.page);
+  };
+  const addPage = (index: number, start: { url: string; from: string; clicks: Control[] }): void => {
+    const { allowed, mutating } = clickableControls(pages[index] as PageSnapshot);
+    for (const c of mutating) skipped.add(controlKey(c));
+    add(allowed, { page: index, ...start });
+  };
+  const addFrom = (index: number): void => {
+    for (const [i, page] of pages.entries()) {
+      if (i >= index) addPage(i, { url: page.url, from: routeOf(page.url), clicks: [] });
+    }
+  };
+  addFrom(0);
+
+  while (stats.tried < opts.maxClicks && pages.length < opts.maxPages && pending.length > 0) {
+    // A control on every page, like a header button, comes back only when nothing new is left.
+    const next = pending.find((a) => !tried.has(controlKey(a.last))) ?? (pending[0] as Attempt);
+    pending = pending.filter((a) => a !== next);
+    tried.add(controlKey(next.last));
+    stats.tried += 1;
+    const clicks = [...next.clicks, next.last];
+    const result = await reader.click(next.url, clicks);
+    stats.blocked += result.blocked;
+    if (result.unguarded) {
+      stats.unguarded += 1;
+      pending = pending.filter((a) => a.url !== next.url);
+      continue;
+    }
+    const after = result.page;
+    if (!after || !inScope(after.url, opts.baseUrl, opts.ignore)) continue;
+    const route = routeOf(after.url);
+    const before = pages[next.page] as PageSnapshot;
+    if (route === routeOf(before.url)) {
+      const known = new Set((before.visible ?? []).map(controlKey));
+      const { allowed, mutating } = clickableControls(after);
+      for (const c of mutating) skipped.add(controlKey(c));
+      add(allowed.filter((c) => !known.has(controlKey(c))), { page: next.page, url: next.url, from: next.from, clicks });
+      continue;
+    }
+    if (seen.has(route) || pages.some((p) => routeOf(p.url) === route)) continue;
+
+    seen.add(route);
+    stats.found += 1;
+    // Opened normally when it can be: that read was not limited by the guard.
+    const opened = await reader.read(after.url).catch(() => undefined);
+    const direct = opened?.status !== undefined && opened.status < 400 && routeOf(opened.url) === route ? opened : undefined;
+    const page: PageSnapshot = { ...(direct ?? after), via: { from: next.from, clicks, direct: direct !== undefined } };
+    const index = pages.push(page) - 1;
+    addPage(index, direct ? { url: page.url, from: route, clicks: [] } : { url: next.url, from: next.from, clicks });
+    enqueue(page);
+    await drain();
+    addFrom(index + 1);
   }
-  return pages;
+  return { pages, clicks: { ...stats, skippedMutating: skipped.size } };
 }
 
 /**
@@ -244,9 +418,10 @@ export interface SpecCoverage {
   addressesElement(element: FlowElement): boolean;
 }
 
-/** A seeded flow says so in the report; the reason carries no weight of its own. */
-function withSeeded(rank: { value: number; reasons: string[] }, seeded: boolean): { value: number; reasons: string[] } {
-  return seeded ? { ...rank, reasons: [...rank.reasons, "seeded"] } : rank;
+/** How the crawl reached a page, said beside the ranking reasons. It carries no weight of its own. */
+function withArrival(rank: { value: number; reasons: string[] }, page: PageSnapshot): { value: number; reasons: string[] } {
+  const arrival = [...(page.seeded ? ["seeded"] : []), ...(page.via ? ["click-only"] : [])];
+  return { ...rank, reasons: [...rank.reasons, ...arrival] };
 }
 
 /** Crawled pages into ranked flows, with coverage from the specs that exist. */
@@ -262,12 +437,13 @@ export function buildFlows(pages: readonly PageSnapshot[], baseUrl: string, spec
       url: page.url,
       title: page.title,
       elements: page.elements,
-      ...withSeeded(rankFlow(route, page.elements, route === entry), page.seeded === true),
+      ...withArrival(rankFlow(route, page.elements, route === entry), page),
       coveredBy,
       uncovered,
       targets: uncovered.filter((e) => writable || !e.mutating),
       covered: coveredBy.length > 0 && uncovered.length === 0,
       writable,
+      ...(page.via ? { via: page.via } : {}),
     };
   });
   return flows.sort((a, b) => b.value - a.value || a.route.localeCompare(b.route));
@@ -281,13 +457,30 @@ export function blockedReason(flow: Flow): string {
   return "";
 }
 
+const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+/** One line per page only a click reaches, then what the click pass did. Names and routes only. */
+function clickLines(flows: readonly Flow[], clicks: ClickOutcome): string[] {
+  if (clicks === undefined) return [];
+  if (clicks === "untried") return ["", "clicks: not tried, this reader cannot click"];
+  const lines = flows.flatMap(({ route, via }) => {
+    if (!via) return [];
+    const path = via.clicks.map((c) => `${c.role} "${c.name}"`).join(", then ");
+    return [`${route}: ${path} on ${via.from}${via.direct ? "" : ", cannot be opened directly"}`];
+  });
+  const unguarded = clicks.unguarded > 0 ? `, ${plural(clicks.unguarded, "page")} not clicked because the guard could not cover it` : "";
+  lines.push(
+    `clicks: ${clicks.tried} tried, ${plural(clicks.found, "page")} found, ${plural(clicks.blocked, "request")} blocked, ${plural(clicks.skippedMutating, "control")} skipped as mutating${unguarded}`,
+  );
+  return ["", ...lines];
+}
+
 /** The dry-run report: the flow map, covered against uncovered, and what blocks each. */
 export function renderReport(
   flows: readonly Flow[],
-  opts: { baseUrl: string; pages: number; maxPages: number; session?: SessionMode },
+  opts: { baseUrl: string; pages: number; maxPages: number; session?: SessionMode; clicks?: ClickOutcome },
 ): string {
   const covered = flows.filter((f) => f.covered).length;
-  const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
   const lines = [
     `explore ${opts.baseUrl}: ${plural(opts.pages, "route")} crawled (max ${opts.maxPages}), ${covered} covered, ${flows.length - covered} uncovered${opts.session ? `, session: ${opts.session}` : ""}`,
     "",
@@ -304,6 +497,7 @@ export function renderReport(
     ];
     lines.push(cells.join("  "));
   }
+  lines.push(...clickLines(flows, opts.clicks));
   const open = flows.filter((f) => blockedReason(f) === "");
   lines.push("", `${plural(open.length, "flow")} a generation pass would target:`);
   for (const flow of open.slice(0, 10)) {

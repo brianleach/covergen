@@ -55,6 +55,7 @@ repos:
     runner: vitest
     sources: ["src/**/*.ts", "src/**/*.tsx"]
     idiom_pack: ./idioms/vitest-nextjs.md
+    # explore: { max_clicks: 20 }   # let `covergen explore` click harmless controls to find pages no link reaches; the default, 0, never clicks
   # A plain Node service on Vitest, no DOM, so no idiom pack applies.
   - name: node-api
     root: ../node-api

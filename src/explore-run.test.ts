@@ -8,7 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { EXIT_ABORTED, type AbortWatch } from "./abort.js";
 import { buildProgram, EXIT_ERROR, EXIT_NONE_ACCEPTED, EXIT_OK, exploreCommand, exploreExitCode, exploreOutput } from "./cli.js";
 import { loadConfig, type Config } from "./config.js";
-import { buildFlows, crawl, renderReport, sessionMode } from "./explore.js";
+import { buildFlows, crawl, renderReport, sessionMode, type PageReader } from "./explore.js";
 import { REMOVED_MARKER } from "./explore-gate.js";
 import { staticReader } from "./explore-html.js";
 import { runExplore, SPEC_EXISTS, type ExploreRunArgs } from "./explore-run.js";
@@ -45,6 +45,8 @@ test("home nav", async ({ page }) => {
   await expect(page).toHaveURL("/team");
 });
 `;
+
+const tab = { role: "tab", name: "Archive", mutating: false };
 
 // Synthetic session path: like the base URL, it must reach no file and no log line.
 const SESSION = "/tmp/sentinel-explore-run-5c3a/state.json";
@@ -204,6 +206,25 @@ describe("runExplore", () => {
     expect(summary.verdicts).toHaveLength(1);
   });
 
+  it("clicks when max_clicks is set, and puts the page it found in the report and the journal", async () => {
+    const { config, repo } = workspace(["max_clicks: 3"]);
+    const inner = staticReader();
+    const reader: PageReader = {
+      ...inner,
+      async read(url) {
+        const page = await inner.read(url);
+        return new URL(url).pathname === "/" ? { ...page, elements: [...page.elements, tab], visible: [tab] } : page;
+      },
+      click: async () => ({ page: { url: `${base}archive`, title: "Archive", links: [], elements: [], visible: [] }, blocked: 2 }),
+    };
+    const summary = await runExplore(runArgs(config, repo, { reader, maxSpecs: 0 }));
+    expect(summary.report).toContain('/archive: tab "Archive" on /, cannot be opened directly\n');
+    expect(summary.report).toContain("clicks: 1 tried, 1 page found, 2 requests blocked, 0 controls skipped as mutating\n");
+    expect((await readJournal(summary.journal)).flowMap?.find((f) => f.route === "/archive")?.reasons).toEqual(["click-only"]);
+    // The argument wins over the config, so --max-clicks 0 turns it off.
+    expect((await runExplore(runArgs(config, repo, { reader, maxSpecs: 0, maxClicks: 0 }))).report).not.toContain("clicks:");
+  });
+
   it("never writes over an existing file: a taken path moves aside, and one that appears mid-gate is refused", async () => {
     const { config, repo } = workspace();
     mkdirSync(join(repo.cwd, "e2e", "covergen"), { recursive: true });
@@ -320,6 +341,21 @@ describe("explore command", () => {
     const c = workspace(["logged_in: { role: button, name: Account menu }"]);
     expect(await exploreCommand({ ...c, ...io, run: run({}) })).toBe(EXIT_ERROR);
     expect(err.join("")).toMatch(/session check failed/);
+  });
+
+  it("takes max_clicks from the config, lets --max-clicks override it, and refuses more than 200", async () => {
+    const { config, repo } = workspace(["max_clicks: 7"]);
+    const log = captureLog().log;
+    const seen: (number | undefined)[] = [];
+    const stop = async (a: ExploreRunArgs): Promise<never> => {
+      seen.push(a.maxClicks);
+      throw new Error("stop here");
+    };
+    await expect(exploreCommand({ config, repo, log, run: stop })).rejects.toThrow("stop here");
+    await expect(exploreCommand({ config, repo, log, maxClicks: "0", run: stop })).rejects.toThrow("stop here");
+    expect(seen).toEqual([7, 0]);
+    await expect(exploreCommand({ config, repo, log, maxClicks: "201", run: stop })).rejects.toThrow(/at most 200/);
+    await expect(exploreCommand({ config, repo, log, maxClicks: "-1", run: stop })).rejects.toThrow(/--max-clicks/);
   });
 
   it("refuses a --limit above 20 or below 1", async () => {

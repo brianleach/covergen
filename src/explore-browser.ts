@@ -1,30 +1,185 @@
 /**
  * The browser-backed PageReader: a headless Chromium that carries the owner's
- * session and reads pages without touching them.
+ * session and reads pages, touching them only when explore.max_clicks says so.
  *
  * Credentials never appear here. The session arrives as a Playwright storage
  * state file that lives outside the repo, named by an environment variable, and
- * nothing in this process reads its contents. The reader navigates and calls
- * `content()`; it never clicks, fills or submits, so a crawl of a live site
- * cannot write. The rendered HTML goes through the same parser the static reader
- * uses, which is what keeps the DOM reading testable without a browser, and one
- * aria snapshot per page then corrects the names against the accessibility tree.
+ * nothing in this process reads its contents. `read` navigates and calls
+ * `content()`; it never clicks, fills or submits. The rendered HTML goes through
+ * the same parser the static reader uses, which is what keeps the DOM reading
+ * testable without a browser, and one aria snapshot per page then corrects the
+ * names against the accessibility tree.
+ *
+ * `click` runs only when explore.max_clicks is above 0. It opens the page in a
+ * context of its own and, before the first click, blocks everything but GET and
+ * HEAD (`guardContext`). A site that changes data on a GET can still be changed.
  *
  * Browsers are not bundled. `playwright-core` finds one through
  * PLAYWRIGHT_BROWSERS_PATH, or COVERGEN_BROWSER_PATH names the executable.
  */
 
+import { setTimeout as sleep } from "node:timers/promises";
+import type { BrowserContext, Page, Request, Route } from "playwright-core";
 import { mergeAriaNames, parseAriaSnapshot, parseSnapshot } from "./explore-html.js";
-import type { PageReader } from "./explore.js";
+import { inScope, type Control, type PageReader, type PageSnapshot } from "./explore.js";
+
+/** The base origin, minus the route patterns a click must not open. */
+export interface ClickScope {
+  baseUrl: string;
+  ignore: readonly string[];
+}
 
 export interface BrowserReaderOptions {
   /** Playwright storageState file, outside the repo. Absent means no session. */
   storageStatePath?: string;
   /** Milliseconds one navigation may take. */
   timeoutMs?: number;
+  /** Where a click may navigate. Without it the reader has no `click` at all. */
+  scope?: ClickScope;
   env?: NodeJS.ProcessEnv;
   /** Told, per page, how many names the accessibility tree corrected and added. Counts only, never names. */
   onNames?: (counts: { corrected: number; appended: number }) => void;
+}
+
+/** Longest a click waits for its control to be ready, and longest its effects may take to settle. */
+const CLICK_TIMEOUT_MS = 5_000;
+/** No request started or ended for this long means the click's effects are in. */
+const QUIET_MS = 500;
+
+/**
+ * Runs in every frame before the site's own scripts. Playwright's routing cannot
+ * see three things a click can set off, so they are refused in the page itself
+ * once clicking starts: channels it does not route (a worker's sockets, all of a
+ * shared worker's traffic, WebTransport, WebRTC), and anything a page sends while
+ * it is being left, when the interceptor has already moved to the next document.
+ * A string, because a bundler's helpers would not exist in the page.
+ */
+const IN_PAGE_GUARD = `(() => {
+  const on = Symbol.for("covergen.clicking");
+  const opened = Symbol.for("covergen.channel");
+  for (const name of ["Worker", "SharedWorker", "WebSocketStream", "WebTransport", "RTCPeerConnection"]) {
+    const Real = window[name];
+    if (!Real) continue;
+    window[name] = new Proxy(Real, {
+      construct(target, args, newTarget) {
+        if (window[on]) throw new DOMException("blocked while covergen clicks", "SecurityError");
+        window[opened] = true;
+        return Reflect.construct(target, args, newTarget);
+      },
+    });
+  }
+  let leaving = false;
+  window.addEventListener("pagehide", () => { leaving = window[on] === true; }, true);
+  const beacon = Navigator.prototype.sendBeacon;
+  if (beacon) Navigator.prototype.sendBeacon = function (...args) { return leaving ? false : beacon.apply(this, args); };
+  const realFetch = window.fetch;
+  window.fetch = function (...args) {
+    return leaving ? Promise.reject(new TypeError("blocked while covergen clicks")) : realFetch.apply(this, args);
+  };
+})()`;
+const START_CLICKING = `window[Symbol.for("covergen.clicking")] = true`;
+/** Turns the in-page guard on, and says whether the frame had already opened a channel it cannot cover. */
+const START_AND_CHECK = `${START_CLICKING}, window[Symbol.for("covergen.channel")] === true`;
+
+const isRedirect = (status: number): boolean => status >= 300 && status < 400;
+
+/**
+ * Install the click guard on a context that has no page yet. Nothing is blocked
+ * until `start`, so the page loads as it does in `read`. After it, for the whole
+ * context, popups and frames included: only GET and HEAD leave, no navigation
+ * goes off the base origin or to an ignored route, no new WebSocket opens and an
+ * open one no longer sends.
+ */
+async function guardContext(context: BrowserContext, scope: ClickScope) {
+  let clicking = false;
+  let blocked = 0;
+  await context.addInitScript(IN_PAGE_GUARD);
+  await context.routeWebSocket(/.*/, (socket) => {
+    if (clicking) {
+      blocked += 1;
+      void socket.close();
+      return;
+    }
+    const server = socket.connectToServer();
+    socket.onMessage((message) => {
+      if (clicking) blocked += 1;
+      else server.send(message);
+    });
+  });
+
+  const allowed = (url: string): boolean => inScope(url, scope.baseUrl, scope.ignore);
+  const refuse = async (route: Route): Promise<void> => {
+    blocked += 1;
+    // "aborted" leaves the page where it was; other codes commit an error page.
+    await route.abort("aborted");
+  };
+  const onRoute = async (route: Route): Promise<void> => {
+    const request = route.request();
+    if (!["GET", "HEAD"].includes(request.method())) return refuse(route);
+    if (!request.isNavigationRequest()) return route.continue();
+    if (!allowed(request.url())) return refuse(route);
+    // Playwright does not route the hops of a redirect, so walk them here first.
+    const response = await route.fetch({ maxRedirects: 0 });
+    let url = request.url();
+    let hop = { status: response.status(), location: response.headers()["location"] };
+    for (let n = 0; n < 10 && isRedirect(hop.status) && hop.location; n += 1) {
+      url = new URL(hop.location, url).href;
+      if (!allowed(url)) return refuse(route);
+      const next = await context.request.get(url, { maxRedirects: 0 });
+      hop = { status: next.status(), location: next.headers()["location"] };
+    }
+    // Still redirecting: where it ends was never checked.
+    if (isRedirect(hop.status) && hop.location) return refuse(route);
+    if (url === request.url()) return route.fulfill({ response });
+    return route.fulfill({ status: 302, headers: { location: url } });
+  };
+
+  return {
+    blocked: () => blocked,
+    /** Start blocking. False when a frame had opened a channel the guard cannot cover, or did not answer. */
+    async start(timeout: number): Promise<boolean> {
+      clicking = true;
+      // A request whose page closed under it has nowhere to go: failing to answer it lets nothing out.
+      await context.route("**/*", (route) => onRoute(route).catch(() => route.abort("aborted").catch(() => undefined)));
+      await context.addInitScript(START_CLICKING);
+      const frames = context.pages().flatMap((page) => page.frames());
+      const opened = Promise.all(
+        frames.map((frame) => frame.evaluate<boolean>(START_AND_CHECK).catch(() => !frame.isDetached())),
+      );
+      // Unreferenced, or the losing timer would hold the process open after the run.
+      return Promise.race([opened.then((all) => !all.includes(true)), sleep(timeout, false, { ref: false })]);
+    },
+  };
+}
+
+/** Wait until a click's requests are in: networkidle has already fired for the page, so it would not wait. */
+function watchQuiet(context: BrowserContext): () => Promise<void> {
+  const open = new Set<Request>();
+  let last = 0;
+  const ended = (request: Request): void => {
+    open.delete(request);
+    last = performance.now();
+  };
+  context.on("request", (request) => {
+    open.add(request);
+    last = performance.now();
+  });
+  context.on("requestfinished", ended);
+  context.on("requestfailed", ended);
+  return async () => {
+    last = performance.now();
+    const deadline = last + CLICK_TIMEOUT_MS;
+    while (performance.now() < deadline && (open.size > 0 || performance.now() - last < QUIET_MS)) await sleep(50);
+  };
+}
+
+/** Click one control no form owns. Playwright throws when two match, and when it stays hidden or disabled. */
+async function clickControl(page: Page, control: Control, timeout: number): Promise<boolean> {
+  const locator = page.getByRole(control.role as Parameters<Page["getByRole"]>[0], { name: control.name, exact: true });
+  // Asked of the page, not of the parser's flag: names are paired with the tree by order, which can shift.
+  if (await locator.evaluate((el) => Boolean((el as { form?: unknown }).form ?? el.closest("form")), undefined, { timeout })) return false;
+  await locator.click({ timeout });
+  return true;
 }
 
 /**
@@ -36,27 +191,64 @@ export async function openBrowserReader(options: BrowserReaderOptions = {}): Pro
   const { chromium } = await import("playwright-core");
   const executablePath = env.COVERGEN_BROWSER_PATH?.trim() || undefined;
   const browser = await chromium.launch({ executablePath });
-  const context = await browser.newContext(
-    options.storageStatePath ? { storageState: options.storageStatePath } : {},
-  );
+  const session = options.storageStatePath ? { storageState: options.storageStatePath } : {};
+  const context = await browser.newContext(session);
   const timeout = options.timeoutMs ?? 30_000;
+
+  const open = async (page: Page, url: string): Promise<number | undefined> => {
+    const response = await page.goto(url, { waitUntil: "domcontentloaded", timeout });
+    // A client-rendered app paints after domcontentloaded. Settling the
+    // network is the cheap approximation; a route that never idles falls
+    // back to whatever was rendered by the deadline rather than failing.
+    await page.waitForLoadState("networkidle", { timeout }).catch(() => undefined);
+    return response?.status();
+  };
+  const snapshotOf = async (page: Page): Promise<{ page: PageSnapshot; corrected?: number; appended?: number }> => {
+    const snapshot = parseSnapshot(await page.content(), page.url());
+    // One round trip per page, never per element. A page the snapshot fails
+    // on keeps the parser's names rather than failing the crawl.
+    const tree = await page.locator("body").ariaSnapshot({ timeout }).catch(() => undefined);
+    if (tree === undefined) return { page: snapshot };
+    const visible = parseAriaSnapshot(tree);
+    const { elements, corrected, appended } = mergeAriaNames(snapshot.elements, visible);
+    return { page: { ...snapshot, elements, visible }, corrected, appended };
+  };
+
+  const click = (scope: ClickScope): PageReader["click"] => async (url, clicks) => {
+    // Its own context, so nothing a click stores reaches the next one. A service
+    // worker's requests would pass the guard unseen.
+    const attempt = await browser.newContext({ ...session, serviceWorkers: "block", acceptDownloads: false });
+    try {
+      const guard = await guardContext(attempt, scope);
+      try {
+        const page = await attempt.newPage();
+        await open(page, url);
+        if (!(await guard.start(timeout))) return { blocked: guard.blocked(), unguarded: true };
+        const quiet = watchQuiet(attempt);
+        for (const control of clicks) {
+          if (!(await clickControl(page, control, Math.min(timeout, CLICK_TIMEOUT_MS)))) return { blocked: guard.blocked() };
+          await quiet();
+        }
+        const { page: after } = await snapshotOf(page);
+        return { page: after, blocked: guard.blocked() };
+      } catch {
+        // A click that timed out or closed its page found nothing; the crawl behind it still stands.
+        return { blocked: guard.blocked() };
+      }
+    } finally {
+      await attempt.close();
+    }
+  };
+
   return {
+    ...(options.scope ? { click: click(options.scope) } : {}),
     async read(url) {
       const page = await context.newPage();
       try {
-        await page.goto(url, { waitUntil: "domcontentloaded", timeout });
-        // A client-rendered app paints after domcontentloaded. Settling the
-        // network is the cheap approximation; a route that never idles falls
-        // back to whatever was rendered by the deadline rather than failing.
-        await page.waitForLoadState("networkidle", { timeout }).catch(() => undefined);
-        const snapshot = parseSnapshot(await page.content(), page.url());
-        // One round trip per page, never per element. A page the snapshot fails
-        // on keeps the parser's names rather than failing the crawl.
-        const tree = await page.locator("body").ariaSnapshot({ timeout }).catch(() => undefined);
-        if (tree === undefined) return snapshot;
-        const { elements, corrected, appended } = mergeAriaNames(snapshot.elements, parseAriaSnapshot(tree));
-        options.onNames?.({ corrected, appended });
-        return { ...snapshot, elements };
+        const status = await open(page, url);
+        const { page: snapshot, corrected, appended } = await snapshotOf(page);
+        if (corrected !== undefined && appended !== undefined) options.onNames?.({ corrected, appended });
+        return { ...snapshot, status };
       } finally {
         await page.close();
       }
