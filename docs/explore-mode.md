@@ -85,25 +85,32 @@ were not there before, such as an opened menu, those may be a second click. Ther
 is never a third. Pages go in crawl order, and a control already tried on another
 page waits until every new one has had its turn.
 
-**What is blocked.** Each attempt opens the page in a fresh browser context with
-the saved session and closes it afterwards. The page loads as usual. Then, before
-the first click and for everything in that context:
+**What is blocked.** Each attempt opens the page in a fresh browser with the saved
+session and closes it afterwards. The page loads as usual. Then, before the first
+click and until that browser is gone:
 
-- every request that is not GET or HEAD, beacons included;
+- every request that is not GET or HEAD: fetches, beacons, pings, forms, deferred
+  fetches, and whatever a page sends while it is being left. They are stopped by
+  the browser's own request interceptor (Chrome DevTools Protocol, `Fetch`), not
+  by a script in the page;
 - every navigation off the base origin or to an `ignore_patterns` route, a
-  redirect that ends there included;
+  redirect that leads there included;
 - every new WebSocket, and every message on one that is already open;
 - new workers, WebTransport and WebRTC connections. A page that opened one of
-  these before the click is not clicked at all, because its traffic cannot be
-  checked, and the report counts it. Service workers do not run.
+  these before the click is not clicked at all, because it can send without making
+  a request, and the report counts it. Service workers do not run, and Chrome's
+  own reporting (Reporting API, NEL) is off.
 
-Downloads are refused and `confirm` dialogs are dismissed.
+Downloads are not saved and `confirm` dialogs are dismissed. The report's blocked
+count covers the requests, sockets and socket messages stopped by the time the
+page was read. One still queued when the browser closes is dropped, not counted.
 
 **What this cannot promise.** A site that changes data on a GET request can still
-be changed: the guard goes by the method, and a GET a click sends goes out, twice
-for a page behind a redirect, which is checked before it is opened. Point
-it at a deployment you can afford to change, and add any route that must not be
-opened to `ignore_patterns`.
+be changed: the guard goes by the method, and a GET a click sends goes out.
+`ignore_patterns` applies to navigations only, so a click's `fetch("/logout")`, a
+prefetch of it or a download link to it still sends that GET. The load before the
+click is not limited either, exactly as when the crawl reads the page. Point it at
+a deployment you can afford to change.
 
 The report marks each page found this way `click-only`, says which click reached
 it, and says when its address does not open by itself:

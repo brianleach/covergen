@@ -11,15 +11,15 @@
  * names against the accessibility tree.
  *
  * `click` runs only when explore.max_clicks is above 0. It opens the page in a
- * context of its own and, before the first click, blocks everything but GET and
- * HEAD (`guardContext`). A site that changes data on a GET can still be changed.
+ * browser of its own and, before the first click, blocks everything but GET and
+ * HEAD (`guardBrowser`). A site that changes data on a GET can still be changed.
  *
  * Browsers are not bundled. `playwright-core` finds one through
  * PLAYWRIGHT_BROWSERS_PATH, or COVERGEN_BROWSER_PATH names the executable.
  */
 
 import { setTimeout as sleep } from "node:timers/promises";
-import type { BrowserContext, Page, Request, Route } from "playwright-core";
+import type { Browser, BrowserContext, Page, Request } from "playwright-core";
 import { mergeAriaNames, parseAriaSnapshot, parseSnapshot } from "./explore-html.js";
 import { inScope, type Control, type PageReader, type PageSnapshot } from "./explore.js";
 
@@ -47,11 +47,32 @@ const CLICK_TIMEOUT_MS = 5_000;
 const QUIET_MS = 500;
 
 /**
- * Runs in every frame before the site's own scripts. Playwright's routing cannot
- * see three things a click can set off, so they are refused in the page itself
- * once clicking starts: channels it does not route (a worker's sockets, all of a
- * shared worker's traffic, WebTransport, WebRTC), and anything a page sends while
- * it is being left, when the interceptor has already moved to the next document.
+ * Chrome's own reports (Reporting API, NEL) are POSTs its network service sends
+ * beneath any interceptor, on a click's policy violation for one, so the click
+ * browser runs without them. Chromium honors only the last --disable-features, so
+ * the ones Playwright turns off that bear on how a page loads are repeated here.
+ */
+const CLICK_BROWSER_ARGS = [
+  `--disable-features=${[
+    "Reporting",
+    "AvoidCorsURLLoaderRestartOnRedirect",
+    "AvoidUnnecessaryBeforeUnloadCheckSync",
+    "DestroyProfileOnBrowserClose",
+    "HttpsFirstBalancedModeAutoEnable",
+    "HttpsUpgrades",
+    "MediaRouter",
+    "NetworkTimeServiceQuerying",
+    "OptimizationHints",
+    "PaintHolding",
+    "PreconnectToSearch",
+    "ThirdPartyStoragePartitioning",
+  ].join(",")}`,
+];
+
+/**
+ * Runs in every frame before the site's own scripts. These channels are not
+ * requests, so nothing outside the page can hold them to GET (a worker counts for
+ * the sockets it can open): once clicking starts they are refused here.
  * A string, because a bundler's helpers would not exist in the page.
  */
 const IN_PAGE_GUARD = `(() => {
@@ -68,31 +89,42 @@ const IN_PAGE_GUARD = `(() => {
       },
     });
   }
-  let leaving = false;
-  window.addEventListener("pagehide", () => { leaving = window[on] === true; }, true);
-  const beacon = Navigator.prototype.sendBeacon;
-  if (beacon) Navigator.prototype.sendBeacon = function (...args) { return leaving ? false : beacon.apply(this, args); };
-  const realFetch = window.fetch;
-  window.fetch = function (...args) {
-    return leaving ? Promise.reject(new TypeError("blocked while covergen clicks")) : realFetch.apply(this, args);
-  };
 })()`;
 const START_CLICKING = `window[Symbol.for("covergen.clicking")] = true`;
 /** Turns the in-page guard on, and says whether the frame had already opened a channel it cannot cover. */
 const START_AND_CHECK = `${START_CLICKING}, window[Symbol.for("covergen.channel")] === true`;
 
-const isRedirect = (status: number): boolean => status >= 300 && status < 400;
-
 /**
- * Install the click guard on a context that has no page yet. Nothing is blocked
- * until `start`, so the page loads as it does in `read`. After it, for the whole
- * context, popups and frames included: only GET and HEAD leave, no navigation
- * goes off the base origin or to an ignored route, no new WebSocket opens and an
- * open one no longer sends.
+ * Install the click guard on a browser that has no page yet. Nothing is blocked
+ * until `start`, so the page loads as it does in `read`. After it, and until the
+ * browser is gone: only GET and HEAD leave, no navigation goes off the base
+ * origin or to an ignored route, no new WebSocket opens and an open one no
+ * longer sends.
  */
-async function guardContext(context: BrowserContext, scope: ClickScope) {
+async function guardBrowser(browser: Browser, context: BrowserContext, scope: ClickScope) {
   let clicking = false;
   let blocked = 0;
+  const refuses = (method: string, navigation: boolean, url: string): boolean => {
+    if (!clicking) return false;
+    const refused = !["GET", "HEAD"].includes(method) || (navigation && !inScope(url, scope.baseUrl, scope.ignore));
+    if (refused) blocked += 1;
+    return refused;
+  };
+
+  // The browser's own interceptor, not a page's: a page's lets go of a document as
+  // the next one commits, and never sees a deferred fetch, a shared worker or the
+  // hops of a redirect. This one holds every request until it is answered.
+  const session = await browser.newBrowserCDPSession();
+  session.on("Fetch.requestPaused", ({ requestId, request, resourceType }) => {
+    // "Aborted" leaves the page where it was; other reasons commit an error page.
+    const answer = refuses(request.method, resourceType === "Document", request.url)
+      ? session.send("Fetch.failRequest", { requestId, errorReason: "Aborted" })
+      : session.send("Fetch.continueRequest", { requestId });
+    // The page dropped the request first, and a paused request that is dropped is never sent.
+    answer.catch(() => undefined);
+  });
+  await session.send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
+
   await context.addInitScript(IN_PAGE_GUARD);
   await context.routeWebSocket(/.*/, (socket) => {
     if (clicking) {
@@ -107,40 +139,17 @@ async function guardContext(context: BrowserContext, scope: ClickScope) {
     });
   });
 
-  const allowed = (url: string): boolean => inScope(url, scope.baseUrl, scope.ignore);
-  const refuse = async (route: Route): Promise<void> => {
-    blocked += 1;
-    // "aborted" leaves the page where it was; other codes commit an error page.
-    await route.abort("aborted");
-  };
-  const onRoute = async (route: Route): Promise<void> => {
-    const request = route.request();
-    if (!["GET", "HEAD"].includes(request.method())) return refuse(route);
-    if (!request.isNavigationRequest()) return route.continue();
-    if (!allowed(request.url())) return refuse(route);
-    // Playwright does not route the hops of a redirect, so walk them here first.
-    const response = await route.fetch({ maxRedirects: 0 });
-    let url = request.url();
-    let hop = { status: response.status(), location: response.headers()["location"] };
-    for (let n = 0; n < 10 && isRedirect(hop.status) && hop.location; n += 1) {
-      url = new URL(hop.location, url).href;
-      if (!allowed(url)) return refuse(route);
-      const next = await context.request.get(url, { maxRedirects: 0 });
-      hop = { status: next.status(), location: next.headers()["location"] };
-    }
-    // Still redirecting: where it ends was never checked.
-    if (isRedirect(hop.status) && hop.location) return refuse(route);
-    if (url === request.url()) return route.fulfill({ response });
-    return route.fulfill({ status: 302, headers: { location: url } });
-  };
-
   return {
     blocked: () => blocked,
     /** Start blocking. False when a frame had opened a channel the guard cannot cover, or did not answer. */
     async start(timeout: number): Promise<boolean> {
       clicking = true;
-      // A request whose page closed under it has nowhere to go: failing to answer it lets nothing out.
-      await context.route("**/*", (route) => onRoute(route).catch(() => route.abort("aborted").catch(() => undefined)));
+      // A second layer over the pages themselves, by the same rule.
+      await context.route("**/*", (route) => {
+        const request = route.request();
+        const answer = refuses(request.method(), request.isNavigationRequest(), request.url()) ? route.abort("aborted") : route.continue();
+        return answer.catch(() => undefined);
+      });
       await context.addInitScript(START_CLICKING);
       const frames = context.pages().flatMap((page) => page.frames());
       const opened = Promise.all(
@@ -215,11 +224,13 @@ export async function openBrowserReader(options: BrowserReaderOptions = {}): Pro
   };
 
   const click = (scope: ClickScope): PageReader["click"] => async (url, clicks) => {
-    // Its own context, so nothing a click stores reaches the next one. A service
-    // worker's requests would pass the guard unseen.
-    const attempt = await browser.newContext({ ...session, serviceWorkers: "block", acceptDownloads: false });
+    // Its own browser, so nothing a click stores reaches the next one, and a request
+    // it left behind dies with the guard still up instead of leaving under the next read.
+    const own = await chromium.launch({ executablePath, args: CLICK_BROWSER_ARGS });
     try {
-      const guard = await guardContext(attempt, scope);
+      // A service worker outlives its page and opens sockets nothing here can see.
+      const attempt = await own.newContext({ ...session, serviceWorkers: "block", acceptDownloads: false });
+      const guard = await guardBrowser(own, attempt, scope);
       try {
         const page = await attempt.newPage();
         await open(page, url);
@@ -236,7 +247,7 @@ export async function openBrowserReader(options: BrowserReaderOptions = {}): Pro
         return { blocked: guard.blocked() };
       }
     } finally {
-      await attempt.close();
+      await own.close();
     }
   };
 

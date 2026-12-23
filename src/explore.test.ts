@@ -618,6 +618,7 @@ const CLICK_APP: Record<string, string> = {
         document.body.append(frame);
         frame.contentWindow.fetch("/api/frame", { method: "POST" }).catch(() => {});
         try { new Worker("/worker.js"); } catch {}
+        try { new frame.contentWindow.Worker("/worker.js"); } catch {}
       };
       leave.onclick = () => { location.href = "/next"; };
       addEventListener("pagehide", () => {
@@ -635,7 +636,6 @@ const CLICK_APP: Record<string, string> = {
     <button type="button" onclick="location.href='/bounce'">Bounce</button>
     <button type="button" onclick="location.href='/hop'">Hop</button>
     <button type="button" onclick="location.href='/away'">Away</button>
-    <button type="button" onclick="location.href='/loop'">Loop</button>
     <button type="button" onclick="location.href='http://localhost:' + location.port + '/elsewhere'">Partner</button>
     <button type="button" onclick="fetch('/clicked?logout')">Log out</button>
     <form action="/clicked"><button name="form">Apply</button></form>
@@ -661,6 +661,33 @@ const CLICK_APP: Record<string, string> = {
   "/linked": `<html><body>Linked</body></html>`,
 };
 
+/** Script for the home of one way to write, run by a click on "Go". `frame` is an iframe the page loaded with. */
+const WAYS_TO_WRITE: Record<string, string> = {
+  // The address change shows the script got past the call, so a browser without fetchLater fails the test.
+  "a deferred fetch": `fetchLater("/api/w", { method: "POST", body: "x" }); history.pushState({}, "", "/done");`,
+  "a deferred fetch on the way out": `fetchLater("/api/w", { method: "POST", body: "x" }); location.href = "/done";`,
+  "a frame's deferred fetch": `frame.fetchLater("/api/w", { method: "POST", body: "x" }); document.querySelector("iframe").remove(); history.pushState({}, "", "/done");`,
+  "a ping clicked while leaving": `addEventListener("pagehide", () => {
+      const a = document.createElement("a"); a.href = "#x"; a.ping = "/api/w"; document.body.append(a); a.click();
+    }); location.href = "/done";`,
+  "a frame's beacon and fetch while leaving": `addEventListener("pagehide", () => {
+      frame.navigator.sendBeacon("/api/w", "x"); frame.fetch("/api/w", { method: "POST", keepalive: true });
+    }); location.href = "/done";`,
+  "a Request, an XHR, a ping and two forms": `fetch(new Request("/api/w", { method: "PUT", keepalive: true })).catch(() => {});
+    const xhr = new XMLHttpRequest(); xhr.open("DELETE", "/api/w"); xhr.send();
+    document.body.insertAdjacentHTML("beforeend", '<a href="#x" ping="/api/w">x</a><form action="/api/w" method="post" target="f1"></form>' +
+      '<form action="/api/w" target="f2"><button formmethod="post"></button></form><iframe name="f1"></iframe><iframe name="f2"></iframe>');
+    document.querySelector("a").click(); document.forms[0].submit(); document.forms[1].requestSubmit(document.forms[1].elements[0]);
+    history.pushState({}, "", "/done");`,
+};
+/** Writes on every tick from the click until the document is gone, so some fall in the gap where the next page commits. */
+const WRITE_ACROSS_COMMIT = `setInterval(() => {
+    navigator.sendBeacon("/api/w", "x"); frame.navigator.sendBeacon("/api/w", "x");
+    fetch("/api/w", { method: "POST", body: "x" }).catch(() => {}); fetch("/api/w", { method: "POST", body: "x", keepalive: true }).catch(() => {});
+  }, 1); location.href = "/done";`;
+const writer = (script: string): string => `<html><body><iframe srcdoc="<p>x</p>"></iframe><button type="button">Go</button><script>
+  document.querySelector("button").onclick = () => { const frame = document.querySelector("iframe").contentWindow; ${script} };</script></body></html>`;
+
 describe.skipIf(!hasBrowser)("clicking in a real browser", () => {
   const seen: string[] = [];
   const sockets = new Set<Duplex>();
@@ -674,13 +701,17 @@ describe.skipIf(!hasBrowser)("clicking in a real browser", () => {
     app = createServer((req, res) => {
       const path = new URL(req.url ?? "/", "http://localhost").pathname;
       seen.push(`${req.method} ${req.url}`);
-      const redirect = { "/bounce": "/logout", "/hop": "/linked", "/loop": "/loop", "/away": `http://localhost:${(app.address() as AddressInfo).port}/elsewhere` }[path];
+      const redirect = { "/bounce": "/logout", "/hop": "/linked", "/away": `http://localhost:${(app.address() as AddressInfo).port}/elsewhere` }[path];
       if (redirect) return void res.writeHead(302, { location: redirect }).end();
       if (path.endsWith(".js")) {
         res.writeHead(200, { "content-type": "text/javascript" });
         const write = `const s = new WebSocket("ws://" + location.host + "/worker-socket"); s.onopen = () => s.send("from a worker"); fetch("/api/worker", { method: "POST" });`;
         return void res.end(path === "/shared.js" ? `onconnect = (e) => { e.ports[0].onmessage = () => { ${write} }; };` : `onmessage = () => { ${write} };`);
       }
+      const way = path === "/across" ? WRITE_ACROSS_COMMIT : WAYS_TO_WRITE[decodeURIComponent(path.slice(1))];
+      if (way) return void res.writeHead(200, { "content-type": "text/html" }).end(writer(way));
+      // Slow enough that the page being left is still writing when this one commits.
+      if (path === "/done") return void setTimeout(() => res.writeHead(200, { "content-type": "text/html" }).end("Done"), 20);
       const body = CLICK_APP[path];
       res.writeHead(body ? 200 : 404, { "content-type": "text/html" });
       res.end(body ?? "<html><title>Not found</title></html>");
@@ -747,6 +778,25 @@ describe.skipIf(!hasBrowser)("clicking in a real browser", () => {
     expect(writes()).toEqual([]);
   }, 60_000);
 
+  it.each(Object.keys(WAYS_TO_WRITE))("lets no write out by %s", async (way) => {
+    seen.length = 0;
+    const result = await reader.click(`${origin}/${encodeURIComponent(way)}`, [button("Go")]);
+    expect(result.page?.url).toBe(`${origin}/done`);
+    expect(writes()).toEqual([]);
+    // Two forms, a ping, an XHR and a fetch: each is counted, once.
+    if (way.startsWith("a Request")) expect(result.blocked).toBe(5);
+  }, 60_000);
+
+  it("lets no write out as the next page commits, over and over", async () => {
+    seen.length = 0;
+    for (let i = 0; i < 12; i += 1) {
+      const result = await reader.click(`${origin}/across`, [button("Go")]);
+      expect(result.page?.url).toBe(`${origin}/done`);
+      expect(result.blocked).toBeGreaterThan(4);
+    }
+    expect(writes()).toEqual([]);
+  }, 120_000);
+
   it("does not follow a click to an ignored route or off the origin, straight or through a redirect", async () => {
     for (const [name, asked] of [["Exit", undefined], ["Bounce", "GET /bounce"], ["Away", "GET /away"], ["Partner", undefined]] as const) {
       seen.length = 0;
@@ -755,8 +805,6 @@ describe.skipIf(!hasBrowser)("clicking in a real browser", () => {
       expect(result.blocked, name).toBe(1);
       expect(seen.filter((l) => l !== "GET /doors" && l !== "GET /favicon.ico"), name).toEqual(asked ? [asked] : []);
     }
-    // A redirect that does not end cannot be checked, so it is not followed either.
-    expect(await reader.click(`${origin}/doors`, [button("Loop")])).toMatchObject({ blocked: 1, page: { url: `${origin}/doors` } });
     // A redirect that stays inside is followed.
     expect((await reader.click(`${origin}/doors`, [button("Hop")])).page?.url).toBe(`${origin}/linked`);
   }, 120_000);
@@ -767,8 +815,8 @@ describe.skipIf(!hasBrowser)("clicking in a real browser", () => {
       expect((await reader.click(`${origin}/doors`, [button(name)])).page, name).toBeUndefined();
     }
     const { clicks } = await crawlSite(reader, { baseUrl: `${origin}/doors`, maxPages: 5, ignore: IGNORE, maxClicks: 20 });
-    // Exit, Bounce, Hop, Away, Loop, Partner, Owned and Off were tried; Log out, Apply and the twins never were.
-    expect((clicks as ClickStats).tried).toBe(8);
+    // Exit, Bounce, Hop, Away, Partner, Owned and Off were tried; Log out, Apply and the twins never were.
+    expect((clicks as ClickStats).tried).toBe(7);
     expect((clicks as ClickStats).skippedMutating).toBe(2);
     expect(seen.filter((l) => l.includes("/clicked"))).toEqual([]);
   }, 180_000);
