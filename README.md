@@ -759,8 +759,15 @@ coverage back onto the `.ts` lines.
   globs after the run, the way the bun runner narrows it.
 - **Paths are globs.** Node expands every test file argument as a glob, so a
   path such as `app/[id]/route.test.ts` is passed as `app/[[]id]/route.test.ts`.
-- **No whole-project baseline.** Node reports only modules a test loaded, so a
-  source file with no test at all is missing from the map rather than at 0%.
+- **Files with no test.** Node reports only modules a test loaded. A whole-project
+  baseline adds the rest of the `coverage_include` globs at 0%, minus `exclude`,
+  test files and `.d.ts` files, so `baseline` names a file with no test and `sweep`
+  can write its first one. Those files are read, never imported.
+- **Percentages count code lines only.** Node also has an entry for every comment,
+  blank line, import and type declaration, and marks many as run once the file
+  loads. Covergen drops them from every node-test report, so an existing repo's
+  figure moves once without any test changing: `src/rates.ts` in
+  `fixtures/node-test-min` went from 33.3% to 25.0%.
 
 ### The Rust runner
 

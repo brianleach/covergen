@@ -1,8 +1,8 @@
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
-import type { RepoConfig } from "../types.js";
+import type { RepoConfig, RunOptions } from "../types.js";
 import type { ExecOptions, ExecResult } from "./exec.js";
 import { atLeast, createNodeTestRunner, literalTestPath, nodeTestSettings, parseNodeVersion } from "./node-test.js";
 
@@ -12,7 +12,7 @@ const LCOV = [
   "TN:\nSF:src/other.ts\nDA:1,0\nend_of_record",
 ].join("\n") + "\n";
 
-type Options = { node?: string; nodeExit?: number; probeExit?: number; writeLcov?: boolean };
+type Options = { node?: string; nodeExit?: number; probeExit?: number; writeLcov?: boolean; lcov?: string };
 
 function fakeExec(opts: Options = {}) {
   const calls: string[][] = [];
@@ -23,7 +23,7 @@ function fakeExec(opts: Options = {}) {
     }
     if (cmd.at(-1) === "--version") return { exitCode: opts.probeExit ?? 0, stdout: "v22.22.2\n", stderr: "", durationMs: 1 };
     const dest = cmd.filter((a) => a.startsWith("--test-reporter-destination=")).map((a) => a.slice(28)).find((d) => d !== "stdout");
-    if (dest && opts.writeLcov !== false) writeFileSync(dest, LCOV);
+    if (dest && opts.writeLcov !== false) writeFileSync(dest, opts.lcov ?? LCOV);
     return { exitCode: 0, stdout: "", stderr: "", durationMs: 2 };
   };
   return { calls, exec };
@@ -120,7 +120,7 @@ describe("node-test preflight", () => {
 });
 
 describe("node-test run", () => {
-  it("passes include and exclude flags on Node 22.5 and newer, and leaves the lcov alone", async () => {
+  it("passes include and exclude flags on Node 22.5 and newer, and drops only lines that hold no code", async () => {
     const { calls, exec } = fakeExec({ node: "v22.5.0" });
     const res = await createNodeTestRunner(exec).run(makeRepo({ exclude: ["src/gen/**"] }), { files: [], coverage: true, timeoutMs: 1000 });
     const args = calls.at(-1)!;
@@ -130,7 +130,8 @@ describe("node-test run", () => {
     expect(args).toContain("--enable-source-maps");
     // No files means the whole suite, which Node expands from the glob.
     expect(args.at(-1)).toBe("**/*.test.ts");
-    expect(readFileSync(res.lcovPath!, "utf8")).toBe(LCOV);
+    // Line 1 of the spec is an import. The two sources are not on disk, so their records stay.
+    expect(readFileSync(res.lcovPath!, "utf8")).toBe(LCOV.replace("SF:src/rates.test.ts\nDA:1,1\n", "SF:src/rates.test.ts\n"));
   });
 
   it("narrows the include to COVERGEN_SOURCE, escaping glob syntax", async () => {
@@ -174,5 +175,71 @@ describe("node-test run", () => {
     const res = await createNodeTestRunner(exec).run(makeRepo(), { files: ["src/rates.test.ts"], coverage: false, timeoutMs: 1000, caseFilter: "adds (a) rate" });
     expect(calls.at(-1)).toEqual(["node", "--import", "tsx", "--test", "--test-name-pattern=adds \\(a\\) rate", "src/rates.test.ts"]);
     expect(res.lcovPath).toBeUndefined();
+  });
+});
+
+describe("node-test lcov lines", () => {
+  const source = (rel: string, text: string): void => {
+    mkdirSync(dirname(join(cwd, rel)), { recursive: true });
+    writeFileSync(join(cwd, rel), text);
+  };
+  const lcovOf = async (repo: RepoConfig, over: Partial<RunOptions> = {}, opts: Options = {}): Promise<string> => {
+    const res = await createNodeTestRunner(fakeExec(opts).exec).run(repo, { files: [], coverage: true, timeoutMs: 1000, ...over });
+    return readFileSync(res.lcovPath!, "utf8");
+  };
+  const files = (lcov: string): string[] => [...lcov.matchAll(/^SF:(.*)$/gm)].map((m) => m[1]!);
+
+  it("keeps code lines and drops the totals that no longer match, on every kind of run", async () => {
+    source("src/rates.ts", "// doc\nimport { a } from \"./a.js\";\n\nexport const b = a;\n");
+    const lcov = "TN:\nSF:src/rates.ts\nFN:4,b\nDA:1,1\nDA:2,1\nDA:3,1\nDA:4,0\nLH:3\nLF:4\nend_of_record\n";
+    const cut = "TN:\nSF:src/rates.ts\nFN:4,b\nDA:4,0\nend_of_record\n";
+    const specRun = { files: ["src/rates.test.ts"], env: { COVERGEN_SOURCE: "src/rates.ts" } };
+    expect(await lcovOf(makeRepo(), {}, { lcov })).toBe(cut);
+    expect(await lcovOf(makeRepo(), specRun, { lcov })).toBe(cut);
+    expect(await lcovOf(makeRepo(), specRun, { lcov, node: "v22.4.1" })).toBe(cut);
+  });
+
+  it("leaves a record as Node wrote it when the source cannot be read", async () => {
+    source("src/there.ts", "// doc\n");
+    const gone = "TN:\nSF:src/gone.ts\nDA:1,1\nLH:1\nLF:1\nend_of_record\n";
+    const there = "TN:\nSF:src/there.ts\nDA:1,1\nLH:1\nLF:1\nend_of_record\n";
+    expect(await lcovOf(makeRepo(), {}, { lcov: there + gone })).toBe(`TN:\nSF:src/there.ts\nend_of_record\n${gone}`);
+  });
+
+  it("adds the files Node did not report at 0%, only on a whole-project run", async () => {
+    source("src/alone.ts", "// doc\nexport const a = 1;\n\nexport const b = 2;\n");
+    source("src/rates.ts", "export const r = 1;\n");
+    expect(await lcovOf(makeRepo())).not.toContain("alone.ts");
+    const whole = await lcovOf(makeRepo(), { wholeProject: true });
+    expect(whole.endsWith("end_of_record\nTN:\nSF:src/alone.ts\nDA:2,0\nDA:4,0\nend_of_record\n")).toBe(true);
+    // A file Node did report is not added again.
+    expect(files(whole)).toEqual(["src/rates.ts", "src/rates.test.ts", "src/other.ts", "src/alone.ts"]);
+  });
+
+  it("does not run an unloaded file", async () => {
+    source("src/alone.ts", 'throw new Error("this module was loaded");\n');
+    expect(await lcovOf(makeRepo(), { wholeProject: true })).toContain("SF:src/alone.ts\nDA:1,0\n");
+  });
+
+  it("adds no excluded, test, declaration or non-script file, and a types-only file with no lines", async () => {
+    for (const rel of ["src/gen/out.ts", "src/alone.test.ts", "src/alone.check.ts", "src/globals.d.ts", "src/globals.d.mts", "src/data.json"]) source(rel, "1;\n");
+    source("src/types.ts", "export interface A {\n  b: string;\n}\n");
+    source("src/view.tsx", "1;\n");
+    // A directory a source glob matches cannot be read, so it gets no record.
+    mkdirSync(join(cwd, "src", "folder.ts"));
+    const repo = makeRepo({
+      sources: ["src/**/*"],
+      exclude: ["src/gen/**"],
+      nodeTest: { command: ["tsx", "--test"], testGlob: "**/*.check.ts" },
+    });
+    const whole = await lcovOf(repo, { wholeProject: true }, { lcov: "" });
+    expect(whole).toBe("TN:\nSF:src/types.ts\nend_of_record\nTN:\nSF:src/view.tsx\nDA:1,0\nend_of_record\n");
+  });
+
+  it("lists unloaded files by coverage_include when it is set", async () => {
+    source("src/alone.ts", "1;\n");
+    source("lib/alone.ts", "1;\n");
+    const repo = makeRepo({ nodeTest: { command: ["tsx", "--test"], testGlob: "**/*.test.ts", coverageInclude: ["lib/**/*.ts"] } });
+    expect(files(await lcovOf(repo, { wholeProject: true }, { lcov: "" }))).toEqual(["lib/alone.ts"]);
   });
 });
