@@ -194,6 +194,89 @@ describe("mutation_not_allowed on a page reached by a click", () => {
     expect(check(spec("/settings", SAVE, lands), ["/settings"])?.line).toBe(5);
     expect(check([OPEN, SAVE, lands].join("\n"), PROFILE)?.line).toBe(2);
   });
+
+  // The profile page is writable and opened first; the spec ends up on the read-only team page.
+  const LANDS = 'await expect(page).toHaveURL("/settings/team");';
+  const leaving: [string, string[]][] = [
+    ["a button", ['await page.getByRole("button", { name: "Open team" }).click();']],
+    ["a tab", ['await page.getByRole("tab", { name: "Team" }).click();']],
+    ["getByText", ['await page.getByText("Team").click();']],
+    ["a CSS locator", ['await page.locator("a").click();']],
+    ["page.click", ['await page.click("text=Team");']],
+    ["a filtered link", ['await page.getByRole("link").filter({ hasText: "Team" }).click();']],
+    ["a scoped link const", ['const team = page.getByRole("navigation").getByRole("link", { name: "Team" });', "await team.click();"]],
+    ["Enter on the keyboard", ['await page.keyboard.press("Enter");']],
+    ["dispatchEvent", ['await page.locator("a").dispatchEvent("click");']],
+    ["a jump menu", ['await page.getByRole("combobox").selectOption("team");']],
+    ["goto of a variable", ["await page.goto(team);"]],
+    ["goBack", ["await page.goBack();"]],
+    ["a computed method", ['await page["goBack"]();']],
+    ["page.evaluate", ["await page.evaluate(leave);"]],
+    ["a helper", ["await openTeam(page);"]],
+    ["a check of an address it cannot read", ["await expect(page).toHaveURL(team);"]],
+    ["a check that it left", ['await expect(page).not.toHaveURL("/settings/profile");']],
+    ["a loop", ["for (const n of [1, 2])"]],
+    ["a do loop", ["do"]],
+    ["a tagged template", ["await leave`now`;"]],
+    ["a helper that is also a predicate", ["const saved = page.waitForResponse(leave);", "await leave(page);"]],
+    ["an optional call", ["await leave?.(page);"]],
+    ["a function that has not run yet", ["async function save() {"]],
+    ["a callback it runs in", ["await page.waitForResponse(async () =>"]],
+  ];
+  for (const [how, lines] of leaving) {
+    it(`refuses a save after the writable page may have been left by ${how}`, () => {
+      expect(check(spec("/settings/profile", ...lines, SAVE, LANDS), PROFILE, "/settings/profile")?.line).toBe(5 + lines.length);
+    });
+  }
+
+  it("refuses a save in a function that is called after the page was left, and one in a second page", () => {
+    const later = spec("/settings/profile", `const save = p => p.${SAVE.slice("await page.".length)}`, 'await page.getByText("Team").click();', "await save(page);", LANDS);
+    expect(check(later, PROFILE, "/settings/profile")?.line).toBe(5);
+    const popup = ['const opened = page.waitForEvent("popup");', 'await page.getByText("Team").click();', "const other = await opened;", 'await page.goto("/settings/profile");', SAVE.replace("page", "other"), LANDS.replace("page", "other")];
+    expect(check(spec("/settings", ...popup), PROFILE, "/settings/profile")?.line).toBe(9);
+  });
+
+  it("refuses a save after an address that does not prove the writable page is open", () => {
+    const lines = (address: string) => check(spec("/settings", address, SAVE, LANDS), PROFILE, "/settings/profile")?.line;
+    expect(lines('await expect(page).toHaveURL("/settings/profile");')).toBeUndefined();
+    expect(lines('await expect.soft(page).toHaveURL("/settings/profile");')).toBe(6);
+    expect(lines('expect(page).toHaveURL("/settings/profile");')).toBe(6);
+    expect(lines('await page.goto("/settings/profile" + rest);')).toBe(6);
+  });
+
+  it("allows filling and checking the writable page before a save that lands on the read-only one", () => {
+    const code = spec(
+      "/settings/profile",
+      'await page.getByRole("textbox", { name: "Display name" }).fill("Sam (demo)");',
+      'await page.getByLabel("Public").check();',
+      'await expect(page.getByRole("heading", { name: "Profile" })).toBeVisible();',
+      'const saved = page.waitForResponse("**/api/profile");',
+      SAVE,
+      "await saved;",
+      LANDS,
+    );
+    expect(check(code, PROFILE, "/settings/profile")).toBeUndefined();
+    const together = `await Promise.all([page.waitForResponse((r) => r.url().includes("/api/profile") && r.ok()), ${SAVE.replace("await ", "").replace(";", "")}]);`;
+    expect(check(spec("/settings/profile", together, LANDS), PROFILE, "/settings/profile")).toBeUndefined();
+  });
+
+  it("counts only the pages a spec has named by the time it saves, its target included", () => {
+    const refused = (...body: string[]) => check(spec("/settings", OPEN, ...body), TEAM_TOO, "/settings/team");
+    const named = LANDS;
+    expect(refused(SAVE)?.line).toBe(6);
+    expect(refused(`// ${named}`, SAVE)?.line).toBe(7);
+    expect(refused('// await page.goto("/settings/team");', SAVE)?.line).toBe(7);
+    expect(refused(`await note('await page.goto("/settings/team");');`, SAVE)?.line).toBe(7);
+    expect(refused(SAVE, 'await page.goto("/settings/team");')?.line).toBe(6);
+    expect(refused(SAVE, named)?.line).toBe(6);
+    expect(refused(named.replace("expect(", "expect.soft("), SAVE)?.line).toBe(7);
+    expect(refused(named, SAVE)).toBeUndefined();
+    expect(refused('await page.goto("/settings/team");', SAVE)).toBeUndefined();
+  });
+
+  it("takes dispatchEvent for a click", () => {
+    expect(check(spec("/settings", OPEN.replace("click()", 'dispatchEvent("click")'), SAVE), [])?.line).toBe(6);
+  });
 });
 
 describe("duplicate_flow", () => {

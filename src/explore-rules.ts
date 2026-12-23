@@ -11,7 +11,7 @@
 import type { Flow, FlowElement } from "./explore.js";
 import { DESTRUCTIVE } from "./explore-html.js";
 import { indexSpecs, maskLiterals, scanSpec, specAddresses, targetKey } from "./explore-specs.js";
-import type { SpecFile } from "./explore-specs.js";
+import type { SpecAddress, SpecFile } from "./explore-specs.js";
 import { countingAssertions, scanSteps } from "./explore-steps.js";
 import type { FlowStatus } from "./types.js";
 
@@ -276,34 +276,74 @@ function targetMatches(t: ActedTarget, e: FlowElement): boolean {
 }
 
 /** An action that can open another page. Enter pressed on a link is a click. */
-const CLICK = /\.\s*(?:click|dblclick|tap|press)\s*\(/;
+const CLICK = /\.\s*(?:click|dblclick|tap|press|dispatchEvent)\s*\(/;
+/** Calls that leave the page where it is. toHaveURL is not one: the spec is checking whether the page moved. */
+const STAYS = /^(?:await|getBy\w+|locator|first|last|nth|filter|fill|clear|check|uncheck|setChecked|setInputFiles|focus|expect|to(?!HaveURL$)[A-Z]\w*|waitForResponse|waitForLoadState|all)$/;
+const SECOND_PAGE = /\.\s*(?:newPage|waitForEvent|pages|on|once)\s*\(/;
+
+/**
+ * True when nothing in the masked text can have opened another page: every call
+ * is one that stays, and no function starts, since its body may run later. The
+ * predicate of a waitForResponse is not such a function: it only reads a response.
+ * Anything not recognized counts as leaving.
+ */
+function staysOnPage(masked: string): boolean {
+  let text = masked;
+  for (const m of masked.matchAll(/\bwaitForResponse\s*\(/g)) {
+    const from = m.index + m[0].length;
+    const to = from + argsAt(masked, from - 1).length;
+    // Unclosed, the action itself is inside it.
+    if (masked[to] === ")") text = text.slice(0, from) + " ".repeat(to - from) + text.slice(to);
+  }
+  if (/=>|\bdo\b|[\w$\])]\s*`/.test(text)) return false;
+  return [...text.matchAll(/([\w$]+|[\])>.])?\s*\(/g)].every((m) => m[1] === undefined || STAYS.test(m[1]));
+}
+
+/**
+ * The addresses that prove where the spec is, in order: awaited, outside comments
+ * and strings, and exact. A soft check does not stop the test, so it proves nothing.
+ */
+function provenAddresses(code: string, masked: string, baseUrl: string): SpecAddress[] {
+  return specAddresses(code, baseUrl)
+    .filter((a) => {
+      const statement = masked.slice(0, a.index).match(/[^;{}]*$/)?.[0] ?? "";
+      const exact = a.via === "arrival" || /^goto\s*\(\s*(["'`])\s*\1\s*[,)]/.test(masked.slice(a.index));
+      return exact && /\bawait\b/.test(statement) && !/\.\s*soft\s*\([^()]*\)\s*$/.test(statement);
+    })
+    .sort((a, b) => a.index - b.index);
+}
 
 /**
  * mutation_not_allowed: acting on a mutating element of a visited route that is
  * not writable, or on a destructive name off a writable flow. A route the spec
  * arrived at counts as visited, except for an action on the writable page the
- * spec last named, with no link clicked since: saving there and landing on a
- * read-only page with a control of the same name writes only to the first. After a
- * click the spec may be on a page it never names, so an element none of its
- * routes has is refused when a read-only route has it as a write.
+ * spec last named, with nothing since that could have left it: saving there and
+ * landing on a read-only page with a control of the same name writes only to the
+ * first. After a click the spec may be on a page it never names, so an element
+ * that no page named before the action has is refused when a read-only route has
+ * it as a write.
  */
 export function mutationViolation(code: string, ctx: Pick<RuleContext, "baseUrl" | "flow" | "flows">): RuleViolation | undefined {
   const masked = maskLiterals(code);
   const addresses = specAddresses(code, ctx.baseUrl);
   const opened = new Set([ctx.flow.route, ...addresses.filter((a) => a.via === "goto").map((a) => a.route)]);
   const visited = new Set([...opened, ...addresses.map((a) => a.route)]);
-  const live = addresses.filter((a) => masked[a.index] !== " ").sort((a, b) => a.index - b.index);
-  const acted = actedTargets(code);
-  const linkClicks = acted.filter((t) => t.role === "link").flatMap((t) => t.uses);
+  const proven = provenAddresses(code, masked, ctx.baseUrl);
   const firstClick = masked.search(CLICK);
   const has = (f: Flow, t: ActedTarget): boolean => f.elements.some((e) => targetMatches(t, e));
   const writes = (f: Flow, t: ActedTarget): boolean => !f.writable && f.elements.some((e) => e.mutating && targetMatches(t, e));
   const onWritablePage = (t: ActedTarget, use: number): boolean => {
-    const page = live.filter((a) => a.index < use).at(-1);
-    if (!page || linkClicks.some((at) => at > page.index && at < use)) return false;
-    return ctx.flows.some((f) => f.route === page.route && f.writable && has(f, t));
+    const page = proven.filter((a) => a.index < use).at(-1);
+    if (!page || SECOND_PAGE.test(masked)) return false;
+    const since = masked.slice(page.index, use).replace(/^\.?\s*\w+\s*\(/, "");
+    return staysOnPage(since) && ctx.flows.some((f) => f.route === page.route && f.writable && has(f, t));
   };
-  for (const t of acted) {
+  const onUnnamedPage = (t: ActedTarget, use: number): boolean => {
+    if (firstClick === -1 || firstClick >= use || masked[use] === " ") return false;
+    const named = new Set(proven.filter((a) => a.index < use).map((a) => a.route));
+    return !ctx.flows.some((f) => named.has(f.route) && has(f, t));
+  };
+  for (const t of actedTargets(code)) {
     const line = lineAt(code, t.index);
     const written = ctx.flows.filter((f) => writes(f, t));
     if (written.some((f) => opened.has(f.route) || (visited.has(f.route) && !t.uses.every((use) => onWritablePage(t, use))))) {
@@ -312,9 +352,8 @@ export function mutationViolation(code: string, ctx: Pick<RuleContext, "baseUrl"
     if (!ctx.flow.writable && DESTRUCTIVE.test(t.name)) {
       return { rule: "mutation_not_allowed", message: "the spec acts on a destructive control and the target flow is not writable", line };
     }
-    const afterClick = firstClick !== -1 && t.uses.some((use) => masked[use] !== " " && firstClick < use);
     const reached = written[0];
-    if (reached && afterClick && !ctx.flows.some((f) => visited.has(f.route) && has(f, t))) {
+    if (reached && t.uses.some((use) => onUnnamedPage(t, use))) {
       const writable = ctx.flows.find((f) => f.writable && has(f, t));
       const advice = writable ? `; if it means the writable ${writable.route}, assert that address with toHaveURL first` : "";
       return { rule: "mutation_not_allowed", message: `the spec acts on a mutating element of ${reached.route}, which it reaches by a click${advice}`, line };
