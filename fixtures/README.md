@@ -4,7 +4,8 @@ One tiny repository per runner covergen claims to support. Each has exactly one
 covered function and one deliberately uncovered one, so a coverage run has a
 known right answer. The seven `audit-*` fixtures are the exception: their point is
 the tests rather than the sources, so `covergen audit` has a known right answer
-too. There is no network access and no install step: every
+too. `node-test-min` also has `src/shipping.ts`, a file with no test at all, which
+Node never reports and the baseline has to list at 0%. There is no network access and no install step: every
 fixture resolves its runner from this checkout's own `node_modules`, which is
 why `covergen.fixtures.yaml` gives each of them `root: ..` and a `cwd` inside
 `fixtures/`.
