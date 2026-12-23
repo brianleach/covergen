@@ -109,7 +109,7 @@ export interface PipelineArgs {
 const emptyTokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 
 /** Bump when the content of a whole-suite baseline changes, to invalidate cached files. */
-const BASELINE_SCHEMA = "v2";
+const BASELINE_SCHEMA = "v3";
 
 /**
  * Identity of one config entry for baseline caching. Two entries can share a
@@ -122,7 +122,7 @@ const BASELINE_SCHEMA = "v2";
  */
 export function baselineEntryKey(repo: RepoConfig): string {
   const cwd = (relative(repo.root, repo.cwd).replaceAll("\\", "/") || ".").replace(/\/+$/, "");
-  const parts = JSON.stringify([cwd, repo.runner, repo.commandPrefix ?? [], repo.sources, repo.exclude ?? []]);
+  const parts = JSON.stringify([cwd, repo.runner, repo.commandPrefix ?? [], repo.sources, repo.exclude ?? [], repo.nodeTest]);
   return createHash("sha256").update(parts).digest("hex").slice(0, 12);
 }
 

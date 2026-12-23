@@ -729,7 +729,7 @@ describe("runPipeline", () => {
     await writeFile(lcovPath, "SF:app/services/foo.rb\nDA:1,1\nend_of_record\n", "utf8");
     h.runnerRun.mockResolvedValue({ ok: true, exitCode: 0, stdout: "", stderr: "", durationMs: 7, lcovPath });
     await run(repo);
-    const cached = join(repo.root, ".covergen", "baseline", `fp1234567890abcd-${baselineEntryKey(repo)}-v2.lcov`);
+    const cached = join(repo.root, ".covergen", "baseline", `fp1234567890abcd-${baselineEntryKey(repo)}-v3.lcov`);
     expect(await readFile(cached, "utf8")).toContain("SF:app/services/foo.rb");
     const runsBefore = h.runnerRun.mock.calls.length;
     await run(repo);
@@ -746,6 +746,9 @@ describe("runPipeline", () => {
     // The runner and the source globs are part of the key too.
     expect(baselineEntryKey(one)).not.toBe(baselineEntryKey({ ...one, runner: "vitest" }));
     expect(baselineEntryKey(one)).not.toBe(baselineEntryKey({ ...one, sources: ["lib/**/*.rb"] }));
+    // So is node_test.coverage_include, which decides what a node-test baseline reports.
+    const nodeTest = { command: ["tsx", "--test"], testGlob: "**/*.test.ts" };
+    expect(baselineEntryKey({ ...one, nodeTest })).not.toBe(baselineEntryKey({ ...one, nodeTest: { ...nodeTest, coverageInclude: ["lib/**"] } }));
     // Same entry, checked out somewhere else: same key.
     expect(baselineEntryKey({ ...one, root: "/elsewhere", cwd: "/elsewhere/packages/one" })).toBe(baselineEntryKey(one));
   });
@@ -1276,7 +1279,7 @@ describe("preflight tiers", () => {
 
     const cacheDir = join(repo.root, config.state_dir, "baseline");
     await mkdir(cacheDir, { recursive: true });
-    await writeFile(join(cacheDir, "abc-def-v2.lcov"), "SF:src/a.ts\nend_of_record\n", "utf8");
+    await writeFile(join(cacheDir, "abc-def-v3.lcov"), "SF:src/a.ts\nend_of_record\n", "utf8");
 
     expect(hasBaselineCache(config, repo)).toBe(true);
     await preflightRepo({ config, repo, runner, log: silentLogger() });

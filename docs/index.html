@@ -285,7 +285,7 @@ th{font:600 .74rem/1.3 var(--mono);text-transform:uppercase;letter-spacing:.06em
       <tr><td><code>vitest</code></td><td>TypeScript, ESM</td><td>works</td><td>Monorepos supported. Component targets need a DOM environment installed</td></tr>
       <tr><td><code>jest</code></td><td>JavaScript, CommonJS</td><td>works</td><td>Proven on plain CommonJS. A repo with a transform pipeline is untried</td></tr>
       <tr><td><code>bun</code></td><td>TypeScript, ESM</td><td>works</td><td>No whole-project baseline: a source file no test loads is missing from the map, not reported at zero</td></tr>
-      <tr><td><code>node-test</code> <span class="tag">main</span></td><td>TypeScript on node:test via tsx</td><td>works</td><td>Needs Node 22. Same baseline gap as bun</td></tr>
+      <tr><td><code>node-test</code> <span class="tag">main</span></td><td>TypeScript on node:test via tsx</td><td>works</td><td>Needs Node 22. Percentages count code lines only: comments, blank lines, imports and types are left out</td></tr>
       <tr><td><code>pytest</code></td><td>Python</td><td>works</td><td>Coverage cannot be narrowed to one file, so a gate run measures the whole package</td></tr>
       <tr><td><code>go</code></td><td>Go</td><td>works</td><td>Statement coverage projected onto lines. Tests are selected by package. The gate runs under <code>-race</code></td></tr>
       <tr><td><code>cargo</code></td><td>Rust</td><td>works</td><td>Tests are selected by crate, and <code>#[cfg(test)]</code> lines are stripped from the lcov to keep the gate honest</td></tr>
