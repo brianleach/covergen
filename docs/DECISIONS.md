@@ -122,6 +122,10 @@ otherwise trimmed to the cluster plus 5 lines of context.
 A file with heavy uncovered surface is only partly attacked in one run; the rest is picked up on
 a later run once the first tests have landed.
 
+Updated 2026-12-23: a group of uncovered lines longer than the limit is now split by function or
+method, and into runs where that is not enough, instead of trimmed, because trimming cut the text
+shown and still asked for the lines past the cut.
+
 ## 9. Stable, semi-stable, volatile prompt blocks
 
 2026-09-02

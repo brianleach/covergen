@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { cutSpans } from "./removal.js";
 import { blockSpanAt, buildSegments, numberLines, pythonLinesRead, uncoveredLines } from "./segments.js";
@@ -141,7 +141,7 @@ describe("buildSegments (ruby)", () => {
       path: "a.rb",
       source: rubySource,
       coverage: coverage("a.rb", { 3: 0, 7: 0 }),
-      maxLines: 4,
+      maxLines: 5,
       maxPerFile: 8,
     });
     expect(merged).toHaveLength(1);
@@ -382,6 +382,102 @@ describe("buildSegments (typescript)", () => {
     expect(segments[0]!.symbol).toBeUndefined();
     expect(segments[0]!.text).toBe("5: value5 = 4;\n6: value6 = 5;\n7: value7 = 6;");
   });
+
+describe("buildSegments on a group longer than maxLines", () => {
+  const segmentsOf = (path: string, source: string, maxLines: number, maxPerFile = Infinity) =>
+    buildSegments({ path, source, coverage: allUncovered(path, source), maxLines, maxPerFile });
+
+  /** Every line of the source at zero, blank ones left out as a coverage tool does. */
+  function allUncovered(path: string, source: string): FileCoverage {
+    const lines = source.split("\n").flatMap((text, i) => (text.trim() === "" ? [] : [[i + 1, 0] as const]));
+    return { path, lines: new Map(lines) };
+  }
+
+  /** `count` statements at one indent. */
+  const body = (indent: string, count: number): string[] => Array.from({ length: count }, (_, i) => `${indent}use(${i});`);
+
+  const pythonSource = Array.from({ length: 9 }, (_, i) => [`def step_${i}(n):`, ...Array.from({ length: 8 }, (_v, j) => `    n = n + ${j}`), "    return n", ""])
+    .flat()
+    .join("\n");
+  const rubyLong = [
+    "class Report",
+    ...Array.from({ length: 9 }, (_, i) => [`  def step_${i}(n)`, ...Array.from({ length: 8 }, (_v, j) => `    n += ${j}`), "    n", "  end", ""]).flat(),
+    "end",
+  ].join("\n");
+  const src = import.meta.dirname;
+  const ownSources = readdirSync(src, { recursive: true, encoding: "utf8" })
+    .filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts"))
+    .map((f): [string, string] => [f, readFileSync(join(src, f), "utf8")]);
+
+  it.each([...ownSources, ["steps.py", pythonSource], ["report.rb", rubyLong]] as [string, string][])(
+    "asks only for lines it shows, within the limit, and for each line once: %s",
+    (path, source) => {
+      const segments = segmentsOf(path, source, 50);
+      for (const s of segments) {
+        expect(s.endLine - s.startLine + 1).toBeLessThanOrEqual(50);
+        expect(s.uncoveredLines.filter((n) => n < s.startLine || n > s.endLine)).toEqual([]);
+      }
+      const asked = segments.flatMap((s) => s.uncoveredLines).sort((a, b) => a - b);
+      expect(asked).toEqual(uncoveredLines(allUncovered(path, source)));
+    },
+  );
+
+  it("gives two short functions that together exceed the limit a segment each", () => {
+    const source = ["function first() {", ...body("  ", 5), "}", "", "function second() {", ...body("  ", 6), "}"].join("\n");
+    const segments = segmentsOf("src/two.ts", source, 10);
+    expect(segments.map((s) => [s.symbol, s.startLine, s.endLine])).toEqual([
+      ["second", 9, 16],
+      ["first", 1, 7],
+    ]);
+  });
+
+  it("leaves the same two functions in one segment when they fit", () => {
+    const source = ["function first() {", ...body("  ", 5), "}", "", "function second() {", ...body("  ", 6), "}"].join("\n");
+    const segments = segmentsOf("src/two.ts", source, 16);
+    expect(segments.map((s) => [s.symbol, s.startLine, s.endLine])).toEqual([[undefined, 1, 16]]);
+  });
+
+  it("splits a class over the limit by method and keeps its other lines in pieces of their own", () => {
+    const source = ["class Cart {", "  add() {", ...body("    ", 6), "  }", "  drop() {", ...body("    ", 5), "  }", "}"].join("\n");
+    const segments = segmentsOf("src/cart.ts", source, 10);
+    expect(segments.map((s) => [s.symbol, s.uncoveredLines])).toEqual([
+      ["add", [2, 3, 4, 5, 6, 7, 8, 9]],
+      ["drop", [10, 11, 12, 13, 14, 15, 16]],
+      ["Cart", [1]],
+      ["Cart", [17]],
+    ]);
+  });
+
+  it("splits a ruby class over the limit by method", () => {
+    const symbols = segmentsOf("report.rb", rubyLong, 50).map((s) => s.symbol);
+    expect(symbols.filter((s) => s?.startsWith("step_"))).toHaveLength(9);
+  });
+
+  it("cuts one function over the limit into runs that carry its name", () => {
+    const source = ["function long() {", ...body("  ", 23), "}"].join("\n");
+    const segments = segmentsOf("src/long.ts", source, 10);
+    expect(segments.map((s) => s.symbol)).toEqual(["long", "long", "long"]);
+    expect(segments.map((s) => [s.uncoveredLines[0], s.uncoveredLines.at(-1)])).toEqual([[1, 10], [11, 20], [21, 25]]);
+  });
+
+  it("finds the function a group starts inside, and asks for nothing in a covered one before it", () => {
+    const source = ["function covered() {", ...body("  ", 3), "}", "function first() {", ...body("  ", 6), "}", "const LIMIT = 3;", "function second() {", ...body("  ", 6), "}"].join("\n");
+    const all = allUncovered("src/tail.ts", source);
+    // `covered` ran, and so did the first two lines of `first`.
+    for (let n = 1; n <= 7; n += 1) all.lines.set(n, 1);
+    const segments = buildSegments({ path: "src/tail.ts", source, coverage: all, maxLines: 10, maxPerFile: 8 });
+    expect(segments.map((s) => [s.symbol, s.uncoveredLines])).toEqual([
+      ["second", [15, 16, 17, 18, 19, 20, 21, 22]],
+      ["first", [8, 9, 10, 11, 12, 13]],
+      [undefined, [14]],
+    ]);
+  });
+
+  it("still ranks the pieces and stops at maxPerFile", () => {
+    const source = Array.from({ length: 4 }, (_, i) => [`function f${i}() {`, ...body("  ", 3 + i), "}"]).flat().join("\n");
+    expect(segmentsOf("src/four.ts", source, 10, 2).map((s) => s.symbol)).toEqual(["f3", "f2"]);
+  });
+});
 
 describe("blockSpanAt (ruby)", () => {
   const path = "spec/lib/fees_spec.rb";

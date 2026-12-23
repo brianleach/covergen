@@ -59,8 +59,13 @@ hands the resulting `lcov.info` to `src/lcov.ts`, which parses it into a `Covera
 **Segments.** `src/segments.ts` collects the target's zero hit lines, clusters them (gaps of up to 3
 covered lines stay inside one cluster), expands each cluster to its enclosing definition where
 detectable, and emits `Segment` values carrying the line range, the exact uncovered line numbers,
-numbered source text and the enclosing symbol. A cluster over `segments.max_lines` falls back to the
-cluster plus 5 lines of context each side.
+numbered source text and the enclosing symbol. A definition over `segments.max_lines` is not shown
+whole: the segment is the cluster plus up to 5 lines of context each side. A cluster over
+`segments.max_lines`, which is what a file nobody tests turns into, is split first: each function or
+class that fits becomes one piece, a longer one is walked inside so a class splits by method, lines
+outside any definition form their own pieces, and anything still too long is cut into runs of at most
+`segments.max_lines`. Python, Go and Rust files only get the last step, because the extractor does not
+read their definitions. A segment never asks for a line it does not show.
 
 **Prompt.** `src/prompt.ts` turns one `Segment` plus the file, the nearest existing spec and the rules
 registry into `PromptBlocks`. `findNearestSpec` decides whether the model writes a complete file or an
