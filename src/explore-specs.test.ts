@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { indexSpecs, scanSpec, targetKey } from "./explore-specs.js";
+import { buildFlows } from "./explore.js";
+import { indexSpecs, maskLiterals, scanSpec, targetKey } from "./explore-specs.js";
 
 const BASE = "https://app.test";
 
@@ -39,6 +40,71 @@ describe("scanSpec", () => {
 
   it("credits nothing for a goto it cannot read", () => {
     expect(scanSpec({ path: "e2e/a.spec.ts", text: "await page.goto(url);" }, BASE).routes).toEqual([]);
+  });
+});
+
+describe("arrivals", () => {
+  const routesOf = (text: string): string[] => scanSpec({ path: "e2e/a.spec.ts", text }, BASE).routes;
+
+  const read: [string, string][] = [
+    ['await expect(page).toHaveURL("/settings/profile");', "/settings/profile"],
+    ["await page.waitForURL('/settings/profile/?tab=1#top', { timeout: 5000 });", "/settings/profile"],
+    ["await expect(page).toHaveURL(`/items/${item.id}/edit`);", "/items/:id/edit"],
+    ['await expect(page).toHaveURL("https://app.test/billing");', "/billing"],
+    ['await expect(page).toHaveURL("/");', "/"],
+    ['await page.waitForURL("**/settings/profile");', "/settings/profile"],
+    ["await expect(page).toHaveURL(/\\/settings\\/profile$/);", "/settings/profile"],
+    ["await expect(page).toHaveURL(/^\\/settings\\/profile$/i, { timeout: 5000 });", "/settings/profile"],
+    ["await page.waitForURL(/\\/settings\\//);", "/settings"],
+    ['await expect(page)\n  // the profile\n  .toHaveURL(\n    /* here */ "/settings/profile",\n  );', "/settings/profile"],
+  ];
+  for (const [text, route] of read) {
+    it(`reads ${text.replaceAll(/\s+/g, " ")}`, () => expect(routesOf(text)).toEqual([route]));
+  }
+
+  const nothing: string[] = [
+    "await expect(page).toHaveURL(/\\/$/);",
+    "await expect(page).toHaveURL(/\\/items\\/\\d+$/);",
+    "await expect(page).toHaveURL(/\\/(settings|billing)$/);",
+    "await expect(page).toHaveURL(/settings/);",
+    'await expect(page).not.toHaveURL("/settings/profile");',
+    'await expect(page)\n  .not\n  .toHaveURL("/settings/profile");',
+    'await expect(page).toHaveURL("https://elsewhere.test/items");',
+    'await expect(page).toHaveURL("https://app.test.elsewhere.test/items");',
+    'await page.waitForURL("**/");',
+    'await page.waitForURL("**/items/*");',
+    'await page.waitForURL("**");',
+    'await expect(page).toHaveURL("");',
+    'await expect(page).toHaveURL("/settings/" + tab);',
+    "await expect(page).toHaveURL(target);",
+    'await page.waitForURL((url) => url.pathname === "/settings");',
+    '// await expect(page).toHaveURL("/settings/profile");',
+    '/* await page.waitForURL("/settings/profile"); */',
+    'await note(\'then .toHaveURL("/settings/profile")\');',
+  ];
+  for (const text of nothing) {
+    it(`gives nothing for ${text.replaceAll(/\s+/g, " ")}`, () => expect(routesOf(text)).toEqual([]));
+  }
+
+  it("is not thrown off by a quote or a slash pair inside a regex", () => {
+    const text = "await page.getByText(/it's/).click(); await page.waitForURL(/\\/items\\//); await expect(page).toHaveURL('/billing');";
+    expect(routesOf(text)).toEqual(["/items", "/billing"]);
+    expect(routesOf("a stray ' quote\nawait page.waitForURL('/items');")).toEqual(["/items"]);
+  });
+
+  it("keeps every offset when it masks literals, and leaves a division alone", () => {
+    const text = 'const half = total / 2; // "a"\nawait go("x\\"y", /[/"]b/, `m\nn`); const q = a / b;';
+    const masked = maskLiterals(text);
+    expect(masked).toBe(`const half = total / 2; ${" ".repeat(6)}\nawait go("    ", /     /, \` \n \`); const q = a / b;`);
+  });
+
+  it("covers a page an existing spec only arrives at", () => {
+    const pages = [{ url: `${BASE}/settings/profile`, title: "Profile", links: [], elements: [{ role: "link", name: "Back", mutating: false }] }];
+    const text = (check: string) =>
+      `await page.goto("/settings");\nawait page.getByRole("link", { name: "Profile" }).click();\n${check}\nawait expect(page.getByRole("link", { name: "Back" })).toBeVisible();`;
+    const flowFor = (check: string) => buildFlows(pages, BASE, indexSpecs([{ path: "e2e/profile.spec.ts", text: text(check) }], BASE), [])[0];
+    expect(flowFor('await expect(page).toHaveURL("/settings/profile");')).toMatchObject({ covered: true, coveredBy: ["e2e/profile.spec.ts"] });
+    expect(flowFor("")).toMatchObject({ covered: false, coveredBy: [] });
   });
 });
 

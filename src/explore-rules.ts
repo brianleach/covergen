@@ -10,7 +10,7 @@
 
 import type { Flow, FlowElement } from "./explore.js";
 import { DESTRUCTIVE } from "./explore-html.js";
-import { indexSpecs, scanSpec, targetKey } from "./explore-specs.js";
+import { indexSpecs, maskLiterals, scanSpec, specAddresses, targetKey } from "./explore-specs.js";
 import type { SpecFile } from "./explore-specs.js";
 import { countingAssertions, scanSteps } from "./explore-steps.js";
 import type { FlowStatus } from "./types.js";
@@ -236,6 +236,8 @@ interface ActedTarget {
   name: string;
   pattern?: RegExp;
   index: number;
+  /** Where it is acted on: `index` itself, or each use of the const it is bound to. */
+  uses: number[];
 }
 
 const BY_ROLE = /\bgetByRole\s*\(\s*(?:"([^"]*)"|'([^']*)')\s*(?:,\s*\{([^}]*)\})?\s*\)/g;
@@ -251,8 +253,9 @@ export function actedTargets(code: string): ActedTarget[] {
     const end = (m.index ?? 0) + m[0].length;
     const direct = new RegExp(`^${ACTION}`).test(code.slice(end));
     const bound = code.slice(0, m.index).match(/\b(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:await\s+)?[\w$.]*$/);
-    const viaVar = bound ? new RegExp(String.raw`\b${bound[1]?.replaceAll("$", "\\$")}${ACTION}`).test(code.slice(end)) : false;
-    if (!direct && !viaVar) continue;
+    const viaVar = bound ? [...code.slice(end).matchAll(new RegExp(String.raw`\b${bound[1]?.replaceAll("$", "\\$")}${ACTION}`, "g"))] : [];
+    const uses = direct ? [m.index] : viaVar.map((u) => end + u.index);
+    if (uses.length === 0) continue;
     let pattern: RegExp | undefined;
     if (name?.[4] !== undefined) {
       try {
@@ -261,7 +264,7 @@ export function actedTargets(code: string): ActedTarget[] {
         pattern = undefined;
       }
     }
-    out.push({ role, name: name ? (name[1] ?? name[2] ?? name[3] ?? name[4] ?? "") : "", ...(pattern ? { pattern } : {}), index: m.index ?? 0 });
+    out.push({ role, name: name ? (name[1] ?? name[2] ?? name[3] ?? name[4] ?? "") : "", ...(pattern ? { pattern } : {}), index: m.index ?? 0, uses });
   }
   return out;
 }
@@ -272,17 +275,49 @@ function targetMatches(t: ActedTarget, e: FlowElement): boolean {
   return targetKey(t.role, t.name) === targetKey(e.role, e.name);
 }
 
-/** mutation_not_allowed: acting on a mutating element of a visited route that is not writable, or on a destructive name off a writable flow. */
+/** An action that can open another page. Enter pressed on a link is a click. */
+const CLICK = /\.\s*(?:click|dblclick|tap|press)\s*\(/;
+
+/**
+ * mutation_not_allowed: acting on a mutating element of a visited route that is
+ * not writable, or on a destructive name off a writable flow. A route the spec
+ * arrived at counts as visited, except for an action on the writable page the
+ * spec last named, with no link clicked since: saving there and landing on a
+ * read-only page with a control of the same name writes only to the first. After a
+ * click the spec may be on a page it never names, so an element none of its
+ * routes has is refused when a read-only route has it as a write.
+ */
 export function mutationViolation(code: string, ctx: Pick<RuleContext, "baseUrl" | "flow" | "flows">): RuleViolation | undefined {
-  const visited = new Set([ctx.flow.route, ...scanSpec({ path: "", text: code }, ctx.baseUrl).routes]);
-  const guarded = ctx.flows.filter((f) => visited.has(f.route) && !f.writable);
-  for (const t of actedTargets(code)) {
+  const masked = maskLiterals(code);
+  const addresses = specAddresses(code, ctx.baseUrl);
+  const opened = new Set([ctx.flow.route, ...addresses.filter((a) => a.via === "goto").map((a) => a.route)]);
+  const visited = new Set([...opened, ...addresses.map((a) => a.route)]);
+  const live = addresses.filter((a) => masked[a.index] !== " ").sort((a, b) => a.index - b.index);
+  const acted = actedTargets(code);
+  const linkClicks = acted.filter((t) => t.role === "link").flatMap((t) => t.uses);
+  const firstClick = masked.search(CLICK);
+  const has = (f: Flow, t: ActedTarget): boolean => f.elements.some((e) => targetMatches(t, e));
+  const writes = (f: Flow, t: ActedTarget): boolean => !f.writable && f.elements.some((e) => e.mutating && targetMatches(t, e));
+  const onWritablePage = (t: ActedTarget, use: number): boolean => {
+    const page = live.filter((a) => a.index < use).at(-1);
+    if (!page || linkClicks.some((at) => at > page.index && at < use)) return false;
+    return ctx.flows.some((f) => f.route === page.route && f.writable && has(f, t));
+  };
+  for (const t of acted) {
     const line = lineAt(code, t.index);
-    if (guarded.some((f) => f.elements.some((e) => e.mutating && targetMatches(t, e)))) {
+    const written = ctx.flows.filter((f) => writes(f, t));
+    if (written.some((f) => opened.has(f.route) || (visited.has(f.route) && !t.uses.every((use) => onWritablePage(t, use))))) {
       return { rule: "mutation_not_allowed", message: "the spec acts on a mutating element of a route outside allow_mutations", line };
     }
     if (!ctx.flow.writable && DESTRUCTIVE.test(t.name)) {
       return { rule: "mutation_not_allowed", message: "the spec acts on a destructive control and the target flow is not writable", line };
+    }
+    const afterClick = firstClick !== -1 && t.uses.some((use) => masked[use] !== " " && firstClick < use);
+    const reached = written[0];
+    if (reached && afterClick && !ctx.flows.some((f) => visited.has(f.route) && has(f, t))) {
+      const writable = ctx.flows.find((f) => f.writable && has(f, t));
+      const advice = writable ? `; if it means the writable ${writable.route}, assert that address with toHaveURL first` : "";
+      return { rule: "mutation_not_allowed", message: `the spec acts on a mutating element of ${reached.route}, which it reaches by a click${advice}`, line };
     }
   }
   return undefined;

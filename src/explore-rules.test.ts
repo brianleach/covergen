@@ -108,11 +108,106 @@ describe("mutation_not_allowed", () => {
   });
 });
 
+describe("mutation_not_allowed on a page reached by a click", () => {
+  const save = { role: "button", name: "Save profile", mutating: true };
+  const site: PageSnapshot[] = [
+    {
+      url: `${BASE}/settings`,
+      title: "Settings",
+      links: [],
+      elements: [
+        { role: "link", name: "Profile", mutating: false },
+        { role: "link", name: "Team", mutating: false },
+      ],
+    },
+    { url: `${BASE}/settings/profile`, title: "Profile", links: [], elements: [save, { role: "link", name: "Back", mutating: false }] },
+    { url: `${BASE}/settings/team`, title: "Team", links: [], elements: [save] },
+  ];
+  const check = (code: string, writable: string[], target = "/settings") => {
+    const map = buildFlows(site, BASE, indexSpecs([], BASE), writable);
+    return mutationViolation(code, { baseUrl: BASE, flow: map.find((f) => f.route === target) as Flow, flows: map });
+  };
+  const OPEN = 'await page.getByRole("link", { name: "Profile" }).click();';
+  const SAVE = 'await page.getByRole("button", { name: "Save profile" }).click();';
+  const ARRIVED = 'await expect(page).toHaveURL("/settings/profile");';
+  const TEAM_TOO = ["/settings/team"];
+  const PROFILE = ["/settings/profile"];
+  const BOTH = [...PROFILE, ...TEAM_TOO];
+
+  for (const arrival of [ARRIVED, 'await page.waitForURL("**/settings/profile");', "await expect(page).toHaveURL(/\\/settings\\/profile$/);"]) {
+    it(`refuses the save after ${arrival}, and allows it on a writable page`, () => {
+      const code = spec("/settings", OPEN, arrival, SAVE);
+      expect(check(code, [])).toEqual({ rule: "mutation_not_allowed", message: "the spec acts on a mutating element of a route outside allow_mutations", line: 7 });
+      expect(check(code, PROFILE)).toBeUndefined();
+    });
+  }
+
+  it("refuses the save of a spec that never says where it went, and names the route", () => {
+    const code = spec("/settings", OPEN, SAVE);
+    expect(check(code, [])).toEqual({
+      rule: "mutation_not_allowed",
+      message: "the spec acts on a mutating element of /settings/profile, which it reaches by a click",
+      line: 6,
+    });
+    expect(check(code, BOTH)).toBeUndefined();
+  });
+
+  it("refuses it when a writable page has the same control too, until the spec asserts that page", () => {
+    const code = spec("/settings", OPEN, SAVE);
+    expect(check(code, TEAM_TOO)?.message).toBe(
+      "the spec acts on a mutating element of /settings/profile, which it reaches by a click; if it means the writable /settings/team, assert that address with toHaveURL first",
+    );
+    const said = spec("/settings", 'await page.getByRole("link", { name: "Team" }).click();', 'await expect(page).toHaveURL("/settings/team");', SAVE);
+    expect(check(said, TEAM_TOO)).toBeUndefined();
+  });
+
+  it("refuses it through a const declared before the click, and after Enter on the link", () => {
+    const early = spec("/settings", 'const save = page.getByRole("button", { name: "Save profile" });', OPEN, "await save.click();");
+    expect(check(early, [])?.line).toBe(5);
+    expect(check(spec("/settings", OPEN.replace("click()", 'press("Enter")'), SAVE), [])?.line).toBe(6);
+  });
+
+  it("needs a click first, and a real one", () => {
+    expect(check(spec("/settings", SAVE), [])).toBeUndefined();
+    expect(check(spec("/settings", SAVE.replace("click", "check")), [])).toBeUndefined();
+    expect(check(spec("/settings", `// ${OPEN}`, SAVE), [])).toBeUndefined();
+    expect(check(spec("/settings", OPEN, `// ${SAVE}`), [])).toBeUndefined();
+  });
+
+  it("never refuses a harmless link on the way", () => {
+    expect(check(spec("/settings", OPEN, 'await page.getByRole("link", { name: "Back" }).click();', 'await page.getByRole("link", { name: "Unknown" }).click();'), [])).toBeUndefined();
+  });
+
+  it("allows a save on the writable page the spec opened, though it lands on a read-only page with the same control", () => {
+    const lands = 'await expect(page).toHaveURL("/settings/team");';
+    expect(check(spec("/settings/profile", SAVE, lands), PROFILE, "/settings/profile")).toBeUndefined();
+    expect(check(spec("/settings/profile", SAVE, lands, 'await page.goto("/settings/profile");', SAVE), PROFILE, "/settings/profile")).toBeUndefined();
+    expect(check(spec("/settings/profile", SAVE, lands, SAVE), PROFILE, "/settings/profile")?.line).toBe(7);
+    const left = 'await page.getByRole("link", { name: "Team" }).click();';
+    expect(check(spec("/settings/profile", left, SAVE, lands), PROFILE, "/settings/profile")?.line).toBe(6);
+    expect(check(spec("/settings", '// page.goto("/settings/profile");', SAVE, lands), PROFILE)?.line).toBe(6);
+    // Two uses of one const: the first on the writable page, the second after landing.
+    const held = 'const save = page.getByRole("button", { name: "Save profile" });';
+    expect(check(spec("/settings/profile", held, "await save.click();", lands), PROFILE, "/settings/profile")).toBeUndefined();
+    expect(check(spec("/settings/profile", held, "await save.click();", lands, "await save.click();"), PROFILE, "/settings/profile")?.line).toBe(5);
+    // The writable page the spec names has no such control, and a spec that names no page before the save.
+    expect(check(spec("/settings", SAVE, lands), ["/settings"])?.line).toBe(5);
+    expect(check([OPEN, SAVE, lands].join("\n"), PROFILE)?.line).toBe(2);
+  });
+});
+
 describe("duplicate_flow", () => {
   const ctx = { baseUrl: BASE, flow: flowAt("/items"), existing: EXISTING, acceptedThisRun: [] as SpecFile[] };
   it("passes a spec that reaches a new route or a new target", () => {
     expect(duplicateViolation(spec("/billing", 'await page.getByRole("link", { name: "Invoices" }).click();'), { ...ctx, flow: flowAt("/billing") })).toBeUndefined();
     expect(duplicateViolation(spec("/items", 'await page.getByRole("link", { name: "Second item" }).click();'), ctx)).toBeUndefined();
+  });
+  it("passes a spec that arrives at an uncovered page, and refuses one that arrives only at covered pages", () => {
+    const arrives = (route: string) => spec("/items", 'await page.getByRole("link", { name: "First item" }).click();', `await expect(page).toHaveURL("${route}");`);
+    expect(duplicateViolation(arrives("/billing"), ctx)).toBeUndefined();
+    expect(duplicateViolation(arrives("/items"), ctx)?.rule).toBe("duplicate_flow");
+    const clicked: SpecFile = { path: "e2e/billing.spec.ts", text: arrives("/billing") };
+    expect(duplicateViolation(arrives("/billing"), { ...ctx, existing: [...EXISTING, clicked] })?.rule).toBe("duplicate_flow");
   });
   it("counts specs accepted earlier in this run", () => {
     const code = spec("/billing", 'await page.getByRole("link", { name: "Invoices" }).click();');
