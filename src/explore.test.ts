@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
+import { chromium } from "playwright-core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { browserAvailable, openBrowserReader } from "./explore-browser.js";
 import { parseSnapshot, staticReader } from "./explore-html.js";
@@ -658,6 +659,7 @@ const CLICK_APP: Record<string, string> = {
   "/service": `<html><body><button type="button">Go</button><script>
       navigator.serviceWorker.register("/service.js");
       document.querySelector("button").onclick = async () => (await navigator.serviceWorker.getRegistration())?.active?.postMessage("write");</script></body></html>`,
+  "/forever": `<html><body><button type="button" onclick="setTimeout(() => { for (;;); }, 100)">Go</button></body></html>`,
   "/linked": `<html><body>Linked</body></html>`,
 };
 
@@ -685,8 +687,26 @@ const WRITE_ACROSS_COMMIT = `setInterval(() => {
     navigator.sendBeacon("/api/w", "x"); frame.navigator.sendBeacon("/api/w", "x");
     fetch("/api/w", { method: "POST", body: "x" }).catch(() => {}); fetch("/api/w", { method: "POST", body: "x", keepalive: true }).catch(() => {});
   }, 1); location.href = "/done";`;
+/** A page whose sandboxed frame writes to a socket, itself or from a worker, once "Go" adds the frame or tells it to. */
+function sandboxPage(way: string, host: string): string {
+  const socket = `const s = new WebSocket("ws://${host}/sandboxed"); s.onopen = () => s.send("from a sandbox");`;
+  const worker = `const w = new Worker(URL.createObjectURL(new Blob([${JSON.stringify(`onmessage = () => { ${socket} };`)}]))); onmessage = () => w.postMessage(1);`;
+  const script = way === "present worker" ? worker : way === "added socket" ? socket : `const s = new WebSocket("ws://${host}/live"); onmessage = () => s.send("from a sandbox");`;
+  const frame = `<iframe sandbox="allow-scripts" srcdoc="${`<script>${script}</script>`.replaceAll("&", "&amp;").replaceAll('"', "&quot;")}"></iframe>`;
+  const act = way === "added socket" ? `document.body.insertAdjacentHTML("beforeend", ${JSON.stringify(frame).replaceAll("</", "<\\/")});` : `frames[0].postMessage(1, "*");`;
+  return `<html><body>${way === "added socket" ? "" : frame}<button type="button">Go</button><script>document.querySelector("button").onclick = () => { ${act} };</script></body></html>`;
+}
 const writer = (script: string): string => `<html><body><iframe srcdoc="<p>x</p>"></iframe><button type="button">Go</button><script>
   document.querySelector("button").onclick = () => { const frame = document.querySelector("iframe").contentWindow; ${script} };</script></body></html>`;
+
+/** The headless shell calls itself HeadlessChrome over the protocol; full Chrome does not, headless or not. */
+async function isFullChrome(): Promise<boolean> {
+  const browser = await chromium.launch({ executablePath: process.env.COVERGEN_BROWSER_PATH?.trim() || undefined });
+  const { product } = await (await browser.newBrowserCDPSession()).send("Browser.getVersion");
+  await browser.close();
+  return !product.startsWith("Headless");
+}
+const fullChrome = hasBrowser && (await isFullChrome());
 
 describe.skipIf(!hasBrowser)("clicking in a real browser", () => {
   const seen: string[] = [];
@@ -707,6 +727,9 @@ describe.skipIf(!hasBrowser)("clicking in a real browser", () => {
         res.writeHead(200, { "content-type": "text/javascript" });
         const write = `const s = new WebSocket("ws://" + location.host + "/worker-socket"); s.onopen = () => s.send("from a worker"); fetch("/api/worker", { method: "POST" });`;
         return void res.end(path === "/shared.js" ? `onconnect = (e) => { e.ports[0].onmessage = () => { ${write} }; };` : `onmessage = () => { ${write} };`);
+      }
+      if (path.startsWith("/sandbox/")) {
+        return void res.writeHead(200, { "content-type": "text/html" }).end(sandboxPage(decodeURIComponent(path.slice(9)), req.headers.host ?? ""));
       }
       const way = path === "/across" ? WRITE_ACROSS_COMMIT : WAYS_TO_WRITE[decodeURIComponent(path.slice(1))];
       if (way) return void res.writeHead(200, { "content-type": "text/html" }).end(writer(way));
@@ -786,6 +809,30 @@ describe.skipIf(!hasBrowser)("clicking in a real browser", () => {
     // Two forms, a ping, an XHR and a fetch: each is counted, once.
     if (way.startsWith("a Request")) expect(result.blocked).toBe(5);
   }, 60_000);
+
+  // Only full Chrome gives a sandboxed frame a process of its own, where its script beat the guard.
+  it.skipIf(!fullChrome)(`holds the sockets and workers of a sandboxed frame${fullChrome ? "" : " (skipped: needs full Chrome, and this is the headless shell; set COVERGEN_BROWSER_PATH to one)"}`, async () => {
+    for (const way of ["added socket", "present socket", "present worker"]) {
+      for (let i = 0; i < 3; i += 1) {
+        seen.length = 0;
+        const result = await reader.click(`${origin}/sandbox/${encodeURIComponent(way)}`, [button("Go")]);
+        expect(result, way).toMatchObject(way === "present worker" ? { unguarded: true, blocked: 0 } : { blocked: 1 });
+        await new Promise((done) => setTimeout(done, 50));
+        expect(seen.filter((line) => line.startsWith("MSG")), way).toEqual([]);
+      }
+    }
+  }, 60_000);
+
+  it("gives up on a click whose script never returns", async () => {
+    const hasty = await openBrowserReader({ timeoutMs: 3_000, scope: { baseUrl: `${origin}/`, ignore: IGNORE } });
+    try {
+      const started = performance.now();
+      expect(await hasty.click?.(`${origin}/forever`, [button("Go")])).toEqual({ blocked: 0 });
+      expect(performance.now() - started).toBeLessThan(15_000);
+    } finally {
+      await hasty.close();
+    }
+  }, 40_000);
 
   it("lets no write out as the next page commits, over and over", async () => {
     seen.length = 0;

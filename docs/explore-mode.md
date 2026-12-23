@@ -104,13 +104,15 @@ click and until that browser is gone:
 Downloads are not saved and `confirm` dialogs are dismissed. The report's blocked
 count covers the requests, sockets and socket messages stopped by the time the
 page was read. One still queued when the browser closes is dropped, not counted.
+A click whose script never returns is given up on after a minute.
 
 **What this cannot promise.** A site that changes data on a GET request can still
 be changed: the guard goes by the method, and a GET a click sends goes out.
 `ignore_patterns` applies to navigations only, so a click's `fetch("/logout")`, a
-prefetch of it or a download link to it still sends that GET. The load before the
-click is not limited either, exactly as when the crawl reads the page. Point it at
-a deployment you can afford to change.
+prefetch or prerender of it, or a download link to it still sends that GET. Loading
+a page is not limited: not before the click, and not when a page a click found is
+opened again by its address to read it. A page that writes when it loads writes
+then. Point it at a deployment you can afford to change.
 
 The report marks each page found this way `click-only`, says which click reached
 it, and says when its address does not open by itself:

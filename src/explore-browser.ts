@@ -21,7 +21,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Browser, BrowserContext, Page, Request } from "playwright-core";
 import { mergeAriaNames, parseAriaSnapshot, parseSnapshot } from "./explore-html.js";
-import { inScope, type Control, type PageReader, type PageSnapshot } from "./explore.js";
+import { inScope, type ClickResult, type Control, type PageReader, type PageSnapshot } from "./explore.js";
 
 /** The base origin, minus the route patterns a click must not open. */
 export interface ClickScope {
@@ -49,12 +49,15 @@ const QUIET_MS = 500;
 /**
  * Chrome's own reports (Reporting API, NEL) are POSTs its network service sends
  * beneath any interceptor, on a click's policy violation for one, so the click
- * browser runs without them. Chromium honors only the last --disable-features, so
- * the ones Playwright turns off that bear on how a page loads are repeated here.
+ * browser runs without them. A sandboxed frame given a process of its own runs its
+ * script before the in-page guard is there, so it stays in its parent's process.
+ * Chromium honors only the last --disable-features, so the ones Playwright turns
+ * off that bear on how a page loads are repeated here.
  */
 const CLICK_BROWSER_ARGS = [
   `--disable-features=${[
     "Reporting",
+    "IsolateSandboxedIframes",
     "AvoidCorsURLLoaderRestartOnRedirect",
     "AvoidUnnecessaryBeforeUnloadCheckSync",
     "DestroyProfileOnBrowserClose",
@@ -231,21 +234,22 @@ export async function openBrowserReader(options: BrowserReaderOptions = {}): Pro
       // A service worker outlives its page and opens sockets nothing here can see.
       const attempt = await own.newContext({ ...session, serviceWorkers: "block", acceptDownloads: false });
       const guard = await guardBrowser(own, attempt, scope);
-      try {
+      const run = async (): Promise<Omit<ClickResult, "blocked">> => {
         const page = await attempt.newPage();
         await open(page, url);
-        if (!(await guard.start(timeout))) return { blocked: guard.blocked(), unguarded: true };
+        if (!(await guard.start(timeout))) return { unguarded: true };
         const quiet = watchQuiet(attempt);
         for (const control of clicks) {
-          if (!(await clickControl(page, control, Math.min(timeout, CLICK_TIMEOUT_MS)))) return { blocked: guard.blocked() };
+          if (!(await clickControl(page, control, Math.min(timeout, CLICK_TIMEOUT_MS)))) return {};
           await quiet();
         }
-        const { page: after } = await snapshotOf(page);
-        return { page: after, blocked: guard.blocked() };
-      } catch {
-        // A click that timed out or closed its page found nothing; the crawl behind it still stands.
-        return { blocked: guard.blocked() };
-      }
+        return { page: (await snapshotOf(page)).page };
+      };
+      // A click that timed out or closed its page found nothing; the crawl behind it still
+      // stands. The deadline is for a script that never returns, which no read of the page
+      // survives; twice the timeout leaves room for a page whose network never idles.
+      const result = await Promise.race([run().catch(() => ({})), sleep(2 * timeout, {}, { ref: false })]);
+      return { ...result, blocked: guard.blocked() };
     } finally {
       await own.close();
     }
