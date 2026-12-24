@@ -25,14 +25,16 @@ import { stateDirFor, type Config } from "./config.js";
 import {
   blockedReason,
   buildFlows,
-  crawl,
+  crawlSite,
   exploreEnv,
   fetchSitemap,
   renderReport,
   sessionFailure,
   sessionMode,
+  type ClickOutcome,
   type Flow,
   type PageReader,
+  type PageSnapshot,
   type SessionMode,
 } from "./explore.js";
 import { openBrowserReader } from "./explore-browser.js";
@@ -66,6 +68,8 @@ export interface ExploreRunArgs {
   maxSpecs: number;
   /** Overrides explore.max_pages for this crawl. */
   maxPages?: number;
+  /** Overrides explore.max_clicks for this crawl. */
+  maxClicks?: number;
   /** Injected in tests; the default is the browser reader with the storage state. */
   reader?: PageReader;
   /** Injected in tests; the default is the configured backend, also used to repair. */
@@ -110,12 +114,42 @@ export function verdictLine(v: FlowVerdict): string {
   return `explore: ${v.route} ${v.status}${v.line ? ` (line ${v.line})` : ""}`;
 }
 
+/**
+ * The crawl both the dry run and the generating run make: the links and seeds,
+ * then the clicks, with the session judged on the first page before a second one
+ * is read, since every one after it would be the login page too.
+ */
+export async function crawlTarget(args: {
+  reader: PageReader;
+  explore: ExploreOptions;
+  baseUrl: string;
+  hasSession: boolean;
+  maxPages: number;
+  maxClicks: number;
+  sitemap: readonly string[];
+}): Promise<{ pages: PageSnapshot[]; clicks: ClickOutcome; session: SessionMode }> {
+  const { explore, baseUrl, hasSession } = args;
+  const crawled = await crawlSite(args.reader, {
+    baseUrl,
+    maxPages: args.maxPages,
+    maxClicks: args.maxClicks,
+    ignore: explore.ignorePatterns,
+    seeds: [...explore.seedRoutes, ...args.sitemap],
+    verify: (first) => {
+      const failure = sessionFailure(first, { baseUrl, loggedIn: explore.loggedIn, hasSession });
+      if (failure) throw new SessionCheckFailed(failure);
+    },
+  });
+  return { ...crawled, session: sessionMode(explore.loggedIn, hasSession) };
+}
+
 export async function runExplore(args: ExploreRunArgs): Promise<ExploreSummary> {
   const { config, repo, log } = args;
   if (!repo.explore) throw new Error(`repo "${repo.name}" has no explore: block in covergen.yaml.`);
   const explore: ExploreOptions = repo.explore;
   const { baseUrl, storageStatePath } = exploreEnv(explore, args.env);
   const maxPages = args.maxPages ?? explore.maxPages;
+  const maxClicks = args.maxClicks ?? explore.maxClicks ?? 0;
   const hasSession = storageStatePath !== undefined;
   const scrub = (text: string): string =>
     scrubEnvValues(text, { [explore.baseUrlEnv]: baseUrl, [explore.storageStateEnv]: storageStatePath });
@@ -123,30 +157,13 @@ export async function runExplore(args: ExploreRunArgs): Promise<ExploreSummary> 
 
   const specFiles = await loadSpecs(repo.cwd, explore.specGlob);
   const sitemap = explore.sitemap ? await fetchSitemap(baseUrl, explore.ignorePatterns) : [];
-  const reader = args.reader ?? (await openBrowserReader({ storageStatePath }));
-  const session = sessionMode(explore.loggedIn, hasSession);
-  let failure: string | undefined;
-  let pages;
-  try {
-    pages = await crawl(reader, {
-      baseUrl,
-      maxPages,
-      ignore: explore.ignorePatterns,
-      seeds: [...explore.seedRoutes, ...sitemap],
-      verify: (first) => {
-        failure = sessionFailure(first, { baseUrl, loggedIn: explore.loggedIn, hasSession });
-        if (failure) throw new Error(failure);
-      },
-    });
-  } catch (err) {
-    if (failure !== undefined) throw new SessionCheckFailed(failure);
-    throw err;
-  } finally {
-    await reader.close();
-  }
+  const reader = args.reader ?? (await openBrowserReader({ storageStatePath, scope: { baseUrl, ignore: explore.ignorePatterns } }));
+  const { pages, clicks, session } = await crawlTarget({ reader, explore, baseUrl, hasSession, maxPages, maxClicks, sitemap }).finally(() =>
+    reader.close(),
+  );
 
   const flows = buildFlows(pages, baseUrl, indexSpecs(specFiles, baseUrl), explore.allowMutations);
-  const report = renderReport(flows, { baseUrl, pages: pages.length, maxPages, session });
+  const report = renderReport(flows, { baseUrl, pages: pages.length, maxPages, session, clicks });
   const targets = flows.filter((f) => blockedReason(f) === "").slice(0, Math.max(0, args.maxSpecs));
 
   const journal = newJournal(repo.name, journalId());

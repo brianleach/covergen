@@ -26,6 +26,17 @@ describe("specPathFromTemplate", () => {
 });
 
 describe("loadConfig", () => {
+  test("explore.max_clicks is off by default and takes a whole number up to 200", () => {
+    const path = join(mkdtempSync(join(tmpdir(), "covergen-")), "covergen.yaml");
+    const maxClicks = (line: string) => {
+      writeFileSync(path, `repos:\n  - name: web\n    root: ../web\n    runner: vitest\n    sources: ["src/**/*.ts"]\n    explore:\n      max_pages: 5\n${line}`);
+      return findRepo(loadConfig(path), "web").explore?.maxClicks;
+    };
+    expect(maxClicks("")).toBe(0);
+    expect(maxClicks("      max_clicks: 200\n")).toBe(200);
+    for (const bad of ["-1", "2.5", "201"]) expect(() => maxClicks(`      max_clicks: ${bad}\n`)).toThrow();
+  });
+
   test("explore gate keys: defaults, spec_dir from spec_glob, and k of at least 2", () => {
     const dir = mkdtempSync(join(tmpdir(), "covergen-"));
     const path = join(dir, "covergen.yaml");
