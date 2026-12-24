@@ -10,8 +10,8 @@
 
 import type { Flow, FlowElement } from "./explore.js";
 import { DESTRUCTIVE } from "./explore-html.js";
-import { indexSpecs, scanSpec, targetKey } from "./explore-specs.js";
-import type { SpecFile } from "./explore-specs.js";
+import { indexSpecs, maskLiterals, scanSpec, specAddresses, targetKey } from "./explore-specs.js";
+import type { SpecAddress, SpecFile } from "./explore-specs.js";
 import { countingAssertions, scanSteps } from "./explore-steps.js";
 import type { FlowStatus } from "./types.js";
 
@@ -236,6 +236,10 @@ interface ActedTarget {
   name: string;
   pattern?: RegExp;
   index: number;
+  /** Where it is acted on: `index` itself, or each use of the const it is bound to. */
+  uses: number[];
+  /** The name the const it is bound to was read from, or empty. */
+  receiver: string;
 }
 
 const BY_ROLE = /\bgetByRole\s*\(\s*(?:"([^"]*)"|'([^']*)')\s*(?:,\s*\{([^}]*)\})?\s*\)/g;
@@ -250,9 +254,10 @@ export function actedTargets(code: string): ActedTarget[] {
     const name = (m[3] ?? "").match(NAME_OPTION);
     const end = (m.index ?? 0) + m[0].length;
     const direct = new RegExp(`^${ACTION}`).test(code.slice(end));
-    const bound = code.slice(0, m.index).match(/\b(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:await\s+)?[\w$.]*$/);
-    const viaVar = bound ? new RegExp(String.raw`\b${bound[1]?.replaceAll("$", "\\$")}${ACTION}`).test(code.slice(end)) : false;
-    if (!direct && !viaVar) continue;
+    const bound = code.slice(0, m.index).match(/\b(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:await\s+)?([\w$.]*?)\.?$/);
+    const viaVar = bound ? [...code.slice(end).matchAll(new RegExp(String.raw`\b${bound[1]?.replaceAll("$", "\\$")}${ACTION}`, "g"))] : [];
+    const uses = direct ? [m.index] : viaVar.map((u) => end + u.index);
+    if (uses.length === 0) continue;
     let pattern: RegExp | undefined;
     if (name?.[4] !== undefined) {
       try {
@@ -261,7 +266,7 @@ export function actedTargets(code: string): ActedTarget[] {
         pattern = undefined;
       }
     }
-    out.push({ role, name: name ? (name[1] ?? name[2] ?? name[3] ?? name[4] ?? "") : "", ...(pattern ? { pattern } : {}), index: m.index ?? 0 });
+    out.push({ role, name: name ? (name[1] ?? name[2] ?? name[3] ?? name[4] ?? "") : "", ...(pattern ? { pattern } : {}), index: m.index ?? 0, uses, receiver: bound?.[2] ?? "" });
   }
   return out;
 }
@@ -272,17 +277,168 @@ function targetMatches(t: ActedTarget, e: FlowElement): boolean {
   return targetKey(t.role, t.name) === targetKey(e.role, e.name);
 }
 
-/** mutation_not_allowed: acting on a mutating element of a visited route that is not writable, or on a destructive name off a writable flow. */
+/** An action that can open another page. Enter pressed on a link is a click. */
+const CLICK = /\.\s*(?:click|dblclick|tap|press|dispatchEvent)\s*\(/;
+
+const GET_BY = String.raw`(?:getBy(?:Role|Text|Label|Placeholder|AltText|Title|TestId)|locator)`;
+const PAGE = String.raw`(?<![\w$.])page`;
+/** `page.getByRole(...)` and what narrows it, reduced to `@`, which stands for a locator. */
+const LOCATOR = new RegExp(String.raw`(?:${PAGE}|@)\s*\.\s*${GET_BY}\s*\([^()]*\)|@\s*\.\s*(?:first|last|nth|filter)\s*\([^()]*\)`, "g");
+/** Whole calls that leave the page where it is. toHaveURL is not one: the spec is checking whether the page moved. */
+const STAYS = new RegExp(
+  [
+    String.raw`(?:${PAGE}|@)\s*\.\s*(?:fill|clear|pressSequentially|check|uncheck|setChecked|setInputFiles|focus|waitForResponse|waitForRequest|waitForSelector|waitForLoadState)\s*\([^()]*\)`,
+    String.raw`(?<![\w$.])expect\s*\([^()]*\)\s*(?:\.\s*not\s*)?\.\s*to(?!HaveURL\b)[A-Z]\w*\s*\([^()]*\)`,
+    String.raw`(?<![\w$.])Promise\s*\.\s*all\s*\([^()]*\)`,
+  ].join("|"),
+  "g",
+);
+
+/** The consts bound to a locator of `page`, directly or through another such const. A name declared twice is left out. */
+function locatorNames(masked: string): Set<string> {
+  const names = new Set<string>();
+  for (const m of masked.matchAll(new RegExp(String.raw`\bconst\s+([\w$]+)\s*=\s*([\w$]+)\s*\.\s*${GET_BY}\s*\(`, "g"))) {
+    const [, name = "", root = ""] = m;
+    const declared = masked.match(new RegExp(String.raw`\b(?:const|let|var)\s+${name.replaceAll("$", "\\$")}(?![\w$])`, "g")) ?? [];
+    if (declared.length === 1 && (root === "page" || names.has(root))) names.add(name);
+  }
+  return names;
+}
+
+/**
+ * The masked text with every call that is known to leave the page where it is
+ * taken out, on `page`, on a locator or on `expect`. Undefined when any other call
+ * is left, or when a function starts here, since its body may run later.
+ */
+function withoutStays(since: string, locators: ReadonlySet<string>): string | undefined {
+  let text = since;
+  // The predicate of a wait only reads a response. An action inside it leaves the wait unclosed, which counts below.
+  for (const m of since.matchAll(/\bwaitFor(?:Response|Request)\s*\(/g)) {
+    const from = m.index + m[0].length;
+    const to = from + argsAt(since, from - 1).length;
+    text = text.slice(0, from) + " ".repeat(to - from) + text.slice(to);
+  }
+  if (/=>|\b(?:do|new)\b|\bpage\s*=(?!=)|[\w$\])]\s*`/.test(text)) return undefined;
+  // Beside the action in one Promise.all, a wait for an address waits for what the action does.
+  text = text.replace(/(?<![\w$.])Promise\s*\.\s*all\s*\(\s*\[([^\]]*)$/, (_, beside: string) => beside.replace(new RegExp(String.raw`${PAGE}\s*\.\s*waitForURL\s*\([^()]*\)`, "g"), ""));
+  text = text.replace(/(?<![\w$.])[\w$]+(?=\s*\.)/g, (name) => (locators.has(name) ? "@" : name));
+  for (let before = ""; before !== text; ) {
+    before = text;
+    text = text.replace(LOCATOR, "@").replace(STAYS, "");
+  }
+  return text.includes("(") ? undefined : text;
+}
+
+/** Where the block holding `index` ends, or the end of the text outside any block. */
+function blockEnd(masked: string, index: number): number {
+  let depth = 0;
+  for (let i = index; i < masked.length; i++) {
+    if (masked[i] === "{") depth += 1;
+    else if (masked[i] === "}" && --depth < 0) return i;
+  }
+  return masked.length;
+}
+
+/** `await page.goto` and the like, up to the name of the call, as the last thing in the text. */
+const AWAITED = /(?:const\s+[\w$]+\s*=\s*)?await\s+(?:page\s*\.\s*|page\s*|expect\s*\(\s*page\s*(?:,[^()]*)?\)\s*)$/;
+/** The rest of the text after a whole statement: a semicolon, a closing brace, or a new line that does not carry it on. */
+const ENDED = /^\s*(?:[;}]|$)|^[^\S\n]*\n\s*(?!(?:in|instanceof|as|satisfies)\b)[\w$"']/;
+
+/**
+ * True when a new statement can start after this text. Without a semicolon the
+ * line has to end in a whole expression, and the parenthesis that ends it must
+ * not be the head of an `if` or a loop, whose body the next line would be.
+ */
+function startsStatement(before: string): boolean {
+  if (/(?:^|[;{}])\s*$/.test(before)) return true;
+  const line = before.trimEnd();
+  if (!before.slice(line.length).includes("\n")) return false;
+  if (!line.endsWith(")")) return /[\w$\]"'`]$/.test(line) && !/(?<![\w$.])(?:else|do|await|return|case|in|of|new|typeof|void|instanceof)$/.test(line);
+  let open = line.length - 1;
+  for (let depth = 0; open >= 0; open--) {
+    if (line[open] === ")") depth += 1;
+    else if (line[open] === "(" && --depth === 0) break;
+  }
+  return !/(?<![\w$.])(?:if|while|with|for(?:\s+await)?)\s*$/.test(line.slice(0, open));
+}
+
+/** An address that settles which page is open, from the end of its statement to the end of the block it is in. */
+interface Settled {
+  route: string;
+  from: number;
+  to: number;
+}
+
+/**
+ * The addresses that settle which page `page` is on, in order: a whole awaited
+ * statement, on `page` itself, whose address fits no other known route. It holds
+ * to the end of its block: past a branch, a try or a helper it may not have run,
+ * and inside a Promise combinator it may have failed unnoticed.
+ */
+function settledAddresses(masked: string, addresses: readonly SpecAddress[], flows: readonly Flow[]): Settled[] {
+  const out: Settled[] = [];
+  for (const a of addresses) {
+    if (a.fits && flows.some((f) => f.route !== a.route && (a.fits?.test(f.route) || a.fits?.test(f.url)))) continue;
+    const before = masked.slice(0, a.index);
+    const statement = before.search(AWAITED);
+    if (statement === -1 || !startsStatement(before.slice(0, statement))) continue;
+    // A goto of an expression that only starts with a literal.
+    if (a.via === "goto" && !/^goto\s*\(\s*(["'`])\s*\1\s*[,)]/.test(masked.slice(a.index))) continue;
+    const args = masked.indexOf("(", a.index);
+    const from = args + argsAt(masked, args).length + 2;
+    if (!ENDED.test(masked.slice(from))) continue;
+    out.push({ route: a.route, from, to: blockEnd(masked, from) });
+  }
+  return out.sort((a, b) => a.from - b.from);
+}
+
+/**
+ * mutation_not_allowed: acting on a mutating element of a visited route that is
+ * not writable, or on a destructive name off a writable flow. A route the spec
+ * arrived at counts as visited, except for an action on the writable page the
+ * spec last settled on, with only calls since that stay there: saving there and
+ * landing on a read-only page with a control of the same name writes only to the
+ * first. After a click the spec may be on a page it never names, so an element
+ * that no page named before the action has is refused when a read-only route has
+ * it as a write.
+ */
 export function mutationViolation(code: string, ctx: Pick<RuleContext, "baseUrl" | "flow" | "flows">): RuleViolation | undefined {
-  const visited = new Set([ctx.flow.route, ...scanSpec({ path: "", text: code }, ctx.baseUrl).routes]);
-  const guarded = ctx.flows.filter((f) => visited.has(f.route) && !f.writable);
+  const masked = maskLiterals(code);
+  const addresses = specAddresses(code, ctx.baseUrl);
+  const opened = new Set([ctx.flow.route, ...addresses.filter((a) => a.via === "goto").map((a) => a.route)]);
+  const visited = new Set([...opened, ...addresses.map((a) => a.route)]);
+  const settled = settledAddresses(masked, addresses, ctx.flows);
+  const locators = locatorNames(masked);
+  const firstClick = masked.search(CLICK);
+  const has = (f: Flow, t: ActedTarget): boolean => f.elements.some((e) => targetMatches(t, e));
+  const writes = (f: Flow, t: ActedTarget): boolean => !f.writable && f.elements.some((e) => e.mutating && targetMatches(t, e));
+  const onWritablePage = (t: ActedTarget, use: number): boolean => {
+    const page = settled.filter((a) => a.from <= use && use < a.to).at(-1);
+    const rest = page && withoutStays(masked.slice(page.from, use), locators);
+    if (!page || rest === undefined) return false;
+    // The action has to be on `page` too: another page may be open beside it.
+    const own = use === t.index ? /(?:(?<![\w$.])page|@)\s*\.\s*$/.test(rest) : t.receiver === "page" || locators.has(t.receiver);
+    return own && ctx.flows.some((f) => f.route === page.route && f.writable && has(f, t));
+  };
+  const onUnnamedPage = (t: ActedTarget, use: number): boolean => {
+    if (firstClick === -1 || firstClick >= use || masked[use] === " ") return false;
+    const named = new Set(settled.filter((a) => a.from <= use && use < a.to).map((a) => a.route));
+    return !ctx.flows.some((f) => named.has(f.route) && has(f, t));
+  };
   for (const t of actedTargets(code)) {
     const line = lineAt(code, t.index);
-    if (guarded.some((f) => f.elements.some((e) => e.mutating && targetMatches(t, e)))) {
+    const written = ctx.flows.filter((f) => writes(f, t));
+    if (written.some((f) => opened.has(f.route) || (visited.has(f.route) && !t.uses.every((use) => onWritablePage(t, use))))) {
       return { rule: "mutation_not_allowed", message: "the spec acts on a mutating element of a route outside allow_mutations", line };
     }
     if (!ctx.flow.writable && DESTRUCTIVE.test(t.name)) {
       return { rule: "mutation_not_allowed", message: "the spec acts on a destructive control and the target flow is not writable", line };
+    }
+    const reached = written[0];
+    if (reached && t.uses.some((use) => onUnnamedPage(t, use))) {
+      const writable = ctx.flows.find((f) => f.writable && has(f, t));
+      const advice = writable ? `; if it means the writable ${writable.route}, assert that address with toHaveURL first` : "";
+      return { rule: "mutation_not_allowed", message: `the spec acts on a mutating element of ${reached.route}, which it reaches by a click${advice}`, line };
     }
   }
   return undefined;

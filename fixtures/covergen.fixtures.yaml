@@ -76,6 +76,14 @@ repos:
     runner: node-test
     sources: ["src/**/*.ts"]
     # tsx resolves from this checkout's node_modules, so the default command works.
+  # Two source files with no test, driven by scripts/untested-demo.ts against a
+  # temp copy: each gets its first spec from a canned reply.
+  - name: untested-node
+    root: ..
+    cwd: fixtures/untested-node
+    runner: node-test
+    sources: ["src/**/*.ts"]
+    sweep: false
   # The audit fixtures. Unlike the others, these ship deliberately bad tests:
   # one case of every shape `covergen audit` has a verdict for.
   - name: audit-vitest

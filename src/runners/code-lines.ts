@@ -203,6 +203,74 @@ function blankTypes(text: string): string {
   return out + text.slice(at);
 }
 
+/** One function in an lcov record: the `FN` line and name, and its `FNDA` count. */
+export interface LcovFunction {
+  line: number;
+  name: string;
+  calls: number;
+}
+
+/**
+ * Something other than a function head on the line before its first paren: the block
+ * after `if (list.some((x) => x)) {` runs although the arrow in it was never called.
+ */
+const NOT_A_HEAD = /\?|\b(?:case|class|for|if|switch|while)\b/;
+/** From a `)` to the brace that opens the body on the same line: an optional return type, an optional arrow. */
+const TO_BODY = /[^\S\n]*(?::[^\S\n]*[\p{L}_$"'[][\p{L}\p{N}_$"'<>[\],.|& \t]*?)?(?:[^\S\n]*=>)?[^\S\n]*\{/uy;
+
+/** Index of the bracket that closes the one at `open`, or -1. */
+function closing(text: string, open: number, pair: "()" | "{}"): number {
+  let depth = 0;
+  for (let i = open; i < text.length; i += 1) {
+    if (text[i] === pair[0]) depth += 1;
+    else if (text[i] === pair[1] && (depth -= 1) === 0) return i;
+  }
+  return -1;
+}
+
+/**
+ * The 1-based lines inside the bodies of the functions nobody called. From Node 25
+ * on, a class makes Node report the functions above it as run once the file loads,
+ * while their call count stays 0, and the call count is the one that is right.
+ *
+ * A line listed here by mistake hides real coverage, so a body that cannot be placed
+ * for certain, or that something else says did run, adds nothing.
+ */
+export function uncalledLines(source: string, functions: readonly LcovFunction[]): Set<number> {
+  const out = new Set<number>();
+  const text = blankLiterals(source);
+  if (text === undefined) return out;
+  const starts = [0];
+  for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) starts.push(i + 1);
+  /** The 1-based line `index` is on, 0 for an index of -1. */
+  const lineOf = (index: number): number => starts.findLastIndex((start) => start <= index) + 1;
+  const called = functions.filter((fn) => fn.calls > 0);
+
+  for (const fn of functions) {
+    // Node names class initializers `<...>` and can give them the wrong line.
+    if (fn.name.startsWith("<")) continue;
+    const start = starts[fn.line - 1];
+    if (start === undefined) continue;
+    const paren = text.indexOf("(", start);
+    if (lineOf(paren) !== fn.line || NOT_A_HEAD.test(text.slice(start, paren))) continue;
+    const parenEnd = closing(text, paren, "()");
+    if (parenEnd === -1) continue;
+    TO_BODY.lastIndex = parenEnd + 1;
+    if (!TO_BODY.test(text)) continue;
+    const brace = TO_BODY.lastIndex - 1;
+    const braceEnd = closing(text, brace, "{}");
+    // 0 when the brace never closes, which leaves no line to list.
+    const last = lineOf(braceEnd);
+    // This function, another on its line, or one inside it.
+    if (called.some((other) => other.line >= fn.line && other.line <= last)) continue;
+    // Code after the closing brace is not the function's.
+    const after = text.slice(braceEnd + 1, starts[last] ?? text.length);
+    const end = /[^\s()[\]{},;]/.test(after) ? last - 1 : last;
+    for (let line = lineOf(brace) + 1; line <= end; line += 1) out.add(line);
+  }
+  return out;
+}
+
 /**
  * The 1-based numbers of the lines that hold code. Left out: blank lines, comments,
  * lines of brackets, commas and semicolons, imports, export lists and re-exports,

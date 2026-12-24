@@ -3,7 +3,7 @@ import { glob } from "node:fs/promises";
 import { resolve } from "node:path";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
-import { codeLines } from "./code-lines.js";
+import { codeLines, uncalledLines } from "./code-lines.js";
 
 /** The source lines `codeLines` keeps, trimmed, so a case reads without counting. */
 function kept(source: string): string[] {
@@ -155,3 +155,74 @@ function parsedCodeLines(name: string, text: string): Set<number> {
   visit(file);
   return out;
 }
+
+describe("uncalledLines", () => {
+  /** The lines listed for `source`. A function is `line name calls`. */
+  const lines = (source: string, ...functions: string[]): number[] =>
+    [...uncalledLines(source, functions.map((fn) => {
+      const [line, name, calls] = fn.split(" ");
+      return { line: Number(line), name: name!, calls: Number(calls) };
+    }))];
+
+  it("lists from the line after the opening brace to the closing one, for uncalled functions only", () => {
+    const source = "function a(x) {\n  if (x) {\n    b();\n  }\n}\nfunction b() {\n  c();\n}\n";
+    expect(lines(source, "1 a 0", "6 b 0")).toEqual([2, 3, 4, 5, 7, 8]);
+    expect(lines(source, "1 a 0", "6 b 2")).toEqual([2, 3, 4, 5]);
+    expect(lines(source, "1 a 1", "6 b 1")).toEqual([]);
+  });
+
+  it.each([
+    "function f() {", "export async function* f<T>(a: T): AsyncGenerator<T, void> {", "const f = async (a) => {",
+    'const f = (a: string): "x" | Y[] => {', "  get size(): number {", "function f(a = ')') {", "function f(a = (1 + 2)){",
+  ])("finds the body of %s", (head) => {
+    expect(lines(`${head}\n  "}";\n}\n`, "1 f 0")).toEqual([2, 3]);
+  });
+
+  it("finds the body after parameters over several lines", () => {
+    expect(lines("function f(\n  a,\n  b,\n) {\n  a();\n}\n", "1 f 0")).toEqual([5, 6]);
+  });
+
+  // The braces after these are not the uncalled function's body, or may not be.
+  it.each([
+    "const f = (a) => run(a);", "list.map((a) => a);", "list.forEach((a) => {", "const f = a => {", "run(1, function () {",
+    "const x = pick((a) => a) + {", "const f = wrap((a) => a), g = {", "function f(a): { b: 1 } {",
+    "if (list.some((a) => a)) {", "} else if (list.some((a) => a)) {", "for (const x of list.filter((a) => a)) {",
+    "while (list.some((a) => a)) {", "switch (list.find((a) => a)) {", "class A extends mix((a) => a) {",
+    "case pick((a) => a): {", "case pick((a) => a): try {", "const x = b ? pick((a) => a) : C {", "pick((a) => a)",
+  ])("lists nothing after %s", (head) => {
+    expect(lines(`${head}\n{\n  ran();\n}\n}\n`, "1 f 0")).toEqual([]);
+  });
+
+  it("lists nothing when another function starting on the same line was called", () => {
+    const source = "const f = (cb = () => 1) => {\n  cb();\n};\n";
+    expect(lines(source, "1 f 1", "1 cb 0")).toEqual([]);
+    expect(lines(source, "1 f 0", "1 cb 0")).toEqual([2, 3]);
+  });
+
+  it("lists nothing when a function that was called starts inside the body", () => {
+    const source = "function f() {\n  return () => {\n    run();\n  };\n}\n";
+    expect(lines(source, "1 f 0", "2 g 1")).toEqual([]);
+    expect(lines(source, "1 f 0", "2 g 0")).toEqual([2, 3, 4, 5]);
+    // On the closing line too, which is the last one listed.
+    expect(lines("function f() {\n  a();\n} const g = () => 1;\n", "1 f 0", "3 g 1")).toEqual([]);
+  });
+
+  it("lists nothing for a class initializer, which can carry another function's line", () => {
+    const source = "function f() {\n  a();\n}\n";
+    expect(lines(source, "1 <static_initializer> 0")).toEqual([]);
+    expect(lines(source, "1 <instance_members_initializer> 0")).toEqual([]);
+  });
+
+  it("leaves out a closing line with other code after the brace", () => {
+    expect(lines("on({ f() {\n  a();\n}, g: b() });\n", "1 f 0")).toEqual([]);
+    expect(lines("const f = () => {\n  a();\n}; b();\n", "1 f 0")).toEqual([2]);
+    expect(lines("const f = () => {\n  a(); }; // b();\n", "1 f 0")).toEqual([2]);
+  });
+
+  it("lists nothing when the text cannot be followed or the line is not there", () => {
+    expect(lines("function f() {\n  a();\n}\nconst t = `open;\n", "1 f 0")).toEqual([]);
+    expect(lines("function f() {\n  a();\n", "1 f 0")).toEqual([]);
+    expect(lines("{\n  a();\n}\nfunction f(\n", "4 f 0")).toEqual([]);
+    expect(lines("const f = 1;\nfunction g() {\n  a();\n}\n", "1 f 0", "9 h 0")).toEqual([]);
+  });
+});

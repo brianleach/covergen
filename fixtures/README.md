@@ -5,7 +5,8 @@ covered function and one deliberately uncovered one, so a coverage run has a
 known right answer. The seven `audit-*` fixtures are the exception: their point is
 the tests rather than the sources, so `covergen audit` has a known right answer
 too. `node-test-min` also has `src/shipping.ts`, a file with no test at all, which
-Node never reports and the baseline has to list at 0%. There is no network access and no install step: every
+Node never reports and the baseline has to list at 0%, and `untested-node` has two
+such files. There is no network access and no install step: every
 fixture resolves its runner from this checkout's own `node_modules`, which is
 why `covergen.fixtures.yaml` gives each of them `root: ..` and a `cwd` inside
 `fixtures/`.
@@ -24,6 +25,7 @@ toolchain is not installed is skipped rather than failed.
 | `pytest-min` | pytest | `pytest` and `pytest-cov` importable by the interpreter in its `pytest.command` |
 | `go-min` | go | `go` on PATH (1.22 or newer), which brings `gofmt` with it |
 | `node-test-min` | node-test | Node 22 or newer; `tsx` from this repo |
+| `untested-node` | node-test | Node 22 or newer, `tsx` from this repo, and `git` on PATH. Two source files with no test: `src/shipping.ts`, and `src/ledger.ts`, whose class makes Node 25 and 26 report the function above it as run. `replies/` holds one spec for each. Driven by `npm run demo:untested` and `src/untested-demo.test.ts` against a committed temp copy, never in place |
 | `audit-vitest` | vitest | `@vitest/coverage-v8` from this repo. Deliberately bad tests: one case of every shape `covergen audit` has a verdict for |
 | `audit-go` | go | `go` on PATH. One `TestXxx` that calls the code and asserts nothing |
 | `audit-bun` | bun | `bun` on PATH. One `bun:test` spec with a kept case, a weak case with coverage of its own and a redundant one, so `covergen audit` judges bun cases one by one and `audit --fix` can plan a rewrite and a removal. `replies/` holds the canned rewrite `npm run demo:audit-cases` replays for the weak case |
