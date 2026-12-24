@@ -21,17 +21,20 @@ interface Note {
 const esc = (s: string): string =>
   s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 
+/** The control whose script also reports the click, with a POST and a beacon. */
+export type Writer = "Account" | "Activity";
+
 /**
  * The Account menu, built when its button is clicked, and the activity page its
  * one item opens. Built then rather than hidden in the page, since the HTML
  * parser lists hidden items and would add a target to every page.
  */
-const accountScript = (activityWrites: boolean): string => `
+const REPORT = `fetch("/seen", { method: "POST", body: "{}" }).catch(() => {}); navigator.sendBeacon("/seen", "seen");`;
+const accountScript = (writer: Writer | undefined): string => `
   const account = document.querySelector("header button");
   const activity = () => {
     history.pushState({}, "", "/activity?range=week");
-    ${activityWrites ? `fetch("/activity/seen", { method: "POST", body: "{}" }).catch(() => {});
-    navigator.sendBeacon("/activity/seen", "seen");` : ""}
+    ${writer === "Activity" ? REPORT : ""}
     document.title = "Activity";
     document.querySelector("[role=menu]").remove();
     document.querySelector("main").innerHTML = '<h1>Activity</h1><button type="button" aria-pressed="false">Edits only</button>' +
@@ -44,15 +47,16 @@ const accountScript = (activityWrites: boolean): string => `
     });
   };
   account.addEventListener("click", () => {
+    ${writer === "Account" ? REPORT : ""}
     if (document.querySelector("[role=menu]")) return;
     account.insertAdjacentHTML("afterend", '<div role="menu"><button type="button" role="menuitem">Activity</button></div>');
     document.querySelector("[role=menuitem]").addEventListener("click", activity);
   });
 `;
 
-function page(title: string, body: string, account = true, activityWrites = false): string {
+function render(title: string, body: string, account: boolean, writer?: Writer): string {
   const header = account ? `<header><button type="button" aria-haspopup="menu">Account</button></header>` : "";
-  const script = account ? `<script>${accountScript(activityWrites)}</script>` : "";
+  const script = account ? `<script>${accountScript(writer)}</script>` : "";
   return `<!doctype html><html><head><title>${esc(title)}</title></head><body>${header}<main>${body}</main>${script}</body></html>`;
 }
 
@@ -62,10 +66,10 @@ async function form(req: IncomingMessage): Promise<URLSearchParams> {
   return new URLSearchParams(raw);
 }
 
-/** `activityWrites`: the Activity menu item also reports the visit, with a POST and a beacon. */
-export async function startApp(opts: { activityWrites?: boolean } = {}): Promise<{ url: string; writes: string[]; close: () => Promise<void> }> {
+export async function startApp(opts: { writer?: Writer } = {}): Promise<{ url: string; writes: string[]; close: () => Promise<void> }> {
   /** Every request that was not a GET or a HEAD, method and path. */
   const writes: string[] = [];
+  const page = (title: string, body: string, account = true): string => render(title, body, account, opts.writer);
   const notes: Note[] = [
     { id: 1, title: "Groceries", body: "Milk, bread, apples.", archived: false },
     { id: 2, title: "Reading list", body: "Two novels and a field guide.", archived: false },
@@ -99,7 +103,7 @@ export async function startApp(opts: { activityWrites?: boolean } = {}): Promise
 
     if (path === "/") {
       const nav = `<nav><a href="/notes">Notes</a> <a href="/notes/new">New note</a> <a href="/settings">Settings</a> <a href="/logout">Log out</a></nav>`;
-      return send(200, page("Home", `<h1>Home</h1>${nav}`, true, opts.activityWrites));
+      return send(200, page("Home", `<h1>Home</h1>${nav}`));
     }
     if (path === "/notes" && req.method === "POST") {
       const data = await form(req);

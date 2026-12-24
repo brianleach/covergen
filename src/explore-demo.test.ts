@@ -9,6 +9,7 @@ import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { EXPECTED, gateTrail, missingVerdicts, runDemo } from "../scripts/explore-demo.js";
+import type { Writer } from "../fixtures/explore-app/app.js";
 import { browserAvailable } from "./explore-browser.js";
 import { runCommand } from "./runners/exec.js";
 
@@ -32,7 +33,7 @@ describe.skipIf(!hasBrowser)(`the explore demo${hasBrowser ? "" : ` (skipped: ${
       expect(run.calls.filter((c) => c.route === "/activity").map((c) => c.round)).toEqual([1, 2]);
       const repair = run.calls.find((c) => c.route === "/activity" && c.round === 2)?.message;
       expect(repair).toContain('The cause is page.goto("/activity")');
-      expect(repair).toContain('page.goto("/"), click button "Account", then click menuitem "Activity", then expect the page to have a URL matching /\\/activity\\/?(?:[?#]|$)/i');
+      expect(repair).toContain('page.goto("/"), click button "Account", then click menuitem "Activity", then expect the page to have a URL matching /^https?:\\/\\/[^/?#]+\\/activity\\/?(?:[?#]|$)/i');
       expect(run.body).toContain('click-only, via `button "Account", then menuitem "Activity" on /`');
       expect(run.body).toContain("| `e2e/covergen/activity.spec.ts` | `/activity` | 3 of 3 | `click` on line 9 |");
       expect(run.crawlWrites).toEqual([]);
@@ -63,22 +64,42 @@ describe.skipIf(!hasBrowser)(`the explore demo${hasBrowser ? "" : ` (skipped: ${
     expect((await routes()).filter((r) => !off.includes(r))).toEqual(["/activity"]);
   }, 120_000);
 
-  it("sends no write the crawl blocked, unless the route is in allow_mutations", async () => {
-    const seen = (writes: readonly string[]): number => writes.filter((w) => w === "POST /activity/seen").length;
-    // Only / and /activity are left to target, so the gate runs few specs.
-    const ignorePatterns = ["/logout", "/notes", "/notes/**", "/settings", "/settings/**", "/archive"];
-    const run = (allowMutations: string[]) =>
-      runDemo(async (r) => ({ ...r, verdict: r.summary.verdicts.find((v) => v.route === "/activity")?.status }), { activityWrites: true, explore: { ignorePatterns, allowMutations } });
+  // Only / and /activity are left to target, so the gate runs few specs.
+  const ignorePatterns = ["/logout", "/notes", "/notes/**", "/settings", "/settings/**", "/archive"];
+  const writing = (writer: Writer, allowMutations: string[]) =>
+    runDemo(
+      async ({ summary, crawlWrites, writes }) => ({
+        report: summary.report,
+        verdicts: Object.fromEntries(summary.verdicts.map((v) => [v.route, v.status])),
+        crawlWrites,
+        writes,
+      }),
+      { writer, explore: { ignorePatterns, allowMutations } },
+    );
 
-    const readOnly = await run([]);
-    expect(readOnly.summary.verdicts.map((v) => v.route)).toEqual(["/"]);
-    expect(readOnly.summary.report).toMatch(/\/activity .*click-only, the clicks that reach it sent requests the crawl blocked, not in explore\.allow_mutations\n/);
+  it("does not follow clicks the crawl saw write, unless the page is in allow_mutations", async () => {
+    const readOnly = await writing("Activity", []);
+    expect(readOnly.verdicts).toEqual({ "/": "action_removable" });
+    expect(readOnly.report).toMatch(/\/activity .*click-only, the clicks that reach it sent requests the crawl blocked, not in explore\.allow_mutations\n/);
     expect(readOnly.writes).toEqual([]);
 
     // The same click, allowed: nothing leaves during the crawl, and the gate's runs then send it.
-    const allowed = await run(["/activity"]);
-    expect(allowed.verdict).toBe("accepted");
+    const allowed = await writing("Activity", ["/activity"]);
+    expect(allowed.verdicts["/activity"]).toBe("accepted");
     expect(allowed.crawlWrites).toEqual([]);
-    expect(seen(allowed.writes)).toBeGreaterThan(0);
+    expect(allowed.writes).toContain("POST /seen");
+  }, 300_000);
+
+  it("does not press a control the crawl saw write on a page any link reaches, unless that page is writable", async () => {
+    const readOnly = await writing("Account", []);
+    expect(readOnly.report).toContain('button "Account": a click sent 2 requests the crawl blocked, so it counts as a write on /, /activity\n');
+    // The canned spec for / presses Account, so it is refused before it runs.
+    expect(readOnly.verdicts).toEqual({ "/": "mutation_not_allowed" });
+    expect(readOnly.writes).toEqual([]);
+
+    const home = await writing("Account", ["/"]);
+    expect(home.verdicts).toEqual({ "/": "action_removable" });
+    expect(home.crawlWrites).toEqual([]);
+    expect(home.writes).toContain("POST /seen");
   }, 300_000);
 });

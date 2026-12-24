@@ -41,7 +41,7 @@ written in the call:
 | `toHaveURL("/reports")`, `toHaveURL("/reports?tab=1")` | `/reports` |
 | ``toHaveURL(`/items/${id}`)`` | `/items/:id` |
 | `toHaveURL(/\/reports$/)`, a regex that is only a path | `/reports` |
-| `toHaveURL(/\/reports\/?(?:[?#]\|$)/i)`, the form the prompt gives, which allows a query and any case | `/reports` |
+| `toHaveURL(/^https?:\/\/[^/?#]+\/reports\/?(?:[?#]\|$)/i)`, the form the prompt gives, which fits that page only, with any query and in any case | `/reports` |
 | `waitForURL("**/reports")` | `/reports` |
 | `.not.toHaveURL(...)`, a check in a comment, a variable, an address off the base origin | nothing |
 | `toHaveURL(/\/$/)`, a regex or a glob with a wildcard inside | nothing |
@@ -93,13 +93,21 @@ it. On every other route the mutating elements are reported and excluded from th
 targets, so a generation pass would exercise the page without pressing Delete.
 
 A control counts as writing when it sits in a form, when its name reads
-destructive, or when only the accessibility tree lists it. That is all covergen can
-tell from the page. A generated spec runs in the target's own Playwright with
-nothing guarding the network, so a harmless-looking control whose script sends a
-POST does send it, on each of the gate's runs and on every run of the kept spec.
-The one case the crawl has seen for itself it acts on: a page is not targeted when
-the clicks that reach it made the click guard (below) stop anything, unless the
-page's route is in `allow_mutations`. The report says so beside the flow.
+destructive, when only the accessibility tree lists it, or when the crawl clicked it
+and the click guard (below) stopped something. The last counts on every page with a
+control of that role and name, except one where the crawl clicked it and nothing was
+sent. A page is also not targeted when the clicks that reach it sent something,
+unless the page's route is in `allow_mutations`; allowing it allows those clicks. The
+report says so for each control and each page. A page that sends requests of its own
+while the crawl clicks looks the same, and is held back too.
+
+The rest covergen cannot tell. A generated spec runs in the target's own Playwright
+with nothing guarding the network, so a harmless-looking control whose script sends a
+POST does send it, on each of the gate's runs and on every run of the kept spec, when
+the crawl did not see it: with `max_clicks` at 0, when the crawl did not get to that
+control, or when the request leaves late. The crawl stops watching a click once no
+request has started or ended for about half a second, so a write behind a longer
+timer goes unseen and its page or control can still be targeted.
 
 ### Clicking, when you ask for it
 

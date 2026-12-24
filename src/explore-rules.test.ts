@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { buildFlows } from "./explore.js";
-import type { Flow, PageSnapshot } from "./explore.js";
+import { buildFlows, wayIn } from "./explore.js";
+import type { Flow, FlowElement, PageSnapshot } from "./explore.js";
 import { arrivalViolation, credentialViolation, duplicateViolation, exploreRules, mutationViolation, offSiteViolation } from "./explore-rules.js";
 import { indexSpecs, scanSpec } from "./explore-specs.js";
 import type { SpecFile } from "./explore-specs.js";
@@ -466,9 +466,22 @@ describe("arriving at a page only clicks found", () => {
 
   it("refuses a spec that only opened the menu, through the no_assertion rule", () => {
     const rule = exploreRules.find((r) => r.id === "no_assertion");
-    expect(rule?.test?.(spec("/items", menu, seen), ctx)).toEqual({ rule: "no_assertion", message: "the spec never opens /log or checks that it arrived there", line: 1 });
+    expect(rule?.test?.(spec("/items", menu, seen), ctx)).toEqual({ rule: "no_assertion", message: "the spec never opens /log or checks for an address that is only that page", line: 1 });
     // The same spec for a flow a link reached is judged as it was.
     expect(rule?.test?.(spec("/items", menu, seen), { ...ctx, flow: { ...flow, via: undefined } })).toBeUndefined();
+  });
+
+  it("takes the prompt's own pattern beside pages that end the same way or share an :id", () => {
+    const elements = [{ role: "button", name: "Edits", mutating: false }];
+    const at = (path: string, clicked = false): PageSnapshot => ({ url: `${BASE}${path}`, title: "", links: [], elements, ...(clicked ? { via } : {}) });
+    for (const [path, ...siblings] of [["/log", "/admin/log", "/team/log"], ["/items/7", "/items/new", "/items/archive2"]] as const) {
+      const all = buildFlows([at(path, true), ...siblings.map((s) => at(s))], BASE, indexSpecs([], BASE), []);
+      const target = all.find((f) => f.via) as Flow;
+      const pattern = wayIn({ ...target, via }).match(/URL matching (\/.*\/i) before/)?.[1];
+      const code = spec("/items", menu, `await expect(page).toHaveURL(${pattern});`, 'await page.getByRole("button", { name: "Edits" }).click();', 'await expect(page.getByText("Opened")).toBeHidden();');
+      const rule = exploreRules.find((r) => r.id === "no_assertion");
+      expect(rule?.test?.(code, { ...ctx, flow: target, flows: all })).toBeUndefined();
+    }
   });
 
   it("takes an address check or a goto on the page, not one in a comment or one that fits another page", () => {
@@ -477,5 +490,35 @@ describe("arriving at a page only clicks found", () => {
     expect(reaches(spec("/log", seen))).toBe(true);
     expect(reaches(spec("/items", menu, '// await page.goto("/log");', seen))).toBe(false);
     expect(reaches(spec("/items", menu, "await expect(page).toHaveURL(/\\/log/);"))).toBe(false);
+  });
+});
+
+describe("a control the crawl saw write", () => {
+  const menu = { role: "button", name: "Menu" };
+  const via = { from: "/", clicks: [menu], direct: false, blocked: 2 };
+  const at = (elements: FlowElement[], allow: string[]) => {
+    const list = buildFlows(
+      [
+        { url: `${BASE}/`, title: "", links: [], elements },
+        { url: `${BASE}/log`, title: "", links: [], elements: [{ role: "button", name: "Edits", mutating: false }], via },
+      ],
+      BASE,
+      indexSpecs([], BASE),
+      allow,
+    );
+    const press = (route: string, name = '"Menu"') =>
+      mutationViolation(spec("/", `await page.getByRole("button", { name: ${name} }).click();`), { baseUrl: BASE, flow: list.find((f) => f.route === route) as Flow, flows: list })?.rule;
+    return press;
+  };
+  const sent = { ...menu, mutating: true, sent: 2 };
+
+  it("is refused on a read-only page, and allowed as the way in to a page that is allowed", () => {
+    expect(at([sent], [])("/")).toBe("mutation_not_allowed");
+    expect(at([sent], [])("/log")).toBe("mutation_not_allowed");
+    expect(at([sent], ["/log"])("/log")).toBeUndefined();
+    // Only that control by its name, only for that flow, and only when all that is known is what the click sent.
+    expect(at([sent], ["/log"])("/")).toBe("mutation_not_allowed");
+    expect(at([sent], ["/log"])("/log", "/Menu/")).toBe("mutation_not_allowed");
+    expect(at([{ ...menu, mutating: true }], ["/log"])("/log")).toBe("mutation_not_allowed");
   });
 });

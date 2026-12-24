@@ -397,7 +397,7 @@ describe("exploreRepairMessage", () => {
   });
 
   describe("on a page only a click opens", () => {
-    const PATH = 'Start with page.goto("/"), click tab "Billing", then expect the page to have a URL matching /\\/billing\\/?(?:[?#]|$)/i before anything else.';
+    const PATH = 'Start with page.goto("/"), click tab "Billing", then expect the page to have a URL matching /^https?:\\/\\/[^/?#]+\\/billing\\/?(?:[?#]|$)/i before anything else.';
     const CAUSE = 'The cause is page.goto("/billing")';
     const via = (direct: boolean) => ({ ...flowAt("/billing"), via: { from: "/", clicks: [{ role: "tab", name: "Billing" }], direct, blocked: 0 } });
     const clicked = spec("/", 'await page.getByRole("tab", { name: "Billing" }).click();');
@@ -415,7 +415,7 @@ describe("exploreRepairMessage", () => {
     });
 
     it("says a spec that never got there was refused for that, with the way in", () => {
-      const error = "the spec never opens /billing or checks that it arrived there";
+      const error = "the spec never opens /billing or checks for an address that is only that page";
       const text = msg("no_assertion", { error, line: 1 }, clicked, via(false));
       expect(text).toContain(error);
       expect(text).toContain(PATH);

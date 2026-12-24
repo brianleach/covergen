@@ -17,7 +17,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import pino from "pino";
-import { startApp, SESSION_COOKIE, SESSION_VALUE } from "../fixtures/explore-app/app.js";
+import { startApp, SESSION_COOKIE, SESSION_VALUE, type Writer } from "../fixtures/explore-app/app.js";
 import { replayGenerator, type ReplayCall } from "../fixtures/explore-app/replay.js";
 import { findRepo, loadConfig } from "../src/config.js";
 import { runExplore, verdictLine, type ExploreSummary, type FlowVerdict } from "../src/explore-run.js";
@@ -76,8 +76,8 @@ export function gateTrail(logs: readonly string[], route: string): string[] {
 export interface DemoOptions {
   maxClicks?: number;
   maxSpecs?: number;
-  /** Make the click that reaches /activity send writes too. */
-  activityWrites?: boolean;
+  /** A control whose click sends writes too. */
+  writer?: Writer;
   /** Changes to the fixture's explore: block. */
   explore?: Partial<ExploreOptions>;
 }
@@ -88,7 +88,7 @@ export async function runDemo<T>(inspect: (run: DemoRun) => Promise<T>, opts: De
   const fixture = findRepo(config, "explore-app");
   const root = await mkdtemp(join(tmpdir(), "covergen-explore-demo-"));
   const copy = join(root, "explore-app");
-  const app = await startApp({ activityWrites: opts.activityWrites });
+  const app = await startApp({ writer: opts.writer });
   try {
     await cp(join(CHECKOUT, "fixtures", "explore-app"), copy, { recursive: true });
     // The copy resolves @playwright/test from this checkout, as every fixture does.

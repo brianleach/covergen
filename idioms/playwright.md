@@ -32,7 +32,7 @@ exactly.
 ```typescript
 await page.goto("/");
 await page.getByRole("tab", { name: "Reports", exact: true }).click();
-await expect(page).toHaveURL(/\/reports\/?(?:[?#]|$)/i);
+await expect(page).toHaveURL(/^https?:\/\/[^/?#]+\/reports\/?(?:[?#]|$)/i);
 ```
 
 ## Waiting and assertions

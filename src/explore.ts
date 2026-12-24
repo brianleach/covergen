@@ -21,6 +21,11 @@ export interface FlowElement {
   name: string;
   /** True when using it writes: a control inside a form, or a destructive name. */
   mutating: boolean;
+  /**
+   * Requests the click guard stopped when the crawl clicked this control, here or,
+   * when it was not clicked here, on another page. It makes the control `mutating`.
+   */
+  sent?: number;
 }
 
 /** A control addressed by role and exact name, which is how a click finds it again. */
@@ -251,6 +256,33 @@ interface Attempt {
   last: Control;
 }
 
+/** What clicking one control on one page made the guard stop, 0 included. */
+interface Clicked {
+  page: PageSnapshot;
+  control: Control;
+  sent: number;
+}
+
+/**
+ * The pages with every control the crawl saw write marked as one. A control of the
+ * same role and name on a page where it was not clicked is taken to do the same,
+ * as a header button does. One the page only shows after a click joins its elements.
+ */
+function markWriters(pages: readonly PageSnapshot[], clicked: readonly Clicked[]): PageSnapshot[] {
+  const writers = clicked.filter((c) => c.sent > 0);
+  return pages.map((page) => {
+    const here = clicked.filter((c) => c.page === page);
+    const sentBy = (e: Control): number => {
+      const own = here.filter((c) => controlKey(c.control) === controlKey(e));
+      return Math.max(0, ...(own.length > 0 ? own : writers.filter((c) => controlKey(c.control) === controlKey(e))).map((c) => c.sent));
+    };
+    const listed = new Set(page.elements.map(controlKey));
+    const revealed = here.filter((c) => c.sent > 0 && !listed.has(controlKey(c.control))).map((c) => ({ ...c.control, mutating: true }));
+    const elements = [...page.elements, ...revealed].map((e) => (sentBy(e) > 0 ? { ...e, mutating: true, sent: sentBy(e) } : e));
+    return { ...page, elements };
+  });
+}
+
 /**
  * The link crawl, then, with `maxClicks` above 0, a bounded pass over the
  * harmless controls of the pages it found, for the routes a client-side router
@@ -270,6 +302,7 @@ export async function crawlSite(
   const stats: ClickStats = { tried: 0, found: 0, blocked: 0, skippedMutating: 0, unguarded: 0 };
   const skipped = new Set<string>();
   const tried = new Set<string>();
+  const clicked: Clicked[] = [];
   let pending: Attempt[] = [];
   const add = (controls: Control[], at: Omit<Attempt, "last">): void => {
     if (at.clicks.length >= MAX_CLICKS_TO_A_PAGE) return;
@@ -297,6 +330,7 @@ export async function crawlSite(
     const clicks = [...next.clicks, next.last];
     const result = await reader.click(next.url, clicks);
     stats.blocked += result.blocked;
+    clicked.push({ page: pages[next.page] as PageSnapshot, control: next.last, sent: result.blocked });
     if (result.unguarded) {
       stats.unguarded += 1;
       pending = pending.filter((a) => a.url !== next.url);
@@ -327,7 +361,7 @@ export async function crawlSite(
     await drain();
     addFrom(index + 1);
   }
-  return { pages, clicks: { ...stats, skippedMutating: skipped.size } };
+  return { pages: markWriters(pages, clicked), clicks: { ...stats, skippedMutating: skipped.size } };
 }
 
 /**
@@ -475,14 +509,21 @@ function addressOf(route: string, url: string): string {
   return pathname.toLowerCase() === route ? pathname : route;
 }
 
-/**
- * A pattern for toHaveURL that fits the route however the site spells it: in any
- * case, with a trailing slash, a query or a hash, and with any id for `:id`.
- */
+/** The parts of the address pattern a prompt gives, which the spec scanner reads back as the route. */
+export const PATTERN = {
+  /** The origin, so the path is read from its start and never inside a query. */
+  start: String.raw`^https?:\/\/[^/?#]+`,
+  /** What normalizeRoute collapses to `:id`, and nothing else, so `/items/new` is not an item. */
+  id: String.raw`(?:\d+|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|(?=[a-z]*\d)[0-9a-z]{16,})`,
+  /** A trailing slash, then a query, a hash or the end. */
+  end: String.raw`\/?(?:[?#]|$)`,
+};
+
+/** A pattern for toHaveURL that fits this route and no other, in any case and with any query. */
 function addressPattern(route: string): string {
   const segment = (s: string): string =>
-    s === ":id" ? "[^/?#]+" : encodeURI(s).replaceAll("?", "%3F").replaceAll("#", "%23").replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return `/\\/${route.split("/").filter(Boolean).map(segment).join("\\/")}\\/?(?:[?#]|$)/i`;
+    s === ":id" ? PATTERN.id : encodeURI(s).replaceAll("?", "%3F").replaceAll("#", "%23").replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return `/${PATTERN.start}\\/${route.split("/").filter(Boolean).map(segment).join("\\/")}${PATTERN.end}/i`;
 }
 
 /** The steps a spec takes to reach a page by clicking, for the prompt and the repair message. */
@@ -511,6 +552,16 @@ function clickLines(flows: readonly Flow[], clicks: ClickOutcome): string[] {
     if (!via) return [];
     return [`${route}: ${clickWords(via)}${via.direct ? "" : ", cannot be opened directly"}`];
   });
+  const writers = new Map<string, { sent: number; routes: string[] }>();
+  for (const { route, elements } of flows) {
+    for (const { role, name, sent } of elements) {
+      if (sent === undefined) continue;
+      const key = `${role} "${name}"`;
+      const seen = writers.get(key);
+      writers.set(key, { sent: Math.max(sent, seen?.sent ?? 0), routes: [...new Set([...(seen?.routes ?? []), route])] });
+    }
+  }
+  for (const [control, { sent, routes }] of writers) lines.push(`${control}: a click sent ${plural(sent, "request")} the crawl blocked, so it counts as a write on ${routes.join(", ")}`);
   const unguarded = clicks.unguarded > 0 ? `, ${plural(clicks.unguarded, "page")} not clicked because the guard could not cover it` : "";
   lines.push(
     `clicks: ${clicks.tried} tried, ${plural(clicks.found, "page")} found, ${plural(clicks.blocked, "request")} blocked, ${plural(clicks.skippedMutating, "control")} skipped as mutating${unguarded}`,

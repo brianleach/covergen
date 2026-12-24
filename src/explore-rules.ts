@@ -411,7 +411,11 @@ export function mutationViolation(code: string, ctx: Pick<RuleContext, "baseUrl"
   const locators = locatorNames(masked);
   const firstClick = masked.search(CLICK);
   const has = (f: Flow, t: ActedTarget): boolean => f.elements.some((e) => targetMatches(t, e));
-  const writes = (f: Flow, t: ActedTarget): boolean => !f.writable && f.elements.some((e) => e.mutating && targetMatches(t, e));
+  // Allowing a click-only page allows the clicks that lead to it, whatever the crawl saw them send.
+  const wayIn = (t: ActedTarget): boolean =>
+    ctx.flow.writable && !t.pattern && (ctx.flow.via?.clicks ?? []).some((c) => targetKey(c.role, c.name) === targetKey(t.role, t.name));
+  const writes = (f: Flow, t: ActedTarget): boolean =>
+    !f.writable && f.elements.some((e) => e.mutating && targetMatches(t, e) && !(e.sent !== undefined && wayIn(t)));
   const onWritablePage = (t: ActedTarget, use: number): boolean => {
     const page = settled.filter((a) => a.from <= use && use < a.to).at(-1);
     const rest = page && withoutStays(masked.slice(page.from, use), locators);
@@ -493,5 +497,5 @@ export function arrivalViolation(code: string, { flow, flows, baseUrl }: Pick<Ru
       !flows.some((f) => f.route !== flow.route && (a.fits?.test(f.route) || a.fits?.test(f.url))),
   );
   if (reached) return undefined;
-  return { rule: "no_assertion", message: `the spec never opens ${flow.route} or checks that it arrived there`, line: 1 };
+  return { rule: "no_assertion", message: `the spec never opens ${flow.route} or checks for an address that is only that page`, line: 1 };
 }

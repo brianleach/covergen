@@ -454,6 +454,30 @@ describe("the click pass", () => {
     expect(reason([], quiet.pages)).toBe("");
   });
 
+  it("counts a control whose click sent something as a write, on the page and wherever it was not clicked", async () => {
+    const app: Record<string, AppPage> = {
+      "/": { controls: ["Account", "Menu"], on: { Menu: ["Share"] }, links: ["/a", "/b"] },
+      "/a": { controls: ["Account"] },
+      "/b": { controls: ["Account", "Filter"] },
+    };
+    const inner = clickingReader(app, []);
+    // Account writes on / and not on /a; Share, shown by Menu, writes too.
+    const sends = (url: string, clicks: readonly { name: string }[]): number => {
+      const last = clicks.at(-1)?.name;
+      return (last === "Account" && url.endsWith("test/")) || last === "Share" ? 2 : 0;
+    };
+    const reader: PageReader = { ...inner, click: async (url, clicks) => ({ ...(await inner.click!(url, clicks)), blocked: sends(url, clicks) }) };
+    // Five clicks: Account, Menu, Filter and Share once each, then Account again on /a. /b keeps its own untried.
+    const { pages, clicks } = await crawlSite(reader, { ...site, maxClicks: 5 });
+    const flows = buildFlows(pages, site.baseUrl, indexSpecs([], site.baseUrl), ["/b"]);
+    const targets = Object.fromEntries(flows.map((f) => [f.route, f.targets.map((e) => e.name)]));
+    expect(targets).toEqual({ "/": ["Menu"], "/a": ["Account"], "/b": ["Account", "Filter"] });
+    expect(flows.find((f) => f.route === "/b")?.elements.find((e) => e.name === "Account")).toMatchObject({ mutating: true, sent: 2 });
+    expect(flows.find((f) => f.route === "/")?.elements.find((e) => e.name === "Share")).toMatchObject({ mutating: true, sent: 2 });
+    const report = renderReport(flows, { baseUrl: site.baseUrl, pages: 3, maxPages: 20, clicks });
+    expect(report).toContain('\nbutton "Account": a click sent 2 requests the crawl blocked, so it counts as a write on /, /b\n');
+  });
+
   it("starts a click path in the case the address has", async () => {
     const { pages } = await run({ "/": { links: ["/Boards"] }, "/Boards": { controls: ["Reports"], on: { Reports: "/reports" } } }, { maxClicks: 3 });
     expect(via(pages, "/reports")?.from).toBe("/Boards");

@@ -146,7 +146,7 @@ describe("flow prompt blocks", () => {
       const lines = volatile("/reports", { from: "/", clicks: [TAB], direct: false, blocked: 0 }).split("\n");
       expect(lines.slice(0, 3)).toEqual([
         "Target flow: /reports.",
-        'No link leads here and it cannot be opened by its address. Start with page.goto("/"), click tab "Reports", then expect the page to have a URL matching /\\/reports\\/?(?:[?#]|$)/i before anything else.',
+        'No link leads here and it cannot be opened by its address. Start with page.goto("/"), click tab "Reports", then expect the page to have a URL matching /^https?:\\/\\/[^/?#]+\\/reports\\/?(?:[?#]|$)/i before anything else.',
         MAIN,
       ]);
       expect(volatile("/reports", undefined)).toBe(
@@ -167,7 +167,7 @@ describe("flow prompt blocks", () => {
     it("name two clicks in order", () => {
       const clicks = [{ role: "button", name: "Menu" }, { role: "menuitem", name: "Exports" }];
       expect(volatile("/exports", { from: "/", clicks, direct: false, blocked: 0 })).toContain(
-        'Start with page.goto("/"), click button "Menu", then click menuitem "Exports", then expect the page to have a URL matching /\\/exports\\/?(?:[?#]|$)/i before anything else.\n',
+        'Start with page.goto("/"), click button "Menu", then click menuitem "Exports", then expect the page to have a URL matching /^https?:\\/\\/[^/?#]+\\/exports\\/?(?:[?#]|$)/i before anything else.\n',
       );
     });
 
@@ -192,7 +192,7 @@ describe("flow prompt blocks", () => {
     it("expect an address that fits however the site spells it, and that the scanner reads back as the route", () => {
       const cases = [
         ["/reports", "/reports", "/reports?range=week", "/Reports/", "/reports#top"],
-        ["/items/7/log", "/items/7/log", "/items/8/log?x=1"],
+        ["/items/7/log", "/items/7/log", "/items/8/log?x=1", "/items/0b9f6a3e-1c2d-4e5f-8a9b-0c1d2e3f4a5b/log", "/items/ABCDEFGHIJKLMNO7/log"],
         ["/v1.2/a+b", "/v1.2/a+b", "/v1.2/a+b?x"],
         ["/caf%C3%A9 (old)", "/caf%C3%A9%20(old)"],
       ] as const;
@@ -201,7 +201,8 @@ describe("flow prompt blocks", () => {
         const source = text.match(/URL matching \/(.*)\/i before/)?.[1] ?? "";
         const pattern = new RegExp(source, "i");
         for (const land of lands) expect(`${base}${land}`).toMatch(pattern);
-        expect(`${base}${lands[0]}-old`).not.toMatch(pattern);
+        for (const other of [`${lands[0]}-old`, `/admin${lands[0]}`, `/other?next=${lands[0]}`]) expect(`${base}${other}`).not.toMatch(pattern);
+        expect(`${base}/items/new/log`).not.toMatch(pattern);
         expect(specAddresses(`await expect(page).toHaveURL(/${source}/i);`, base).map((a) => a.route)).toEqual([normalizeRoute(path, base)]);
       }
     });
