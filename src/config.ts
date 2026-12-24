@@ -18,6 +18,9 @@ import type { ExploreOptions, GeneratorBackend, RepoConfig, RunnerName } from ".
 const runnerNames = ["rspec", "vitest", "bun", "jest", "pytest", "go", "cargo", "node-test"] as const;
 const generatorBackends = ["api", "claude-code", "openai-compatible"] as const;
 
+/** The ceiling on `explore.max_clicks` and `--max-clicks`. */
+export const MAX_EXPLORE_CLICKS = 200;
+
 /** True when this build has an adapter for `value`. */
 export function isRunnerName(value: string): value is RunnerName {
   return (runnerNames as readonly string[]).includes(value);
@@ -137,6 +140,8 @@ const RepoSchema = z.object({
       /** Route patterns whose writes may be generated against. Default is read-only. */
       allow_mutations: z.array(z.string().min(1)).default([]),
       max_pages: z.number().int().positive().max(500).default(25),
+      /** Most harmless controls to click, for pages no link reaches. 0, the default, never clicks. */
+      max_clicks: z.number().int().min(0).max(MAX_EXPLORE_CLICKS).default(0),
       ignore_patterns: z.array(z.string().min(1)).default(["/logout", "/logout/**", "/signout", "/sign-out"]),
       /** Where the end to end specs that already exist live, relative to cwd. */
       spec_glob: z.string().min(1).default("e2e/**/*.spec.ts"),
@@ -417,6 +422,7 @@ export function loadConfig(path: string): Config {
             storageStateEnv: r.explore.storage_state_env,
             allowMutations: r.explore.allow_mutations,
             maxPages: r.explore.max_pages,
+            maxClicks: r.explore.max_clicks,
             ignorePatterns: r.explore.ignore_patterns,
             specGlob: r.explore.spec_glob,
             seedRoutes: r.explore.seed_routes,

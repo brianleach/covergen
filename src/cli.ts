@@ -18,10 +18,10 @@ import { auditMarkdown, runAudit, writeAudit, writeAuditJson, type AuditReport }
 import { AuditFixRefused, auditFixLines, fixesMade, runAuditFix, type AuditFixSummary } from "./audit-fix.js";
 import { claudeExec, preflightClaudeCode } from "./claude-code.js";
 import { compareReport, gitTreeState, runComparison } from "./compare.js";
-import { findRepo, generatorBackend, loadConfig, stateDirFor, type Config } from "./config.js";
-import { buildFlows, crawl, exploreEnv, fetchSitemap, renderReport, sessionFailure, sessionMode } from "./explore.js";
+import { findRepo, generatorBackend, loadConfig, MAX_EXPLORE_CLICKS, stateDirFor, type Config } from "./config.js";
+import { buildFlows, exploreEnv, fetchSitemap, renderReport } from "./explore.js";
 import { openBrowserReader } from "./explore-browser.js";
-import { runExplore, SessionCheckFailed, verdictLine, type ExploreSummary } from "./explore-run.js";
+import { crawlTarget, runExplore, SessionCheckFailed, verdictLine, type ExploreSummary } from "./explore-run.js";
 import { showFlowPrompt } from "./explore-prompt.js";
 import { indexSpecs, loadSpecs } from "./explore-specs.js";
 import { matchesSources } from "./git.js";
@@ -37,7 +37,7 @@ import { parseScope, scopeCoverage, scopesDiffer } from "./scope.js";
 import { openPrFromJournal, reportLines, runFields, sweepAll, sweepTargets, writeReport } from "./sweep.js";
 import { getRunner } from "./runners/index.js";
 import { rankByValue, valueTable } from "./value.js";
-import type { CoverageMap, CoverageScope, CoverageSummary, GeneratorBackend, RepoConfig, RunSummary, ScopedCoverage } from "./types.js";
+import type { CoverageMap, CoverageScope, CoverageSummary, ExploreOptions, GeneratorBackend, RepoConfig, RunSummary, ScopedCoverage } from "./types.js";
 
 export const EXIT_OK = 0;
 export const EXIT_ERROR = 1;
@@ -267,6 +267,12 @@ export async function auditCommand(args: {
   return report && report.totals.cases > report.totals.keeps ? EXIT_OK : EXIT_NONE_ACCEPTED;
 }
 
+function parseMaxClicks(value: string | undefined, explore: ExploreOptions): number {
+  const maxClicks = parseCeiling(value, "--max-clicks", explore.maxClicks ?? 0);
+  if (maxClicks > MAX_EXPLORE_CLICKS) throw new Error(`--max-clicks must be at most ${MAX_EXPLORE_CLICKS}.`);
+  return maxClicks;
+}
+
 export async function exploreCommand(args: {
   config: Config;
   repo: RepoConfig;
@@ -274,6 +280,7 @@ export async function exploreCommand(args: {
   apiKey?: string;
   limit?: string;
   maxPages?: string;
+  maxClicks?: string;
   run?: typeof runExplore;
   out?: (text: string) => void;
   err?: (text: string) => void;
@@ -285,6 +292,7 @@ export async function exploreCommand(args: {
   if (maxSpecs < 1 || maxSpecs > MAX_EXPLORE_SPECS) throw new Error(`--limit must be between 1 and ${MAX_EXPLORE_SPECS}.`);
   const maxPages = parseCeiling(args.maxPages, "--max-pages", explore.maxPages);
   if (maxPages < 1) throw new Error("--max-pages must be at least 1. There is no unlimited crawl.");
+  const maxClicks = parseMaxClicks(args.maxClicks, explore);
   const out = args.out ?? ((text: string) => process.stdout.write(text));
   try {
     const summary = await (args.run ?? runExplore)({
@@ -294,6 +302,7 @@ export async function exploreCommand(args: {
       apiKey: args.apiKey,
       maxSpecs,
       maxPages,
+      maxClicks,
       limits: createLimits({ maxTokens: config.sweep.max_tokens_per_run, maxMinutes: config.sweep.max_minutes }),
     });
     out(exploreOutput(summary));
@@ -485,18 +494,20 @@ export function buildProgram(): Command {
     .option("--dry-run", "report only: crawl, rank and print the uncovered flows, generate nothing", false)
     .option("--limit <n>", `most open flows to generate specs for, best value first, overriding explore.max_specs (at most ${MAX_EXPLORE_SPECS})`)
     .option("--max-pages <n>", "override explore.max_pages for this crawl")
+    .option("--max-clicks <n>", `override explore.max_clicks: click at most this many harmless controls to find pages no link reaches (0 never clicks, at most ${MAX_EXPLORE_CLICKS})`)
     .option("--show-prompt", "with --dry-run, after the report, print the prompt blocks for the top-ranked open flow. Constructs no generator", false)
-    .action(async (opts: { repo: string; dryRun: boolean; limit?: string; maxPages?: string; showPrompt?: boolean }) => {
+    .action(async (opts: { repo: string; dryRun: boolean; limit?: string; maxPages?: string; maxClicks?: string; showPrompt?: boolean }) => {
       const { config, log, apiKey } = context(program);
       const repo = findRepo(config, opts.repo);
       if (!repo.explore) throw new Error(`repo "${repo.name}" has no explore: block in covergen.yaml.`);
       if (!opts.dryRun) {
-        process.exitCode = await exploreCommand({ config, repo, log, apiKey, limit: opts.limit, maxPages: opts.maxPages });
+        process.exitCode = await exploreCommand({ config, repo, log, apiKey, limit: opts.limit, maxPages: opts.maxPages, maxClicks: opts.maxClicks });
         return;
       }
       const { baseUrl, storageStatePath } = exploreEnv(repo.explore);
       const maxPages = parseCeiling(opts.maxPages, "--max-pages", repo.explore.maxPages);
       if (maxPages < 1) throw new Error("--max-pages must be at least 1. There is no unlimited crawl.");
+      const maxClicks = parseMaxClicks(opts.maxClicks, repo.explore);
       // Logged as a boolean, never as a path: the session file is the credential.
       log.info({ repo: repo.name, baseUrl, session: storageStatePath !== undefined, maxPages }, "explore dry run");
       const explore = repo.explore;
@@ -506,37 +517,34 @@ export function buildProgram(): Command {
       const names = { corrected: 0, appended: 0 };
       const reader = await openBrowserReader({
         storageStatePath,
+        scope: { baseUrl, ignore: explore.ignorePatterns },
         onNames: (counts) => {
           names.corrected += counts.corrected;
           names.appended += counts.appended;
         },
       });
-      const session = sessionMode(explore.loggedIn, storageStatePath !== undefined);
-      let failure: string | undefined;
       try {
-        const pages = await crawl(reader, {
+        const { pages, clicks, session } = await crawlTarget({
+          reader,
+          explore,
           baseUrl,
+          hasSession: storageStatePath !== undefined,
           maxPages,
-          ignore: explore.ignorePatterns,
-          seeds: [...explore.seedRoutes, ...sitemap],
-          verify: (first) => {
-            failure = sessionFailure(first, { baseUrl, loggedIn: explore.loggedIn, hasSession: storageStatePath !== undefined });
-            // Stop before a second page is read: every one would be the login page.
-            if (failure) throw new Error(failure);
-          },
+          maxClicks,
+          sitemap,
         });
         // Counts only: a corrected name is page content, and the log is not the report.
         log.info({ ...names, seeds: explore.seedRoutes.length, sitemap: sitemap.length }, "explore names and seeds");
         const flows = buildFlows(pages, baseUrl, specs, explore.allowMutations);
-        process.stdout.write(renderReport(flows, { baseUrl, pages: pages.length, maxPages, session }));
+        process.stdout.write(renderReport(flows, { baseUrl, pages: pages.length, maxPages, session, clicks }));
         if (opts.showPrompt) {
           const exists = (path: string) => existsSync(join(repo.cwd, path));
           process.stdout.write(`\n${showFlowPrompt({ flows, specs: specFiles, explore, baseUrl, exists })}`);
         }
         process.exitCode = flows.some((f) => !f.covered) ? EXIT_OK : EXIT_NONE_ACCEPTED;
       } catch (err) {
-        if (failure === undefined) throw err;
-        process.stderr.write(`${failure}\n`);
+        if (!(err instanceof SessionCheckFailed)) throw err;
+        process.stderr.write(`${err.message}\n`);
         process.exitCode = EXIT_ERROR;
       } finally {
         await reader.close();

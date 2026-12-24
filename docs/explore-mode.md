@@ -60,16 +60,71 @@ spec or this repository.
 
 ## Read-only by default
 
-Exploring a live site with a live session can do damage, so the crawl cannot do
-any. It navigates, reads the rendered DOM and follows same-origin links. It never
-clicks, fills, submits or follows a logout route, which is in `ignore_patterns` by
-default. `max_pages` is a hard ceiling with no unlimited setting.
+Exploring a live site with a live session can do damage, so the crawl keeps to
+reading. It navigates, reads the rendered DOM and follows same-origin links. It
+never fills, submits or follows a logout route, which is in `ignore_patterns` by
+default, and it never clicks unless `max_clicks` is set. `max_pages` is a hard
+ceiling with no unlimited setting.
 
 Writes are opt in per route. `explore.allow_mutations` lists the route patterns
 whose mutating elements may be generated against, and the owner is expected to
 point `base_url_env` at a deployment they have marked disposable before setting
 it. On every other route the mutating elements are reported and excluded from the
 targets, so a generation pass would exercise the page without pressing Delete.
+
+### Clicking, when you ask for it
+
+A client-side router can open a page from a click and leave no link to follow.
+With `explore.max_clicks` above 0 (or `--max-clicks <n>`), once the link crawl is
+done, covergen clicks at most that many controls and adds the pages they open.
+
+**What is clicked.** A visible, enabled `button`, `tab` or `menuitem` with a name
+that no other control of its role on the page has, outside any form, whose name
+does not read destructive. When a click opens no page but shows controls that
+were not there before, such as an opened menu, those may be a second click. There
+is never a third. Pages go in crawl order, and a control already tried on another
+page waits until every new one has had its turn.
+
+**What is blocked.** Each attempt opens the page in a fresh browser with the saved
+session and closes it afterwards. The page loads as usual. Then, before the first
+click and until that browser is gone:
+
+- every request that is not GET or HEAD: fetches, beacons, pings, forms, deferred
+  fetches, and whatever a page sends while it is being left. They are stopped by
+  the browser's own request interceptor (Chrome DevTools Protocol, `Fetch`), not
+  by a script in the page;
+- every navigation off the base origin or to an `ignore_patterns` route, a
+  redirect that leads there included;
+- every new WebSocket, and every message on one that is already open;
+- new workers, WebTransport and WebRTC connections. A page that opened one of
+  these before the click is not clicked at all, because it can send without making
+  a request, and the report counts it. Service workers do not run, and Chrome's
+  own reporting (Reporting API, NEL) is off.
+
+Downloads are not saved and `confirm` dialogs are dismissed. The report's blocked
+count covers the requests, sockets and socket messages stopped by the time the
+page was read. One still queued when the browser closes is dropped, not counted.
+A click whose script never returns is given up on after a minute.
+
+**What this cannot promise.** A site that changes data on a GET request can still
+be changed: the guard goes by the method, and a GET a click sends goes out.
+`ignore_patterns` applies to navigations only, so a click's `fetch("/logout")`, a
+prefetch or prerender of it, or a download link to it still sends that GET. Loading
+a page is not limited: not before the click, and not when a page a click found is
+opened again by its address to read it. A page that writes when it loads writes
+then. Point it at a deployment you can afford to change.
+
+The report marks each page found this way `click-only`, says which click reached
+it, and says when its address does not open by itself:
+
+```
+/exports: button "Menu", then menuitem "Exports" on /, cannot be opened directly
+/reports: tab "Reports" on /
+clicks: 5 tried, 2 pages found, 2 requests blocked, 0 controls skipped as mutating
+```
+
+`npx tsx scripts/click-routes-demo.ts` prints that report for a small invented
+app, with no model and no live site.
 
 ## Config
 
@@ -84,6 +139,7 @@ repos:
       storage_state_env: COVERGEN_EXPLORE_STORAGE_STATE
       allow_mutations: ["/settings/profile"]        # default [], read-only
       max_pages: 25
+      max_clicks: 20                                # default 0, never clicks; at most 200
       ignore_patterns: ["/logout", "/admin/**"]
       spec_glob: "e2e/**/*.spec.ts"                 # the specs that already exist
       seed_routes: ["/reports", "/settings/team"]   # default [], routes no link reaches
@@ -94,9 +150,9 @@ repos:
 ```
 
 `spec_glob` is the one key beyond the five the design started with: the coverage
-half has to know where the existing specs live. The last three make the flow map
-trustworthy: `seed_routes` and `sitemap` reach client-side routes, and `logged_in`
-proves the session worked before anything is ranked.
+half has to know where the existing specs live. `seed_routes`, `sitemap` and
+`max_clicks` reach the routes no link does, and `logged_in` proves the session
+worked before anything is ranked.
 
 ## The gate stays a gate
 
@@ -190,7 +246,8 @@ covergen explore --repo <name> [--limit <n>]
 ```
 
 Logs in with the storage state, checks the first page is a logged-in page, crawls
-up to `max_pages` internal links and seeded routes read-only, records routes and
+up to `max_pages` internal links and seeded routes read-only, clicks for more when
+`max_clicks` is set, records routes and
 interactive elements, matches them against the `page.goto` and
 `getByRole` targets in the repo's existing specs, and prints the uncovered-flow
 report. Then, for the open flows (not covered, with at least one target), best
@@ -220,7 +277,7 @@ stops after the report: it generates nothing and writes nothing.
 | --- | --- |
 | `src/explore.ts` | Flow model, route normalization, scope and ignore matching, crawl, ranking, report |
 | `src/explore-html.ts` | HTML to snapshot (title, links, role and accessible-name elements), the aria snapshot parser and merge, plus a static HTTP reader |
-| `src/explore-browser.ts` | Chromium reader: storage state in, `page.content()` into the same parser, names corrected by one aria snapshot per page |
+| `src/explore-browser.ts` | Chromium reader: storage state in, `page.content()` into the same parser, names corrected by one aria snapshot per page; the click attempt and its guard |
 | `src/explore-specs.ts` | Scan existing specs for `page.goto` and `getByRole` targets, index them |
 | `src/explore-prompt.ts` | Prompt blocks for one flow: idiom pack, rules and format; a style spec and the flow map; the target |
 | `src/explore-rules.ts` | The seven rejections as ids with prompt-ready descriptions |
@@ -298,8 +355,10 @@ under `npm test`. Nothing is written into the checkout.
 - **Client-side routing produces no links.** A router that pushes state from a
   click leaves nothing in the DOM to follow. `seed_routes` and `sitemap: true`
   queue those routes right after the base URL, still under `max_pages`, the scope
-  check and the ignore patterns, and the report marks such a flow `seeded`. A route
-  in neither, reachable only by clicking, is still invisible.
+  check and the ignore patterns, and the report marks such a flow `seeded`.
+  `max_clicks` finds the ones a click or two opens. Still invisible: a route behind
+  a third click, behind a form, or behind a control the accessibility tree lists
+  and the HTML does not (shadow DOM), which is treated as a write.
 - **`mutating` is conservative.** A logout link in the nav marks every page as
   containing a write. That only excludes the element from the targets, but it does
   inflate the ranking.
