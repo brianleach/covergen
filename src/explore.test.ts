@@ -6,6 +6,8 @@ import { chromium } from "playwright-core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { browserAvailable, openBrowserReader } from "./explore-browser.js";
 import { parseSnapshot, staticReader } from "./explore-html.js";
+import { buildFlowPromptBlocks } from "./explore-prompt.js";
+import { mutationViolation } from "./explore-rules.js";
 import { indexSpecs } from "./explore-specs.js";
 import {
   buildFlows,
@@ -331,6 +333,8 @@ interface AppPage {
   on?: Record<string, string | string[]>;
   links?: string[];
   mutating?: string[];
+  /** In the page from the start, and not visible until a click reveals them. */
+  hidden?: string[];
   /** What the server answers for the address. Default 200. */
   status?: number;
   /** Opened a worker or the like, so the reader refuses to click. */
@@ -344,7 +348,11 @@ function clickingReader(app: Record<string, AppPage>, calls: string[]): PageRead
     const page = app[route] ?? {};
     const visible: Control[] = [...(page.controls ?? []), ...revealed].map((name) => ({ role: "button", name }));
     const elements: FlowElement[] = visible.map((c) => ({ ...c, mutating: page.mutating?.includes(c.name) ?? false }));
-    return { url: origin + route, title: route, links: (page.links ?? []).map((l) => origin + l), elements, visible };
+    const listed = [
+      ...elements.map((e) => ({ ...e, visible: true })),
+      ...(page.hidden ?? []).filter((name) => !revealed.includes(name)).map((name) => ({ role: "button", name, mutating: page.mutating?.includes(name) ?? false, visible: false })),
+    ];
+    return { url: origin + route, title: route, links: (page.links ?? []).map((l) => origin + l), elements, visible, listed };
   };
   return {
     async read(url) {
@@ -355,14 +363,16 @@ function clickingReader(app: Record<string, AppPage>, calls: string[]): PageRead
     async click(url, clicks): Promise<ClickResult> {
       let route = new URL(url).pathname;
       calls.push(`click ${route} ${clicks.map((c) => c.name).join(" > ")}`);
-      if (app[route]?.unguarded) return { blocked: 0, unguarded: true };
+      if (app[route]?.unguarded) return { blocked: 0, sent: [], unguarded: true };
       let revealed: string[] = [];
+      let before = shot(route);
       for (const { name } of clicks) {
+        before = shot(route, revealed);
         const to = app[route]?.on?.[name];
         if (typeof to === "string") route = to;
         revealed = Array.isArray(to) ? to : [];
       }
-      return { page: shot(route, revealed), blocked: 0 };
+      return { page: shot(route, revealed), before, blocked: 0, sent: clicks.map(() => 0) };
     },
     async close() {},
   };
@@ -425,7 +435,7 @@ describe("the click pass", () => {
     );
     expect(calls.slice(0, 3)).toEqual(["read /", "read /items", "click / Reports"]);
     expect(calls).toContain("click / Menu > Exports");
-    expect(via(pages, "/reports")).toEqual({ from: "/", clicks: [{ role: "button", name: "Reports" }], direct: true });
+    expect(via(pages, "/reports")).toEqual({ from: "/", clicks: [{ role: "button", name: "Reports" }], direct: true, blocked: 0 });
     expect(via(pages, "/exports")?.direct).toBe(false);
     expect(via(pages, "/items")).toBeUndefined();
     const reasons = Object.fromEntries(flows.map((f) => [f.route, f.reasons]));
@@ -434,8 +444,76 @@ describe("the click pass", () => {
     expect(flows.find((f) => f.route === "/reports")?.value).toBe(flows.find((f) => f.route === "/items")?.value);
     expect(report).toContain('\n/reports: button "Reports" on /\n');
     expect(report).toContain('\n/exports: button "Menu", then button "Exports" on /, cannot be opened directly\n');
-    expect(clicks).toEqual({ tried: 3, found: 2, blocked: 0, skippedMutating: 0, unguarded: 0 });
+    expect(clicks).toEqual({ tried: 3, found: 2, blocked: 0, skippedMutating: 0, unguarded: 0, sameName: 0 });
     expect(report).toContain("\nclicks: 3 tried, 2 pages found, 0 requests blocked, 0 controls skipped as mutating\n");
+  });
+
+  it("keeps what the guard stopped on the way, and does not target such a page unless it is writable", async () => {
+    const app: Record<string, AppPage> = { "/": { controls: ["Reports"], on: { Reports: "/reports" } }, "/reports": { controls: ["Filter"] } };
+    const inner = clickingReader(app, []);
+    const reader: PageReader = { ...inner, click: async (url, clicks) => ({ ...(await inner.click!(url, clicks)), blocked: 2, sent: [2] }) };
+    const { pages } = await crawlSite(reader, { ...site, maxClicks: 1 });
+    expect(via(pages, "/reports")?.blocked).toBe(2);
+    const reason = (allow: string[], list = pages) => {
+      const flow = buildFlows(list, site.baseUrl, indexSpecs([], site.baseUrl), allow).find((f) => f.route === "/reports");
+      return blockedReason(flow as never);
+    };
+    expect(reason([])).toBe("the clicks that reach it sent requests the crawl blocked, not in explore.allow_mutations");
+    expect(reason(["/reports"])).toBe("");
+    const quiet = await run(app, { maxClicks: 1 });
+    expect(reason([], quiet.pages)).toBe("");
+  });
+
+  it("counts a control whose click sent something as a write, on the page and wherever it was not clicked", async () => {
+    const app: Record<string, AppPage> = {
+      "/": { controls: ["Account", "Menu"], on: { Menu: ["Share"] }, links: ["/a", "/b"] },
+      "/a": { controls: ["Account"] },
+      "/b": { controls: ["Account", "Filter"] },
+    };
+    const inner = clickingReader(app, []);
+    // Account writes on / and not on /a; Share, shown by Menu, writes too.
+    const reader: PageReader = {
+      ...inner,
+      async click(url, clicks) {
+        const sent: number[] = clicks.map((c) => ((c.name === "Account" && url.endsWith("test/")) || c.name === "Share" ? 2 : 0));
+        return { ...(await inner.click!(url, clicks)), blocked: sent.reduce((a, b) => a + b, 0), sent };
+      },
+    };
+    // Five clicks: Account, Menu, Filter and Share once each, then Account again on /a. /b keeps its own untried.
+    const { pages, clicks } = await crawlSite(reader, { ...site, maxClicks: 5 });
+    const flows = buildFlows(pages, site.baseUrl, indexSpecs([], site.baseUrl), ["/b"]);
+    const targets = Object.fromEntries(flows.map((f) => [f.route, f.targets.map((e) => e.name)]));
+    expect(targets).toEqual({ "/": ["Menu"], "/a": ["Account"], "/b": ["Account", "Filter"] });
+    expect(flows.find((f) => f.route === "/b")?.elements.find((e) => e.name === "Account")).toMatchObject({ mutating: true, sent: 2 });
+    expect(flows.find((f) => f.route === "/")?.elements.find((e) => e.name === "Share")).toMatchObject({ mutating: true, sent: 2 });
+    const report = renderReport(flows, { baseUrl: site.baseUrl, pages: 3, maxPages: 20, clicks });
+    expect(report).toContain('\nbutton "Account": a click sent 2 requests the crawl blocked, so it counts as a write on /, /b\n');
+  });
+
+  it("blames the click that sent something, not the one after it, and clears a control only by a click that landed", async () => {
+    const app: Record<string, AppPage> = { "/": { controls: ["Account"], on: { Account: ["Log"] }, links: ["/a"] }, "/a": { controls: ["Account"] } };
+    for (const [onA, read] of [[[], true], [[0], false], [[0], true]] as const) {
+      const cleared = onA.length > 0 && read;
+      const inner = clickingReader(app, []);
+      const reader: PageReader = {
+        ...inner,
+        async click(url, clicks) {
+          const { page } = await inner.click!(url, clicks);
+          if (url.endsWith("/a")) return { ...(read ? { page } : {}), blocked: 0, sent: [...onA] };
+          return { page, blocked: 2, sent: clicks.map((_, i) => (i === 0 ? 2 : 0)) };
+        },
+      };
+      const { pages } = await crawlSite(reader, { ...site, maxClicks: 3 });
+      const element = (i: number, name: string) => pages[i]?.elements.find((e) => e.name === name);
+      expect(element(0, "Account")).toMatchObject({ mutating: true, sent: 2 });
+      expect(element(0, "Log")).toEqual({ role: "button", name: "Log", mutating: false, behind: [{ role: "button", name: "Account" }] });
+      expect(element(1, "Account")?.sent).toBe(cleared ? undefined : 2);
+    }
+  });
+
+  it("starts a click path in the case the address has", async () => {
+    const { pages } = await run({ "/": { links: ["/Boards"] }, "/Boards": { controls: ["Reports"], on: { Reports: "/reports" } } }, { maxClicks: 3 });
+    expect(via(pages, "/reports")?.from).toBe("/Boards");
   });
 
   it("is not direct when the address opens on another route, or does not open at all", async () => {
@@ -556,6 +634,188 @@ describe("the click pass", () => {
   });
 });
 
+describe("controls a click shows on the same page", () => {
+  const site = { baseUrl: "https://app.test/", maxPages: 20, ignore: IGNORE };
+  const button = (name: string): Control => ({ role: "button", name });
+  const crawled = async (reader: PageReader, allow: string[] = [], maxClicks = 20) => {
+    const { pages, clicks } = await crawlSite(reader, { ...site, maxClicks });
+    const flows = buildFlows(pages, site.baseUrl, indexSpecs([], site.baseUrl), allow);
+    const report = renderReport(flows, { baseUrl: site.baseUrl, pages: pages.length, maxPages: 20, clicks });
+    const flow = (route: string) => flows.find((f) => f.route === route) ?? expect.fail(`no flow for ${route}`);
+    return { pages, flows, flow, report, clicks: clicks as ClickStats };
+  };
+  const run = async (app: Record<string, AppPage>, allow?: string[], maxClicks?: number) => {
+    const calls: string[] = [];
+    return { calls, ...(await crawled(clickingReader(app, calls), allow, maxClicks)) };
+  };
+  const names = (list: readonly FlowElement[]) => list.map((e) => e.name);
+
+  it("lists what a script added and what was there but hidden, with the one or two clicks that show it", async () => {
+    const { flow, report } = await run({
+      "/": { controls: ["Filter", "Menu"], hidden: ["Archive", "Never"], on: { Menu: ["Archive", "More"], More: ["Export"] } },
+    });
+    expect(flow("/").elements).toEqual([
+      { role: "button", name: "Filter", mutating: false },
+      { role: "button", name: "Menu", mutating: false },
+      { role: "button", name: "Archive", mutating: false, behind: [button("Menu")] },
+      { role: "button", name: "Never", mutating: false, hidden: true },
+      { role: "button", name: "More", mutating: false, behind: [button("Menu")] },
+      { role: "button", name: "Export", mutating: false, behind: [button("Menu"), button("More")] },
+    ]);
+    expect(names(flow("/").targets)).toEqual(["Filter", "Menu", "Archive", "More", "Export"]);
+    // Like any other element, each counts in the ranking.
+    expect(flow("/").value).toBe(rankFlow("/", flow("/").elements, true).value);
+    expect(report).toContain('  /: button "Filter", button "Menu", button "Archive" behind button "Menu", button "More" behind button "Menu", button "Export" behind button "Menu", then button "More"\n');
+    expect(report).toContain('\n/: not visible, so not a target: button "Never"\n');
+  });
+
+  it("says why a page with nothing visible left to test is no target", async () => {
+    const { flow } = await run({ "/": { hidden: ["Never"] } });
+    expect(flow("/").targets).toEqual([]);
+    expect(blockedReason(flow("/"))).toBe("nothing left to test is visible");
+  });
+
+  it("makes the clicks the crawl makes without listing anything, and no other", async () => {
+    const app: Record<string, AppPage> = {
+      "/": { controls: ["Menu", "Reports"], hidden: ["Archive"], on: { Menu: ["Archive", "Delete", "Menu"], Archive: ["Deep"], Reports: "/reports" }, mutating: ["Delete"], links: ["/x"] },
+      "/x": { controls: ["Menu", "Filter"], on: { Filter: ["A", "B"] } },
+      "/reports": { controls: ["Tab"], on: { Tab: ["Inner"] }, status: 404 },
+    };
+    const { calls } = await run(app);
+    const without: string[] = [];
+    const inner = clickingReader(app, without);
+    const bare = <T extends PageSnapshot | undefined>(page: T): T => (page ? { ...page, listed: undefined } : page);
+    await crawlSite(
+      { ...inner, read: async (url) => bare(await inner.read(url)), click: async (url, clicks) => { const r = await inner.click(url, clicks); return { ...r, page: bare(r.page) }; } },
+      { ...site, maxClicks: 20 },
+    );
+    expect(calls).toEqual(without);
+    expect(calls.filter((c) => c.startsWith("click "))).toHaveLength(8);
+  });
+
+  it("does not list a control again under a name the page already shows, counts it, and lets it make the name a write", async () => {
+    const app = (mutating: string[]): Record<string, AppPage> => ({ "/": { controls: ["Menu", "Edit"], hidden: ["Edit"], on: { Menu: ["Edit", "EDIT", "Twice", "Twice"] }, mutating } });
+    const { flow, report } = await run(app([]));
+    expect(names(flow("/").elements)).toEqual(["Menu", "Edit", "Twice"]);
+    expect(names(flow("/").targets)).toEqual(["Menu", "Edit", "Twice"]);
+    expect(report).toContain("skipped as mutating, 2 controls shown under a name already on the page\n");
+    // The one the click showed writes, and a spec could press it when it means the other.
+    const writes = await run(app(["EDIT"]));
+    expect(writes.flow("/").elements.find((e) => e.name === "Edit")?.mutating).toBe(true);
+    expect(names(writes.flow("/").targets)).toEqual(["Menu", "Twice"]);
+  });
+
+  it("reports a Delete a click shows, and targets it only on a writable route", async () => {
+    const app: Record<string, AppPage> = { "/": { controls: ["More"], on: { More: ["Delete board", "Rename"] }, mutating: ["Delete board"] } };
+    const readOnly = await run(app);
+    expect(readOnly.flow("/").elements).toContainEqual({ role: "button", name: "Delete board", mutating: true, behind: [button("More")] });
+    expect(names(readOnly.flow("/").targets)).toEqual(["More", "Rename"]);
+    expect(names((await run(app, ["/"])).flow("/").targets)).toEqual(["More", "Delete board", "Rename"]);
+    expect(readOnly.calls.filter((c) => c.includes("Delete"))).toEqual([]);
+  });
+
+  it("does not target what only a click that writes shows, unless the route is writable", async () => {
+    const inner = clickingReader({ "/": { controls: ["Open", "Quiet"], on: { Open: ["Inside"], Quiet: ["Safe"] } } }, []);
+    // Open sends a request on its way to showing Inside, and the guard stops it.
+    const reader: PageReader = {
+      ...inner,
+      async click(url, clicks) {
+        const sent: number[] = clicks.map((c) => (c.name === "Open" ? 1 : 0));
+        return { ...(await inner.click(url, clicks)), blocked: sent.reduce((a, b) => a + b, 0), sent };
+      },
+    };
+    const readOnly = (await crawled(reader)).flow("/");
+    expect(readOnly.elements.find((e) => e.name === "Inside")).toEqual({ role: "button", name: "Inside", mutating: false, behind: [button("Open")] });
+    expect(names(readOnly.targets)).toEqual(["Quiet", "Safe"]);
+    expect(names((await crawled(reader, ["/"])).flow("/").targets)).toEqual(["Open", "Quiet", "Inside", "Safe"]);
+  });
+
+  it("does not credit a click with what was there before it, nor with what another record's page has", async () => {
+    const inner = clickingReader({ "/items/1": { controls: ["Open", "Next"], on: { Open: ["Inside", "Late"], Next: ["Of item 2"] } } }, []);
+    const reader: PageReader = {
+      ...inner,
+      async click(url, clicks) {
+        const result = await inner.click(url, clicks);
+        const { page, before } = result;
+        if (!page || !before) return result;
+        // Next goes to the next item: the same route, and not the same page.
+        if (clicks[0]?.name === "Next") return { ...result, page: { ...page, url: "https://app.test/items/2" } };
+        return { ...result, before: { ...before, listed: [...(before.listed ?? []), { ...button("Late"), mutating: false, visible: true }] } };
+      },
+    };
+    const { pages } = await crawlSite(reader, { ...site, baseUrl: "https://app.test/items/1", maxClicks: 2 });
+    expect(pages[0]?.elements.map((e) => [e.name, e.behind?.map((c) => c.name)])).toEqual([["Open", undefined], ["Next", undefined], ["Inside", ["Open"]]]);
+  });
+
+  it("takes a name for a write when what has it after a click writes, on the next record's page too", async () => {
+    const el = (name: string, mutating = false) => ({ ...button(name), mutating, visible: true });
+    const snap = (id: number, ...listed: ReturnType<typeof el>[]): PageSnapshot => ({
+      url: `https://app.test/items/${id}`, title: "", links: [], elements: listed, visible: listed.map(({ role, name }) => ({ role, name })), listed,
+    });
+    const at = async (after: PageSnapshot, before?: PageSnapshot) => {
+      const reader: PageReader = {
+        read: async () => ({ ...snap(1, el("Go"), el("Save")), status: 200 }),
+        click: async (_, clicks) => ({ page: after, before: before ?? snap(1, el("Go"), el("Save")), blocked: 0, sent: clicks.map(() => 0) }),
+        close: async () => {},
+      };
+      const { pages, clicks } = await crawlSite(reader, { ...site, baseUrl: "https://app.test/items/1", maxClicks: 1 });
+      return [buildFlows(pages, site.baseUrl, indexSpecs([], site.baseUrl), [])[0]?.targets.map((e) => e.name), (clicks as ClickStats).sameName];
+    };
+    expect(await at(snap(1, el("Go"), el("Save")))).toEqual([["Go", "Save"], 0]);
+    expect(await at(snap(1, el("Go"), el("Save", true)))).toEqual([["Go"], 1]);
+    expect(await at(snap(2, el("Go"), el("Save", true), el("Other", true)))).toEqual([["Go"], 1]);
+    // It had come to write before the click, on its own, and still does.
+    expect(await at(snap(1, el("Go"), el("Save", true)), snap(1, el("Go"), el("Save", true)))).toEqual([["Go"], 1]);
+  });
+
+  it("knows a hidden element again when a click shows it, and keeps the first way in and any sign that it writes", async () => {
+    const el = (name: string, visible: boolean, over: Partial<FlowElement> & { parsedName?: string } = {}) => ({ ...button(name), mutating: false, visible, ...over });
+    const open = [el("A", true), el("B", true)];
+    const snap = (...listed: ReturnType<typeof el>[]): PageSnapshot => ({
+      url: site.baseUrl, title: "", links: [], elements: open.map(({ role, name, mutating }) => ({ role, name, mutating })), visible: open.map(({ role, name }) => ({ role, name })), listed: [...open, ...listed],
+    });
+    const after: Record<string, PageSnapshot> = {
+      A: snap(el("Pin", true, { parsedName: "x" }), el("Send", true), el("Tag", true), el("Board", true, { role: "dialog" }), el("Late", true), el("Late", true)),
+      B: snap(el("Tag", true, { mutating: true }), el("Send", true)),
+    };
+    const reader: PageReader = {
+      read: async () => ({ ...snap(el("x", false), el("Send", false, { mutating: true }), el("Late", false)), status: 200 }),
+      click: async (_, clicks) => ({ page: after[clicks[0]?.name ?? ""], before: snap(el("Late", true)), blocked: 0, sent: clicks.map(() => 0) }),
+      close: async () => {},
+    };
+    const behind = [button("A")];
+    expect((await crawled(reader)).flow("/").elements.slice(2)).toEqual([
+      { ...button("Pin"), mutating: false, behind },
+      { ...button("Send"), mutating: true, behind },
+      // Something other than the click put it there, so nothing says how to get to it.
+      { ...button("Late"), mutating: false, hidden: true },
+      { ...button("Tag"), mutating: true, behind },
+    ]);
+  });
+
+  it("keeps the way to a page and the click on it apart", async () => {
+    const { flow } = await run({
+      "/": { controls: ["Reports"], on: { Reports: "/reports" } },
+      "/reports": { controls: ["History"], on: { Reports: "/reports", History: ["Export"] }, status: 404 },
+    });
+    expect(flow("/reports").via).toMatchObject({ from: "/", clicks: [button("Reports")], direct: false });
+    expect(flow("/reports").elements.find((e) => e.name === "Export")?.behind).toEqual([button("History")]);
+  });
+
+  it("with max_clicks 0 lists, reports and prompts exactly as it does without any of this", async () => {
+    const app: Record<string, AppPage> = { "/": { controls: ["Menu", "Edit"], hidden: ["Edit", "Archive"], on: { Menu: ["Archive"] } } };
+    const inner = clickingReader(app, []);
+    const plain: PageReader = { ...inner, read: async (url) => ({ ...(await inner.read(url)), listed: undefined }) };
+    const text = async (reader: PageReader) => {
+      const { flows, report } = await crawled(reader, [], 0);
+      const prompt = buildFlowPromptBlocks({ flow: flows[0] ?? expect.fail("no flow"), flows, explore: { baseUrlEnv: "B", storageStateEnv: "S" }, idiomPack: "" });
+      return { report, prompt };
+    };
+    expect(await text(inner)).toEqual(await text(plain));
+    expect((await text(inner)).report).toContain('  /: button "Menu", button "Edit"\n');
+  });
+});
+
 // CI has no browser. The crawl, the matching and the report are proven above
 // without one; this is the seam that says the browser reader returns the same
 // snapshot shape from the same site when a browser does exist.
@@ -592,11 +852,69 @@ describe.skipIf(!hasBrowser)("the browser reader's aria correction", () => {
   }, 60_000);
 });
 
+const BAR = `<button type="button" id="account">Account</button><button type="button">Filter</button><script>
+  document.getElementById("account").onclick = () => { fetch("/seen", { method: "POST" }).catch(() => {}); navigator.sendBeacon("/seen", "x"); };
+</script>`;
+/** One way a tab, a menu or a dialog can show something, each with something wrong to say about it. */
+const PANELS = `<body>
+  <label>Find <input type="search"></label>
+  <button type="button" id="history">History</button><button type="button" id="menu">Menu</button><button type="button" id="edit">Edit</button>
+  <button type="button" id="share">Share</button>
+  <div id="menu-items" hidden><button type="button">Export</button></div>
+  <dialog><button type="button">Delete board</button><button type="button">Edit</button><button type="button">Close</button></dialog>
+  <div hidden><form><button>Save draft</button></form><button type="button">Archive all</button></div><section></section><script>
+  const $ = (id) => document.getElementById(id);
+  const post = () => { fetch("/api/panel", { method: "POST" }).catch(() => {}); navigator.sendBeacon("/api/panel", "x"); };
+  const add = (name) => document.querySelector("section").insertAdjacentHTML("beforeend", '<button type="button">' + name + "</button>");
+  $("history").onclick = () => { add("Older"); };
+  $("menu").onclick = () => { $("menu-items").hidden = false; };
+  $("edit").onclick = () => { document.querySelector("dialog").show(); };
+  $("share").onclick = () => { post(); new WebSocket("ws://" + location.host + "/panel").onopen = (e) => e.target.send("panel"); add("Copy link"); };
+  document.addEventListener("click", (e) => { if (e.target.textContent === "Older") location.href = "/panels/leave"; if (e.target.textContent === "Export") post(); });
+</script></body>`;
+/** Ways a click can leave a control on screen that has the name of one before it and does something else. */
+const SWAPS: Record<string, { opener: string; name: string; body: string; script: string }> = {
+  "a form in place of a plain button": {
+    opener: "History", name: "Save", body: `<section><button type="button">Save</button></section>`,
+    script: `document.querySelector("section").innerHTML = '<form method="post" action="/api/swap"><button>Save</button></form>'`,
+  },
+  "the next step of a wizard": {
+    opener: "Continue", name: "Continue", body: "",
+    script: `go.outerHTML = '<form method="post" action="/api/swap"><button>Continue</button></form>'`,
+  },
+  "a handler swapped in place": {
+    opener: "History", name: "Save", body: `<button type="button" id="save">Save</button><script>save.onclick = () => {};</script>`,
+    script: `save.onclick = () => fetch("/api/swap", { method: "POST" })`,
+  },
+  "a form given in place": {
+    opener: "History", name: "Save", body: `<button type="button" id="save">Save</button><form id="late" method="post" action="/api/swap"></form>`,
+    script: `save.type = "submit"; save.setAttribute("form", "late")`,
+  },
+  "a label moved to another control": {
+    opener: "History", name: "Save", body: `<button type="button" id="save" aria-label="Save">S</button><button type="button" aria-label="Send" id="send" onclick="fetch('/api/swap', { method: 'POST' })">P</button>`,
+    script: `save.setAttribute("aria-label", "Saved"); send.setAttribute("aria-label", "Save")`,
+  },
+};
+const COVER = `<div style="position:fixed;inset:0;z-index:9"></div>`;
+
 /**
  * An app whose controls do what a click can do to a server. Every request,
  * socket and socket message is recorded, so a write that got past the guard shows.
  */
 const CLICK_APP: Record<string, string> = {
+  "/panels": PANELS,
+  "/quoted": `<body><button type="button">Sort: Newest</button><button type="button" id="menu">Menu</button><button type="button" id="keep">Keep</button>
+    <label>Attach <input type="file"></label><div hidden><button type="button">Don't "stop": {x} \\ #1</button></div><script>
+    keep.onclick = () => {};
+    menu.onclick = () => { document.querySelector("div").hidden = false; keep.setAttribute("aria-pressed", "true"); };</script></body>`,
+  // Writes as it opens and as it is left, which is what a click that navigates in the middle of a crawl can meet.
+  "/panels/leave": `<body><form method="post" action="/api/panel"></form><script>
+    navigator.serviceWorker?.register("/service.js").catch(() => {});
+    addEventListener("pagehide", () => navigator.sendBeacon("/api/panel", "x")); document.forms[0].submit();</script></body>`,
+  "/bar": `<body>${BAR}<a href="/bar-worker">Worker</a><a href="/bar-covered">Covered</a></body>`,
+  "/bar-worker": `<body>${BAR}<script>new Worker("/worker.js")</script></body>`,
+  "/bar-covered": `<body>${BAR}${COVER}</body>`,
+  "/bar-noisy": `<body>${BAR}${COVER}<script>setTimeout(() => fetch("/seen", { method: "POST" }).catch(() => {}), 2500)</script></body>`,
   "/": `<html><body>
     <div role="tablist"><button role="tab" type="button" data-to="/reports">Reports</button></div>
     <button type="button" data-to="/team">Team</button>
@@ -728,6 +1046,10 @@ describe.skipIf(!hasBrowser)("clicking in a real browser", () => {
         const write = `const s = new WebSocket("ws://" + location.host + "/worker-socket"); s.onopen = () => s.send("from a worker"); fetch("/api/worker", { method: "POST" });`;
         return void res.end(path === "/shared.js" ? `onconnect = (e) => { e.ports[0].onmessage = () => { ${write} }; };` : `onmessage = () => { ${write} };`);
       }
+      const swap = SWAPS[decodeURIComponent(path.slice(6))];
+      if (path.startsWith("/swap/") && swap) {
+        return void res.writeHead(200, { "content-type": "text/html" }).end(`<body><button type="button" id="go">${swap.opener}</button>${swap.body}<script>go.onclick = () => { ${swap.script}; };</script></body>`);
+      }
       if (path.startsWith("/sandbox/")) {
         return void res.writeHead(200, { "content-type": "text/html" }).end(sandboxPage(decodeURIComponent(path.slice(9)), req.headers.host ?? ""));
       }
@@ -775,13 +1097,69 @@ describe.skipIf(!hasBrowser)("clicking in a real browser", () => {
     const { pages, clicks } = await crawlSite(reader, { baseUrl: `${origin}/`, maxPages: 20, ignore: IGNORE, maxClicks: 10 });
     const found = Object.fromEntries(pages.filter((p) => p.via).map((p) => [new URL(p.url).pathname, p.via]));
     expect(found).toEqual({
-      "/reports": { from: "/", clicks: [{ role: "tab", name: "Reports" }], direct: false },
-      "/team": { from: "/", clicks: [button("Team")], direct: false },
-      "/exports": { from: "/", clicks: [button("Menu"), { role: "menuitem", name: "Exports" }], direct: false },
+      "/reports": { from: "/", clicks: [{ role: "tab", name: "Reports" }], direct: false, blocked: 0 },
+      "/team": { from: "/", clicks: [button("Team")], direct: false, blocked: 0 },
+      "/exports": { from: "/", clicks: [button("Menu"), { role: "menuitem", name: "Exports" }], direct: false, blocked: 0 },
     });
     expect(pages.map((p) => new URL(p.url).pathname)).toContain("/linked");
     expect((clicks as ClickStats).found).toBe(3);
   }, 120_000);
+
+  it("lists what a tab, a menu and a dialog show, holds back what writes, and sends nothing", async () => {
+    seen.length = 0;
+    // The page Older opens writes on load, so the crawl must not open it by its address either.
+    const { pages, clicks } = await crawlSite(reader, { baseUrl: `${origin}/panels`, maxPages: 20, ignore: ["/panels/leave"], maxClicks: 20 });
+    const [flow] = buildFlows(pages, `${origin}/panels`, indexSpecs([], origin), []);
+    const behind = (name: string, mutating: boolean, click: string) => ({ role: "button", name, mutating, behind: [button(click)] });
+    expect(flow?.elements).toEqual([
+      { role: "textbox", name: "Find", mutating: false },
+      { role: "button", name: "History", mutating: false },
+      { role: "button", name: "Menu", mutating: false },
+      { role: "button", name: "Edit", mutating: false },
+      { role: "button", name: "Share", mutating: true, sent: 3 },
+      { ...behind("Export", true, "Menu"), sent: 2 },
+      behind("Delete board", true, "Edit"),
+      behind("Close", false, "Edit"),
+      { role: "button", name: "Save draft", mutating: true, hidden: true },
+      { role: "button", name: "Archive all", mutating: false, hidden: true },
+      { role: "searchbox", name: "Find", mutating: true },
+      // A click on it leaves for the ignored page, which the guard stops like a write.
+      { ...behind("Older", true, "History"), sent: 1 },
+      behind("Copy link", false, "Share"),
+    ]);
+    expect(flow?.targets.map((e) => e.name)).toEqual(["Find", "History", "Menu", "Edit", "Close"]);
+    expect((clicks as ClickStats).sameName).toBe(1);
+    expect(writes()).toEqual([]);
+  }, 240_000);
+
+  it.each(Object.keys(SWAPS))("does not take a control for the one its name had before the click: %s", async (way) => {
+    const { opener = "", name = "" } = SWAPS[way] ?? {};
+    const path = `/swap/${encodeURIComponent(way)}`;
+    seen.length = 0;
+    const { pages, clicks } = await crawlSite(reader, { baseUrl: origin + path, maxPages: 5, ignore: IGNORE, maxClicks: 4 });
+    const flows = buildFlows(pages, origin + path, indexSpecs([], origin), []);
+    const flow = flows[0] ?? expect.fail("no flow");
+    expect(flow.targets.map((e) => e.name)).not.toContain(name);
+    expect(flow.elements.find((e) => e.name === name)?.mutating).toBe(true);
+    expect((clicks as ClickStats).sameName).toBe(1);
+    const press = (control: string) => `await page.getByRole("button", { name: "${control}", exact: true }).click();`;
+    expect(mutationViolation(`await page.goto("${path}");\n${press(opener)}\n${press(name)}`, { baseUrl: origin, flow, flows })?.rule).toBe("mutation_not_allowed");
+    expect(writes()).toEqual([]);
+  }, 120_000);
+
+  it("does not hold back a control a click leaves as it was, nor lose one whose name the tree quotes, nor hide a file input", async () => {
+    seen.length = 0;
+    const { pages, clicks } = await crawlSite(reader, { baseUrl: `${origin}/quoted`, maxPages: 5, ignore: IGNORE, maxClicks: 4 });
+    const [flow] = buildFlows(pages, `${origin}/quoted`, indexSpecs([], origin), []);
+    expect(flow?.elements).toEqual([
+      { role: "button", name: "Sort: Newest", mutating: false },
+      { role: "button", name: "Menu", mutating: false },
+      { role: "button", name: "Keep", mutating: false },
+      { role: "button", name: "Attach", mutating: true },
+      { role: "button", name: `Don't "stop": {x} \\ #1`, mutating: false, behind: [button("Menu")] },
+    ]);
+    expect((clicks as ClickStats).sameName).toBe(0);
+  }, 60_000);
 
   it("lets no write out of a harmless-looking button: POST, beacon, open socket, new socket, frame or worker", async () => {
     seen.length = 0;
@@ -827,7 +1205,7 @@ describe.skipIf(!hasBrowser)("clicking in a real browser", () => {
     const hasty = await openBrowserReader({ timeoutMs: 3_000, scope: { baseUrl: `${origin}/`, ignore: IGNORE } });
     try {
       const started = performance.now();
-      expect(await hasty.click?.(`${origin}/forever`, [button("Go")])).toEqual({ blocked: 0 });
+      expect(await hasty.click?.(`${origin}/forever`, [button("Go")])).toEqual({ blocked: 0, sent: [0] });
       expect(performance.now() - started).toBeLessThan(15_000);
     } finally {
       await hasty.close();
@@ -877,10 +1255,42 @@ describe.skipIf(!hasBrowser)("clicking in a real browser", () => {
   it("does not click on a page that has opened a worker, whose sockets nothing here can see", async () => {
     for (const path of ["/worker", "/shared"]) {
       seen.length = 0;
-      expect(await reader.click(origin + path, [button("Go")]), path).toEqual({ blocked: 0, unguarded: true });
+      expect(await reader.click(origin + path, [button("Go")]), path).toEqual({ blocked: 0, sent: [], unguarded: true });
       expect(writes(), path).toEqual([]);
     }
   }, 120_000);
+
+  it("does not take a click that never landed as proof that a control sends nothing", async () => {
+    // Account writes on /bar, and is not clicked on a page with a worker nor under a cover that outlasts the click.
+    const tried: [string, ClickResult][] = [];
+    const watched: PageReader = {
+      ...reader,
+      async click(url, controls) {
+        const result = await reader.click(url, controls);
+        tried.push([`${new URL(url).pathname} ${controls.map((c) => c.name).join(" > ")}`, result]);
+        return result;
+      },
+    };
+    const { pages } = await crawlSite(watched, { baseUrl: `${origin}/bar`, maxPages: 20, ignore: IGNORE, maxClicks: 4 });
+    expect(tried).toEqual([
+      ["/bar Account", expect.objectContaining({ sent: [2] })],
+      ["/bar Filter", expect.objectContaining({ sent: [0] })],
+      ["/bar-worker Account", { blocked: 0, sent: [], unguarded: true }],
+      ["/bar-covered Account", { blocked: 0, sent: [] }],
+    ]);
+    expect(pages.map((p) => [new URL(p.url).pathname, p.elements.find((e) => e.name === "Account")?.sent])).toEqual([
+      ["/bar", 2],
+      ["/bar-worker", 2],
+      ["/bar-covered", 2],
+    ]);
+  }, 120_000);
+
+  it("counts click by click what was stopped", async () => {
+    const result = await reader.click(`${origin}/bar`, [button("Account"), button("Filter")]);
+    expect(result).toMatchObject({ blocked: 2, sent: [2, 0] });
+    // A request stopped while a click is being tried is that click's, whether or not it lands.
+    expect(await reader.click(`${origin}/bar-noisy`, [button("Account")])).toEqual({ blocked: 1, sent: [1] });
+  }, 60_000);
 
   it("runs no service worker, whose requests the guard would not see", async () => {
     seen.length = 0;

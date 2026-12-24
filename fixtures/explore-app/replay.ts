@@ -18,11 +18,18 @@ export function slugOf(route: string): string {
   return route.split("/").filter(Boolean).map((s) => s.replace(/^:/, "")).join("-") || "home";
 }
 
+export interface ReplayCall {
+  route: string;
+  round: number;
+  /** What this round was asked: the flow prompt, then each repair message. */
+  message: string;
+}
+
 export function replayGenerator(dir = REPLIES): {
   continueChat(history: Message[], userMessage: string): Promise<string>;
-  calls: { route: string; round: number }[];
+  calls: ReplayCall[];
 } {
-  const calls: { route: string; round: number }[] = [];
+  const calls: ReplayCall[] = [];
   return {
     calls,
     async continueChat(history, userMessage) {
@@ -30,7 +37,7 @@ export function replayGenerator(dir = REPLIES): {
       const route = first.match(/^Target flow: (\/\S*?)(?: \(title|\.$)/m)?.[1];
       if (!route) throw new Error("replay: the prompt names no target flow");
       const round = history.filter((m) => m.role === "assistant").length + 1;
-      calls.push({ route, round });
+      calls.push({ route, round, message: userMessage });
       for (let r = round; r >= 1; r--) {
         const file = join(dir, `${slugOf(route)}.${r}.md`);
         if (existsSync(file)) return readFileSync(file, "utf8");

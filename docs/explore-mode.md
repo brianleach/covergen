@@ -21,13 +21,33 @@ A **flow** is a route plus the interactive elements on it.
   `link "New item"`, `button "Save changes"`, `textbox "Card number"`. Each
   carries a `mutating` flag, true for a control inside a form and for any control
   whose name reads destructive (delete, revoke, deactivate, log out, reset).
-- **Covered.** Some existing spec calls `page.goto` on the route, and every
+- **Covered.** Some existing spec reaches the route, and every
   element on it is named by some `getByRole` in the specs. Anything less is
-  uncovered, and the report says which half is missing.
+  uncovered, and the report says which half is missing. A spec reaches a route it
+  opens with `page.goto`, and one it checks the page is on (below).
 
 That definition is deliberately loose in the forgiving direction. A spec falsely
 credited with a route costs one flow that never gets generated; a route falsely
 called uncovered costs a duplicate spec, which the gate still has to pass.
+
+### Which address checks count as reaching a page
+
+A spec that clicks through to a page and then checks the address has been there.
+`expect(page).toHaveURL(...)` and `page.waitForURL(...)` count when the address is
+written in the call:
+
+| In the spec | Counts as |
+| --- | --- |
+| `toHaveURL("/reports")`, `toHaveURL("/reports?tab=1")` | `/reports` |
+| ``toHaveURL(`/items/${id}`)`` | `/items/:id` |
+| `toHaveURL(/\/reports$/)`, a regex that is only a path | `/reports` |
+| `toHaveURL(/^https?:\/\/[^/?#]+\/reports\/?(?:[?#]\|$)/i)`, the form the prompt gives, which fits that page only, with any query and in any case | `/reports` |
+| `waitForURL("**/reports")` | `/reports` |
+| `.not.toHaveURL(...)`, a check in a comment, a variable, an address off the base origin | nothing |
+| `toHaveURL(/\/$/)`, a regex or a glob with a wildcard inside | nothing |
+
+The rule that refuses writes reads the same addresses, so a spec that arrives on a
+read-only page may not press what writes there.
 
 ## Ranking
 
@@ -66,11 +86,29 @@ never fills, submits or follows a logout route, which is in `ignore_patterns` by
 default, and it never clicks unless `max_clicks` is set. `max_pages` is a hard
 ceiling with no unlimited setting.
 
-Writes are opt in per route. `explore.allow_mutations` lists the route patterns
+The controls known to write are opt in per route. `explore.allow_mutations` lists the route patterns
 whose mutating elements may be generated against, and the owner is expected to
 point `base_url_env` at a deployment they have marked disposable before setting
 it. On every other route the mutating elements are reported and excluded from the
 targets, so a generation pass would exercise the page without pressing Delete.
+
+A control counts as writing when it sits in a form, when its name reads
+destructive, when only the accessibility tree lists it, or when the crawl clicked it
+and the click guard (below) stopped something. The last counts on every page with a
+control of that role and name, except one where a click on it landed and nothing was
+sent. A page is also not targeted when the clicks that reach it sent something,
+unless the page's route is in `allow_mutations`; allowing it allows those clicks. The
+report says so for each control and each page. A page that sends requests of its own
+while the crawl clicks looks the same, and is held back too. So a site that posts on
+every click, as click analytics do, has every control the crawl clicked held back.
+
+The rest covergen cannot tell. A generated spec runs in the target's own Playwright
+with nothing guarding the network, so a harmless-looking control whose script sends a
+POST does send it, on each of the gate's runs and on every run of the kept spec, when
+the crawl did not see it: with `max_clicks` at 0, when the crawl did not get to that
+control, or when the request leaves late. The crawl stops watching a click once no
+request has started or ended for about half a second, so a write behind a longer
+timer goes unseen and its page or control can still be targeted.
 
 ### Clicking, when you ask for it
 
@@ -123,8 +161,69 @@ it, and says when its address does not open by itself:
 clicks: 5 tried, 2 pages found, 2 requests blocked, 0 controls skipped as mutating
 ```
 
-`npx tsx scripts/click-routes-demo.ts` prints that report for a small invented
+### Tabs, menus and dialogs that keep the address
+
+The same clicks also show what is behind a control that opens no page. No click is
+made for this alone. When a click leaves the path alone and controls appear that
+were on the page neither when it was read nor just before the click, each joins the
+page's elements with the click, or the two clicks, that showed it:
+
+```
+/reminders: tab "Upcoming", tab "History", button "Show dates" behind tab "History"
+```
+
+- An element that is in the HTML but not visible gets its click the same way. If no
+  click tried showed it, it is reported as `not visible` and is not a target. With
+  `max_clicks` at 0 covergen does not check, and lists it as if it were on screen.
+- A control with the role and name of one already on the page is not listed again,
+  since a spec could not tell the two apart. The summary line counts them, and if
+  either one writes, both count as writing.
+- A name also counts as writing when a click puts another control in the place of the
+  one that had it, and the new one writes, or its click handler or form is not the one
+  that was there. Only a handler set as an attribute or as `onclick` can be read, so one
+  swapped with `addEventListener` goes unseen.
+- What writes is decided as anywhere else: a Delete button in a dialog is a target
+  only on a route in `allow_mutations`. The same goes for anything shown by a click
+  that sent something the crawl blocked, since a spec would have to make that click.
+- These elements count in the ranking like any other, so the value of a page with
+  panels can rise when `max_clicks` is set. A spec has to address them too before
+  the page counts as covered.
+- A page that itself needs a click keeps the two apart: the way to the page, then the
+  click on it. The crawl never makes more than two clicks in a row from an address
+  that opens, so on a page two clicks away it opens no panel.
+- A control past the second click is never tried. If it writes only by its script, and
+  its name does not say so, it can become a target, and the generated spec would write.
+
+The prompt lists the elements on the page first, then each group under a line such as
+`After clicking tab "History":`. When a spec fails and it names a target behind a click
+it never makes, the repair message names that click.
+
+`npx tsx scripts/click-routes-demo.ts` prints the click-only report for a small invented
 app, with no model and no live site.
+
+### Testing a page only a click reaches
+
+The prompt for such a page says how to get there: the page to start on, the click
+or clicks by role and name, then a pattern the address has to match, in any case and
+with any query. When the address opens by
+itself too, it says that first and gives the clicks as the other way in. It asks
+for the main action on the page itself, after arriving. A spec that neither opens the
+page nor checks that it arrived there is refused as `no_assertion`. One that only clicks
+and checks the address is still accepted if it fails without the click, as for a
+link; the PR body then shows that click as what it protects.
+
+A page the server does not know fails every spec that opens it with `page.goto`.
+When one fails, or passes and then fails, the repair message repeats the clicks,
+and names the `goto` as the cause if the spec has one. In a path, `:id` stands for
+one record: the prompt holds no real id, so the spec has to find one on the page.
+
+A page whose clicks sent something the crawl blocked is not targeted unless its route
+is in `allow_mutations`, since making the clicks in a spec would send it.
+
+The journal and the PR body's flow map name the clicked controls. A name that holds
+the site's host name, in any case, or something shaped like a credential, such as an
+account button named by an email address, is left out of both. Nothing recognizes a
+person's name or a phone number, so check the flow map before the PR goes public.
 
 ## Config
 
@@ -162,7 +261,7 @@ name the report prints:
 | Rejection | Meaning |
 | --- | --- |
 | `flaky` | Did not pass three times in a row against the live target. |
-| `no_assertion` | Asserts nothing a regression could break: no visible state change, no network response, no URL change. |
+| `no_assertion` | Asserts nothing a regression could break: no visible state change, no network response, no URL change. For a page only a click reaches, also a spec that never opens it or checks its address. |
 | `action_removable` | Still passed with its main action commented out. This is the end to end analogue of the mutation spot-check, and it is the one that catches a spec that only proves the page loaded. |
 | `mutation_not_allowed` | Uses a mutating element on a route outside `allow_mutations`. |
 | `credential_in_spec` | Contains something shaped like an email, password, cookie or token. Refused before it is ever written. |
@@ -234,7 +333,7 @@ The gate's config keys, under `explore:`:
 
 `covergen pr --from <journal>` builds it from an explore journal alone
 (`exploreBody` in `src/journal.ts`): the flow map (every route crawled, its value,
-why, covered before the run and covered now), one row per spec written with its
+why, the clicks that reached it when no link did, covered before the run and covered now), one row per spec written with its
 route, its passes (`k` of `k`) and the action whose removal broke it, the flows
 the gate refused with their verdict names, and one line naming the seven rules.
 Nothing is regenerated or re-run to build it.
@@ -249,7 +348,7 @@ Logs in with the storage state, checks the first page is a logged-in page, crawl
 up to `max_pages` internal links and seeded routes read-only, clicks for more when
 `max_clicks` is set, records routes and
 interactive elements, matches them against the `page.goto` and
-`getByRole` targets in the repo's existing specs, and prints the uncovered-flow
+`getByRole` targets and address checks in the repo's existing specs, and prints the uncovered-flow
 report. Then, for the open flows (not covered, with at least one target), best
 value first and at most `--limit` (default `explore.max_specs`), it builds the
 flow prompt, asks the configured generator backend for one spec, runs it through
@@ -259,9 +358,9 @@ targeted flow, the paths written, the journal path and the `covergen pr --from`
 line that opens the draft PR. Explore never pushes, branches or opens a PR.
 
 The journal at `<state dir>/runs/<id>.json` carries `kind: "explore"`, the flow
-map capped at `max_pages`, each accepted spec with its route, value, reasons,
+map capped at `max_pages` (with the clicks that reached a page, in words), each accepted spec with its route, value, reasons,
 passes and removed action, and each rejected flow with its verdict. It is
-rewritten after every gate decision and holds routes only, never the base URL or
+rewritten after every gate decision and holds routes, never the base URL or
 the session path. The run stops between flows at `sweep.max_tokens_per_run` and
 `sweep.max_minutes`; SIGINT or SIGTERM marks the journal aborted and keeps the
 specs already written. Exit 0 with a spec written, 2 with none, 130 on a signal
@@ -278,8 +377,8 @@ stops after the report: it generates nothing and writes nothing.
 | `src/explore.ts` | Flow model, route normalization, scope and ignore matching, crawl, ranking, report |
 | `src/explore-html.ts` | HTML to snapshot (title, links, role and accessible-name elements), the aria snapshot parser and merge, plus a static HTTP reader |
 | `src/explore-browser.ts` | Chromium reader: storage state in, `page.content()` into the same parser, names corrected by one aria snapshot per page; the click attempt and its guard |
-| `src/explore-specs.ts` | Scan existing specs for `page.goto` and `getByRole` targets, index them |
-| `src/explore-prompt.ts` | Prompt blocks for one flow: idiom pack, rules and format; a style spec and the flow map; the target |
+| `src/explore-specs.ts` | Scan existing specs for `page.goto`, address checks and `getByRole` targets, index them |
+| `src/explore-prompt.ts` | Prompt blocks for one flow: idiom pack, rules and format; a style spec and the flow map; the target and the clicks that reach it |
 | `src/explore-rules.ts` | The seven rejections as ids with prompt-ready descriptions |
 | `src/explore-generate.ts` | One flow prompt to a `FlowCandidate` through any backend's `continueChat`, the shape check, spec paths |
 | `src/explore-gate.ts` | The end to end gate: static rules, pass^k, the action-removal check |
@@ -328,15 +427,29 @@ explore: / action_removable (line 5)  [gate, round by round: action_removable, a
 explore: /notes/new accepted, wrote e2e/covergen/notes-new.spec.ts  [gate, round by round: accepted]
 explore: /settings/profile credential_in_spec (line 5)  [gate, round by round: credential_in_spec, ...]
 explore: /notes/:id mutation_not_allowed (line 5)  [gate, round by round: mutation_not_allowed, ...]
+explore: /reminders accepted, wrote e2e/covergen/reminders.spec.ts  [gate, round by round: test_failed, accepted]
 explore: /settings accepted, wrote e2e/covergen/settings.spec.ts  [gate, round by round: no_assertion, accepted]
+explore: /activity accepted, wrote e2e/covergen/activity.spec.ts  [gate, round by round: test_failed, accepted]
 explore: /archive off_site (line 5)  [gate, round by round: off_site, ...]
 ```
 
 before them the flow map (`/notes` covered by the fixture's one existing spec,
-`/archive` reached only through the sitemap), and after them the PR body
+`/archive` and `/reminders` reached only through the sitemap, `/activity` only through the Account
+menu) with the clicks that found it:
+
+```
+/activity: button "Account", then menuitem "Activity" on /, cannot be opened directly
+clicks: 5 tried, 1 page found, 0 requests blocked, 3 controls skipped as mutating
+```
+
+and after them the PR body
 preview with each accepted spec's 3 of 3 passes and the action whose removal
 broke it. `/settings` shows the repair loop: a title-only spec refused as
-`no_assertion`, then a repaired one accepted. The script exits 1 when any
+`no_assertion`, then a repaired one accepted. `/activity` shows it for a page only a
+click reaches: the server answers 404 for its address, so the first spec, which
+opens it, fails, and the second starts on `/` and clicks. `/reminders` shows it for a
+button only a tab shows: the first spec looks for the button without opening the tab
+and fails, and the second clicks the tab first. The script exits 1 when any
 expected verdict is missing, and `src/explore-demo.test.ts` asserts the same
 under `npm test`. Nothing is written into the checkout.
 
@@ -349,8 +462,11 @@ under `npm test`. Nothing is written into the checkout.
   accessibility tree's name win where the two disagree; elements only the tree
   lists (shadow DOM, custom elements) are added and treated as writes unless they
   are plain links. Still approximate: the parser pairs elements with the tree by
-  role and order, so a page whose DOM order differs from its tree order can pair
-  the wrong two, and CSS-generated text and `aria-hidden` subtrees are only right
+  role and order, so a page whose DOM order differs from its tree order, or that
+  hides one control before another of its role, can pair the wrong two. With
+  `max_clicks` set the elements are paired by name first, but which controls to click
+  is still decided on the pairing by order, so a control after a hidden one that
+  writes may go untried. And CSS-generated text and `aria-hidden` subtrees are only right
   through the browser reader.
 - **Client-side routing produces no links.** A router that pushes state from a
   click leaves nothing in the DOM to follow. `seed_routes` and `sitemap: true`

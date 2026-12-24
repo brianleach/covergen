@@ -14,9 +14,12 @@
  * (EXPLORE_SHARED_ROUNDS). The defaults are the unit pipeline's.
  */
 
+import { clickSteps, controlWords, wayIn } from "./explore.js";
+import type { Control } from "./explore.js";
 import type { FlowGateResult } from "./explore-gate.js";
+import { actedTargets, arrivalViolation, targetMatches } from "./explore-rules.js";
 import type { RuleContext } from "./explore-rules.js";
-import { indexSpecs, scanSpec } from "./explore-specs.js";
+import { indexSpecs, maskLiterals, scanSpec, specAddresses, targetKey } from "./explore-specs.js";
 import { COUNTING_MATCHERS } from "./explore-steps.js";
 import { extractCode, hashCode, type Generator } from "./generate.js";
 import type { Candidate, FlowCandidate, GateResult, PromptBlocks, PromptMessage } from "./types.js";
@@ -343,6 +346,36 @@ export type ExploreRepairContext = Pick<RuleContext, "storageStateEnv" | "flow" 
 const listElements = (elements: readonly { role: string; name: string; route?: string }[]): string =>
   elements.length > 0 ? elements.map((e) => `- ${e.role} "${e.name}"${e.route ? ` on ${e.route}` : ""}`).join("\n") : "- (none)";
 
+/** The way in to a page that only clicks open, naming a `goto` on it as the cause when the spec has one. */
+function clickPathNote(candidate: FlowCandidate, ctx: ExploreRepairContext): string[] {
+  const { route, via } = ctx.flow;
+  if (!via || via.direct) return [];
+  const code = maskLiterals(candidate.code);
+  // Only a goto that runs: an arrival check names the route too, and a repaired spec may keep the old goto in a comment.
+  const opened = specAddresses(candidate.code, ctx.baseUrl).some((a) => a.route === route && code.startsWith("goto", a.index));
+  return [
+    `${opened ? `The cause is page.goto("${route}"): that page cannot be opened by its address.` : `${route} cannot be opened by its address.`} Start with ${clickSteps({ route, via })}`,
+  ];
+}
+
+/** The clicks a spec left out: it names a target they show, and never makes them. Read from the spec, not from the runner's error. */
+function shownByNote(candidate: FlowCandidate, { flow, baseUrl }: ExploreRepairContext): string[] {
+  const masked = maskLiterals(candidate.code);
+  // An action in a comment did not run.
+  const acted = actedTargets(candidate.code).filter((t) => masked.startsWith("getByRole", t.index));
+  const named = new Set(scanSpec({ path: "", text: candidate.code }, baseUrl).targets);
+  // getByRole finds "History" by a part of it, unless the spec asks for the exact name.
+  const clicked = (c: Control): boolean =>
+    acted.some((t) => targetMatches(t, c) || (!t.pattern && t.role === c.role && c.name.toLowerCase().includes(t.name.trim().toLowerCase())));
+  return flow.targets.flatMap((e) => {
+    if (!e.behind || !(named.has(targetKey(e.role, e.name)) || acted.some((t) => targetMatches(t, e)))) return [];
+    const missed = e.behind.filter((c) => !clicked(c));
+    if (missed.length === 0) return [];
+    const path = e.behind.length > 1 ? ` The clicks in order: ${controlWords(e.behind)}.` : "";
+    return [`${e.role} "${e.name}" is on the page only after a click, and the spec never clicks ${controlWords(missed)} by role and name. Click that first.${path}`];
+  });
+}
+
 /**
  * The user turn for one repair round of an end to end spec. Every error it
  * quotes is already scrubbed of the base URL and the session path, and a rule
@@ -353,6 +386,7 @@ export function exploreRepairMessage(candidate: FlowCandidate, result: FlowGateR
   const errorBlock = error ? ["", "```", error, "```"].join("\n") : "";
   const at = result.line ? ` at line ${result.line}` : "";
   const counting = [...COUNTING_MATCHERS].join(", ");
+  const path = [...clickPathNote(candidate, ctx), ...shownByNote(candidate, ctx)];
 
   switch (result.status) {
     case "credential_in_spec":
@@ -396,6 +430,10 @@ export function exploreRepairMessage(candidate: FlowCandidate, result: FlowGateR
     }
     case "no_assertion":
     case "action_removable": {
+      const missed = result.status === "no_assertion" ? arrivalViolation(candidate.code, ctx) : undefined;
+      if (missed && ctx.flow.via && error === missed.message) {
+        return [`That spec was refused: ${missed.message}, so it does not test that page.`, "", wayIn({ ...ctx.flow, via: ctx.flow.via }), SPEC_BLOCK].join("\n");
+      }
       const what =
         result.status === "action_removable" && result.verb
           ? `With its main action, the ${result.verb} on line ${result.line}, commented out, ${error?.includes("did not build") ? "the spec did not build, so the check could not tell whether it protects anything" : "the spec still passed, so it checks nothing that action does"}.`
@@ -412,12 +450,13 @@ export function exploreRepairMessage(candidate: FlowCandidate, result: FlowGateR
         `That spec passed and then failed on a repeat run against the live target. The failing run said:${errorBlock}`,
         "",
         "Wait with web-first assertions (await expect(locator).toBeVisible(), toHaveURL, toHaveText) instead of timers, waitForTimeout or fixed sleeps, and do not depend on data a previous run left behind.",
+        ...path,
         SPEC_BLOCK,
       ].join("\n");
     case "build_failed":
       return [`That spec did not build. The runner said:${errorBlock}`, "", `Fix the cause, not the symptom. ${SPEC_BLOCK}`].join("\n");
     case "test_failed":
-      return [`That spec failed against the live target. The runner said:${errorBlock}`, "", "The site is correct; the spec's locators, waits or expectations are wrong. Fix them.", SPEC_BLOCK].join("\n");
+      return [`That spec failed against the live target. The runner said:${errorBlock}`, "", "The site is correct; the spec's locators, waits or expectations are wrong. Fix them.", ...path, SPEC_BLOCK].join("\n");
     default:
       return SPEC_BLOCK;
   }

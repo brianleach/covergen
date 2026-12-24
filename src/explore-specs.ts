@@ -16,7 +16,7 @@
 
 import { glob, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { normalizeRoute } from "./explore.js";
+import { normalizeRoute, PATTERN } from "./explore.js";
 import type { FlowElement, SpecCoverage } from "./explore.js";
 
 /** One spec file as the scanner sees it. */
@@ -38,6 +38,9 @@ const NEGATED = /\.\s*not\s*$/;
 /** What may stand before a `/` that opens a regex. After anything else it divides. */
 const BEFORE_REGEX = /(?:^|[(,=:[!&|?{};+\-*%<>~^]|\b(?:return|await|case|typeof))\s*$/;
 const REGEX = /\/(?![/*])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\[\n])+\//y;
+
+/** A regex that is only a path: plain characters and escaped punctuation, nothing that varies. */
+const LITERAL_PATH = /^\/(?:[\w~%@,:;&=!'/-]|\\[.*+?^${}()|[\]])+$/;
 
 const collapse = (value: string): string => value.trim().replaceAll(/\s+/g, " ");
 
@@ -118,9 +121,11 @@ function arrivalAddress(text: string, masked: string, open: number): Address | u
   if (close === -1 || flags === undefined) return undefined;
   const raw = text.slice(open + 1, close);
   if (quote === "/") {
-    const path = raw.replace(/^\^/, "").replace(/\$$/, "").replaceAll("\\/", "/");
+    const from = raw.startsWith(PATTERN.start) ? PATTERN.start.length : 0;
+    const end = raw.endsWith(PATTERN.end) ? -PATTERN.end.length : undefined;
+    const path = raw.slice(from, end).replaceAll(PATTERN.id, ":id").replace(/^\^/, "").replace(/\$$/, "").replaceAll("\\/", "/");
     // A lone slash matches every address that ends in one, so it names no page.
-    return /^\/[\w~%@,/-]+$/.test(path) ? { path, fits: new RegExp(raw, flags.includes("i") ? "i" : "") } : undefined;
+    return LITERAL_PATH.test(path) ? { path: path.replaceAll(/\\(.)/g, "$1"), fits: new RegExp(raw, flags.includes("i") ? "i" : "") } : undefined;
   }
   const { path: full, fits } = plainAddress(raw);
   const bare = full.replace(/[?#].*$/s, "");

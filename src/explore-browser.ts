@@ -20,7 +20,7 @@
 
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Browser, BrowserContext, Page, Request } from "playwright-core";
-import { mergeAriaNames, parseAriaSnapshot, parseSnapshot } from "./explore-html.js";
+import { ACTS_ATTR, listedRoles, listElements, mergeAriaNames, parseAriaSnapshot, parseSnapshot, unquoteAria } from "./explore-html.js";
 import { inScope, type ClickResult, type Control, type PageReader, type PageSnapshot } from "./explore.js";
 
 /** The base origin, minus the route patterns a click must not open. */
@@ -96,6 +96,28 @@ const IN_PAGE_GUARD = `(() => {
 const START_CLICKING = `window[Symbol.for("covergen.clicking")] = true`;
 /** Turns the in-page guard on, and says whether the frame had already opened a channel it cannot cover. */
 const START_AND_CHECK = `${START_CLICKING}, window[Symbol.for("covergen.channel")] === true`;
+
+/**
+ * The page's HTML with what each control does in an attribute: its handler, and
+ * where it would submit. Only a handler set as an attribute or as a property can be
+ * read. It writes on a copy in a document of its own, where nothing loads or runs.
+ */
+const HTML_WITH_ACTS = `(() => {
+  const copy = document.implementation.createHTMLDocument("").importNode(document.documentElement, true);
+  const live = document.documentElement.querySelectorAll("*");
+  const own = (el, name) => { try { return el[name]; } catch { return undefined; } };
+  copy.querySelectorAll("*").forEach((el, i) => {
+    const from = live[i];
+    const form = own(from, "form");
+    const acts = [
+      typeof own(from, "onclick") === "function" ? String(from.onclick) : "",
+      form ? [form.getAttribute("method"), form.getAttribute("action")].join(" ") : "",
+      from.getAttribute("formmethod"), from.getAttribute("formaction"),
+    ].map((part) => part ?? "");
+    if (acts.some((part) => part !== "")) el.setAttribute("${ACTS_ATTR}", encodeURIComponent(acts.join("\\n")));
+  });
+  return copy.outerHTML;
+})()`;
 
 /**
  * Install the click guard on a browser that has no page yet. Nothing is blocked
@@ -215,15 +237,20 @@ export async function openBrowserReader(options: BrowserReaderOptions = {}): Pro
     await page.waitForLoadState("networkidle", { timeout }).catch(() => undefined);
     return response?.status();
   };
-  const snapshotOf = async (page: Page): Promise<{ page: PageSnapshot; corrected?: number; appended?: number }> => {
-    const snapshot = parseSnapshot(await page.content(), page.url());
+  /** `acts` is for a page the click guard holds: it also reads what each control does. */
+  const snapshotOf = async (page: Page, acts = false): Promise<{ page: PageSnapshot; corrected?: number; appended?: number }> => {
+    const { traits, ...snapshot } = parseSnapshot(await page.content(), page.url());
+    // A page this fails on is listed without it.
+    const html = acts ? await page.evaluate<string>(HTML_WITH_ACTS).catch(() => undefined) : undefined;
+    const parsed = html === undefined ? { ...snapshot, traits } : parseSnapshot(html, page.url());
     // One round trip per page, never per element. A page the snapshot fails
     // on keeps the parser's names rather than failing the crawl.
     const tree = await page.locator("body").ariaSnapshot({ timeout }).catch(() => undefined);
     if (tree === undefined) return { page: snapshot };
     const visible = parseAriaSnapshot(tree);
     const { elements, corrected, appended } = mergeAriaNames(snapshot.elements, visible);
-    return { page: { ...snapshot, elements, visible }, corrected, appended };
+    const listed = listElements(parsed, parseAriaSnapshot(unquoteAria(tree), listedRoles(parsed.elements)));
+    return { page: { ...snapshot, elements, visible, listed }, corrected, appended };
   };
 
   const click = (scope: ClickScope): PageReader["click"] => async (url, clicks) => {
@@ -234,22 +261,34 @@ export async function openBrowserReader(options: BrowserReaderOptions = {}): Pro
       // A service worker outlives its page and opens sockets nothing here can see.
       const attempt = await own.newContext({ ...session, serviceWorkers: "block", acceptDownloads: false });
       const guard = await guardBrowser(own, attempt, scope);
-      const run = async (): Promise<Omit<ClickResult, "blocked">> => {
+      const sent: number[] = [];
+      const unassigned = (): number => guard.blocked() - sent.reduce((sum, n) => sum + n, 0);
+      const run = async (): Promise<Omit<ClickResult, "blocked" | "sent">> => {
         const page = await attempt.newPage();
         await open(page, url);
         if (!(await guard.start(timeout))) return { unguarded: true };
         const quiet = watchQuiet(attempt);
-        for (const control of clicks) {
+        let before: PageSnapshot | undefined;
+        for (const [i, control] of clicks.entries()) {
+          // What is there just before the last click was not shown by it, however late it came.
+          if (i === clicks.length - 1) before = await snapshotOf(page, true).then((s) => s.page, () => undefined);
           if (!(await clickControl(page, control, Math.min(timeout, CLICK_TIMEOUT_MS)))) return {};
           await quiet();
+          sent.push(unassigned());
         }
-        return { page: (await snapshotOf(page)).page };
+        return { page: (await snapshotOf(page, true)).page, before };
       };
       // A click that timed out or closed its page found nothing; the crawl behind it still
       // stands. The deadline is for a script that never returns, which no read of the page
       // survives; twice the timeout leaves room for a page whose network never idles.
       const result = await Promise.race([run().catch(() => ({})), sleep(2 * timeout, {}, { ref: false })]);
-      return { ...result, blocked: guard.blocked() };
+      // What came after the last count belongs to the click being tried, or else to the last one made.
+      const late = unassigned();
+      if (late > 0) {
+        const at = Math.min(sent.length, clicks.length - 1);
+        sent[at] = (sent[at] ?? 0) + late;
+      }
+      return { ...result, blocked: guard.blocked(), sent };
     } finally {
       await own.close();
     }

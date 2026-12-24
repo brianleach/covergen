@@ -1,0 +1,10 @@
+```ts
+import { expect, test } from "@playwright/test";
+
+test("past reminders can show their dates", async ({ page }) => {
+  await page.goto("/reminders");
+  await expect(page.getByRole("button", { name: "Show dates" })).toBeVisible();
+  await page.getByRole("button", { name: "Show dates" }).click();
+  await expect(page.getByText("on 3 March")).toBeVisible();
+});
+```
