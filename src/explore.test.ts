@@ -961,8 +961,22 @@ describe.skipIf(!hasBrowser)("clicking in a real browser", () => {
 
   it("does not take a click that never landed as proof that a control sends nothing", async () => {
     // Account writes on /bar, and is not clicked on a page with a worker nor under a cover that outlasts the click.
-    const { pages, clicks } = await crawlSite(reader, { baseUrl: `${origin}/bar`, maxPages: 20, ignore: IGNORE, maxClicks: 3 });
-    expect(clicks).toMatchObject({ tried: 3, blocked: 2, unguarded: 1 });
+    const tried: [string, ClickResult][] = [];
+    const watched: PageReader = {
+      ...reader,
+      async click(url, controls) {
+        const result = await reader.click(url, controls);
+        tried.push([`${new URL(url).pathname} ${controls.map((c) => c.name).join(" > ")}`, result]);
+        return result;
+      },
+    };
+    const { pages } = await crawlSite(watched, { baseUrl: `${origin}/bar`, maxPages: 20, ignore: IGNORE, maxClicks: 4 });
+    expect(tried).toEqual([
+      ["/bar Account", expect.objectContaining({ sent: [2] })],
+      ["/bar Filter", expect.objectContaining({ sent: [0] })],
+      ["/bar-worker Account", { blocked: 0, sent: [], unguarded: true }],
+      ["/bar-covered Account", { blocked: 0, sent: [] }],
+    ]);
     expect(pages.map((p) => [new URL(p.url).pathname, p.elements.find((e) => e.name === "Account")?.sent])).toEqual([
       ["/bar", 2],
       ["/bar-worker", 2],
