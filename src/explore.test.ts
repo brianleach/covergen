@@ -7,6 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { browserAvailable, openBrowserReader } from "./explore-browser.js";
 import { parseSnapshot, staticReader } from "./explore-html.js";
 import { buildFlowPromptBlocks } from "./explore-prompt.js";
+import { mutationViolation } from "./explore-rules.js";
 import { indexSpecs } from "./explore-specs.js";
 import {
   buildFlows,
@@ -746,6 +747,27 @@ describe("controls a click shows on the same page", () => {
     expect(pages[0]?.elements.map((e) => [e.name, e.behind?.map((c) => c.name)])).toEqual([["Open", undefined], ["Next", undefined], ["Inside", ["Open"]]]);
   });
 
+  it("takes a name for a write when what has it after a click writes, on the next record's page too", async () => {
+    const el = (name: string, mutating = false) => ({ ...button(name), mutating, visible: true });
+    const snap = (id: number, ...listed: ReturnType<typeof el>[]): PageSnapshot => ({
+      url: `https://app.test/items/${id}`, title: "", links: [], elements: listed, visible: listed.map(({ role, name }) => ({ role, name })), listed,
+    });
+    const at = async (after: PageSnapshot, before?: PageSnapshot) => {
+      const reader: PageReader = {
+        read: async () => ({ ...snap(1, el("Go"), el("Save")), status: 200 }),
+        click: async (_, clicks) => ({ page: after, before: before ?? snap(1, el("Go"), el("Save")), blocked: 0, sent: clicks.map(() => 0) }),
+        close: async () => {},
+      };
+      const { pages, clicks } = await crawlSite(reader, { ...site, baseUrl: "https://app.test/items/1", maxClicks: 1 });
+      return [buildFlows(pages, site.baseUrl, indexSpecs([], site.baseUrl), [])[0]?.targets.map((e) => e.name), (clicks as ClickStats).sameName];
+    };
+    expect(await at(snap(1, el("Go"), el("Save")))).toEqual([["Go", "Save"], 0]);
+    expect(await at(snap(1, el("Go"), el("Save", true)))).toEqual([["Go"], 1]);
+    expect(await at(snap(2, el("Go"), el("Save", true), el("Other", true)))).toEqual([["Go"], 1]);
+    // It had come to write before the click, on its own, and still does.
+    expect(await at(snap(1, el("Go"), el("Save", true)), snap(1, el("Go"), el("Save", true)))).toEqual([["Go"], 1]);
+  });
+
   it("knows a hidden element again when a click shows it, and keeps the first way in and any sign that it writes", async () => {
     const el = (name: string, visible: boolean, over: Partial<FlowElement> & { parsedName?: string } = {}) => ({ ...button(name), mutating: false, visible, ...over });
     const open = [el("A", true), el("B", true)];
@@ -850,6 +872,29 @@ const PANELS = `<body>
   $("share").onclick = () => { post(); new WebSocket("ws://" + location.host + "/panel").onopen = (e) => e.target.send("panel"); add("Copy link"); };
   document.addEventListener("click", (e) => { if (e.target.textContent === "Older") location.href = "/panels/leave"; if (e.target.textContent === "Export") post(); });
 </script></body>`;
+/** Ways a click can leave a control on screen that has the name of one before it and does something else. */
+const SWAPS: Record<string, { opener: string; name: string; body: string; script: string }> = {
+  "a form in place of a plain button": {
+    opener: "History", name: "Save", body: `<section><button type="button">Save</button></section>`,
+    script: `document.querySelector("section").innerHTML = '<form method="post" action="/api/swap"><button>Save</button></form>'`,
+  },
+  "the next step of a wizard": {
+    opener: "Continue", name: "Continue", body: "",
+    script: `go.outerHTML = '<form method="post" action="/api/swap"><button>Continue</button></form>'`,
+  },
+  "a handler swapped in place": {
+    opener: "History", name: "Save", body: `<button type="button" id="save">Save</button><script>save.onclick = () => {};</script>`,
+    script: `save.onclick = () => fetch("/api/swap", { method: "POST" })`,
+  },
+  "a form given in place": {
+    opener: "History", name: "Save", body: `<button type="button" id="save">Save</button><form id="late" method="post" action="/api/swap"></form>`,
+    script: `save.type = "submit"; save.setAttribute("form", "late")`,
+  },
+  "a label moved to another control": {
+    opener: "History", name: "Save", body: `<button type="button" id="save" aria-label="Save">S</button><button type="button" aria-label="Send" id="send" onclick="fetch('/api/swap', { method: 'POST' })">P</button>`,
+    script: `save.setAttribute("aria-label", "Saved"); send.setAttribute("aria-label", "Save")`,
+  },
+};
 const COVER = `<div style="position:fixed;inset:0;z-index:9"></div>`;
 
 /**
@@ -858,6 +903,10 @@ const COVER = `<div style="position:fixed;inset:0;z-index:9"></div>`;
  */
 const CLICK_APP: Record<string, string> = {
   "/panels": PANELS,
+  "/quoted": `<body><button type="button">Sort: Newest</button><button type="button" id="menu">Menu</button><button type="button" id="keep">Keep</button>
+    <label>Attach <input type="file"></label><div hidden><button type="button">Don't "stop": {x} \\ #1</button></div><script>
+    keep.onclick = () => {};
+    menu.onclick = () => { document.querySelector("div").hidden = false; keep.setAttribute("aria-pressed", "true"); };</script></body>`,
   // Writes as it opens and as it is left, which is what a click that navigates in the middle of a crawl can meet.
   "/panels/leave": `<body><form method="post" action="/api/panel"></form><script>
     navigator.serviceWorker?.register("/service.js").catch(() => {});
@@ -997,6 +1046,10 @@ describe.skipIf(!hasBrowser)("clicking in a real browser", () => {
         const write = `const s = new WebSocket("ws://" + location.host + "/worker-socket"); s.onopen = () => s.send("from a worker"); fetch("/api/worker", { method: "POST" });`;
         return void res.end(path === "/shared.js" ? `onconnect = (e) => { e.ports[0].onmessage = () => { ${write} }; };` : `onmessage = () => { ${write} };`);
       }
+      const swap = SWAPS[decodeURIComponent(path.slice(6))];
+      if (path.startsWith("/swap/") && swap) {
+        return void res.writeHead(200, { "content-type": "text/html" }).end(`<body><button type="button" id="go">${swap.opener}</button>${swap.body}<script>go.onclick = () => { ${swap.script}; };</script></body>`);
+      }
       if (path.startsWith("/sandbox/")) {
         return void res.writeHead(200, { "content-type": "text/html" }).end(sandboxPage(decodeURIComponent(path.slice(9)), req.headers.host ?? ""));
       }
@@ -1078,6 +1131,35 @@ describe.skipIf(!hasBrowser)("clicking in a real browser", () => {
     expect((clicks as ClickStats).sameName).toBe(1);
     expect(writes()).toEqual([]);
   }, 240_000);
+
+  it.each(Object.keys(SWAPS))("does not take a control for the one its name had before the click: %s", async (way) => {
+    const { opener = "", name = "" } = SWAPS[way] ?? {};
+    const path = `/swap/${encodeURIComponent(way)}`;
+    seen.length = 0;
+    const { pages, clicks } = await crawlSite(reader, { baseUrl: origin + path, maxPages: 5, ignore: IGNORE, maxClicks: 4 });
+    const flows = buildFlows(pages, origin + path, indexSpecs([], origin), []);
+    const flow = flows[0] ?? expect.fail("no flow");
+    expect(flow.targets.map((e) => e.name)).not.toContain(name);
+    expect(flow.elements.find((e) => e.name === name)?.mutating).toBe(true);
+    expect((clicks as ClickStats).sameName).toBe(1);
+    const press = (control: string) => `await page.getByRole("button", { name: "${control}", exact: true }).click();`;
+    expect(mutationViolation(`await page.goto("${path}");\n${press(opener)}\n${press(name)}`, { baseUrl: origin, flow, flows })?.rule).toBe("mutation_not_allowed");
+    expect(writes()).toEqual([]);
+  }, 120_000);
+
+  it("does not hold back a control a click leaves as it was, nor lose one whose name the tree quotes, nor hide a file input", async () => {
+    seen.length = 0;
+    const { pages, clicks } = await crawlSite(reader, { baseUrl: `${origin}/quoted`, maxPages: 5, ignore: IGNORE, maxClicks: 4 });
+    const [flow] = buildFlows(pages, `${origin}/quoted`, indexSpecs([], origin), []);
+    expect(flow?.elements).toEqual([
+      { role: "button", name: "Sort: Newest", mutating: false },
+      { role: "button", name: "Menu", mutating: false },
+      { role: "button", name: "Keep", mutating: false },
+      { role: "button", name: "Attach", mutating: true },
+      { role: "button", name: `Don't "stop": {x} \\ #1`, mutating: false, behind: [button("Menu")] },
+    ]);
+    expect((clicks as ClickStats).sameName).toBe(0);
+  }, 60_000);
 
   it("lets no write out of a harmless-looking button: POST, beacon, open socket, new socket, frame or worker", async () => {
     seen.length = 0;

@@ -37,6 +37,8 @@ export interface ListedElement extends FlowElement {
   visible: boolean;
   /** The name the HTML parser gave it, when the accessibility tree has another. */
   parsedName?: string;
+  /** What using it does, as far as the page says: its handler, and the form it submits. Compared, never shown. */
+  acts?: string;
 }
 
 /** A control addressed by role and exact name, which is how a click finds it again. */
@@ -290,7 +292,7 @@ interface Shown {
   elements: Map<string, ListedElement & { behind: Control[] }>;
   /** Names a click put on the page a second time. */
   sameName: Set<string>;
-  /** Of those, the ones with a control that writes. */
+  /** Names already there that a control that writes, or may, came to have too, or instead. */
   writes: Set<string>;
 }
 
@@ -302,13 +304,24 @@ const pathOf = (url: string): string => new URL(url).pathname.replace(/\/+$/, ""
 
 /** Note the controls one attempt put on `page`, which `behind` are the clicks of. It reads what the attempt returned and clicks nothing. */
 function noteShown(shown: Shown, page: PageSnapshot, { before, page: after }: ClickResult, behind: Control[]): void {
-  if (!page.listed || !after?.listed || pathOf(after.url) !== pathOf(page.url)) return;
+  if (!page.listed || !after?.listed) return;
+  const samePage = pathOf(after.url) === pathOf(page.url);
   const onScreen = (snapshot: PageSnapshot | undefined, key: string): ListedElement[] => (snapshot?.listed ?? []).filter((e) => e.visible && nameKey(e) === key);
   for (const key of new Set(after.listed.filter((e) => e.visible).map(nameKey))) {
     const now = onScreen(after, key);
     const had = Math.max(onScreen(page, key).length, onScreen(before, key).length);
-    if (now.length <= had) continue;
     const mutating = now.some((e) => e.mutating);
+    const listed = [...onScreen(page, key), ...(shown.elements.has(key) ? [shown.elements.get(key) as ListedElement] : [])];
+    // No more of them, and still not the same control: a click can put a submit button in the
+    // place of a plain one, or give the one there another handler, which nothing has tried.
+    const does = onScreen(before, key).map((e) => e.acts);
+    const changed = does.length > 0 && now.some((e) => e.acts !== undefined && !does.includes(e.acts));
+    if (now.length <= had || !samePage) {
+      if (listed.length === 0 || listed.some((e) => e.mutating) || !(mutating || changed)) continue;
+      shown.sameName.add(key);
+      shown.writes.add(key);
+      continue;
+    }
     if (had > 0 || now.length > 1) {
       shown.sameName.add(key);
       if (mutating) shown.writes.add(key);
@@ -326,7 +339,7 @@ function elementsWithShown(page: PageSnapshot, shown: Shown | undefined): FlowEl
   if (!page.listed) return page.elements;
   const left = new Map(shown?.elements);
   const named = new Set([...page.listed.filter((e) => e.visible).map(nameKey), ...left.keys()]);
-  const elements: FlowElement[] = page.listed.flatMap(({ visible, parsedName: _, ...element }) => {
+  const elements: FlowElement[] = page.listed.flatMap(({ visible, parsedName: _, acts: __, ...element }) => {
     if (visible) return element;
     const found = [...left].find(([key, s]) => key === nameKey(element) || (s.role === element.role && s.parsedName === element.name));
     // Shown under a name that is taken, so it is counted and not listed. If it writes, `writes` has it.

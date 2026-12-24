@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { listElements, mergeAriaNames, parseAriaSnapshot, parseSnapshot } from "./explore-html.js";
+import { listElements, mergeAriaNames, unquoteAria, parseAriaSnapshot, parseSnapshot } from "./explore-html.js";
 
 const names = (html: string) => parseSnapshot(`<html><body>${html}</body></html>`, "https://app.test/").elements.map((e) => `${e.role}:${e.name}`);
 
@@ -84,10 +84,31 @@ describe("mergeAriaNames", () => {
   });
 });
 
+describe("unquoteAria", () => {
+  it("reads the lines Playwright quotes, nested and escaped, and leaves the others", () => {
+    // Printed by Playwright 1.65 for controls with these names.
+    const text = [
+      `- 'button "Off: x" [disabled]': z`,
+      `- 'button "Kids: y"':`,
+      `  - 'link "Tag #1"':`,
+      `    - /url: "/a: b"`,
+      `  - 'button "Don\'\'t: stop"'`,
+      `- 'button "Say \\"hi\\": now"'`,
+      `- 'button "back\\\\slash: {x}"'`,
+      `- button "'quoted'"`,
+      `- text: it's 'fine'`,
+    ].join("\n");
+    expect(parseAriaSnapshot(text).map((e) => e.name)).toEqual(["'quoted'"]);
+    expect(parseAriaSnapshot(unquoteAria(text)).map((e) => `${e.role} ${e.name}`)).toEqual([
+      "button Off: x", "button Kids: y", "link Tag #1", "button Don't: stop", 'button Say "hi": now', "button back\\slash: {x}", "button 'quoted'",
+    ]);
+  });
+});
+
 describe("listElements", () => {
   const el = (name: string, mutating = false, role = "button") => ({ role, name, mutating });
   const list = (parsed: ReturnType<typeof el>[], ...tree: [role: string, name: string][]) =>
-    listElements(parsed, tree.map(([role, name]) => ({ role, name }))).map((e) => [e.role, e.name, e.mutating, e.visible]);
+    listElements({ elements: parsed, traits: [] }, tree.map(([role, name]) => ({ role, name }))).map((e) => [e.role, e.name, e.mutating, e.visible]);
 
   it("does not give a hidden control's flag, or its place, to the next one", () => {
     // mergeAriaNames pairs these by order, which leaves a harmless "Save" and a Close that writes.
@@ -99,7 +120,7 @@ describe("listElements", () => {
   });
 
   it("takes the tree's name when the counts agree, and remembers the parser's", () => {
-    expect(listElements([el("x"), el("Close")], [{ role: "button", name: "Close" }, { role: "button", name: "Remove" }])).toEqual([
+    expect(listElements({ elements: [el("x"), el("Close")], traits: [] }, [{ role: "button", name: "Close" }, { role: "button", name: "Remove" }])).toEqual([
       { role: "button", name: "Remove", parsedName: "x", mutating: true, visible: true },
       { role: "button", name: "Close", mutating: false, visible: true },
     ]);
@@ -109,6 +130,12 @@ describe("listElements", () => {
     expect(list([el(""), el("Go", true)], ["button", "Open"])).toEqual([["button", "Open", true, true], ["button", "Go", true, false]]);
     expect(list([el("")], ["button", "Open"], ["button", "Pin"])).toEqual([["button", "Open", true, true], ["button", "Pin", true, true]]);
     expect(list([el("", false, "link")], ["link", "Open"], ["link", "Pin"])).toEqual([["link", "Open", false, true], ["link", "Pin", false, true]]);
+  });
+
+  it("counts a control owned by a form elsewhere, and a file input, as a write", () => {
+    const page = parseSnapshot(`<button form="late">Go</button><button form="">Stay</button><label>Up <input type="file"></label><form id="late"></form>`, "http://x.test/");
+    const tree = [{ role: "button", name: "Go" }, { role: "button", name: "Stay" }, { role: "button", name: "Up" }];
+    expect(listElements(page, tree)).toEqual(tree.map((c, i) => ({ ...c, mutating: i !== 1, visible: true })));
   });
 
   it("adds what only the tree has when it is interactive, and knows a search box by its narrower role", () => {

@@ -119,19 +119,32 @@ function nameOf(attrs: Record<string, string>, text: string, label: string | und
   return "";
 }
 
+/** The attribute the browser reader adds, in a copy of the page, with what a control does when it is used. */
+export const ACTS_ATTR = "data-covergen-acts";
+
+/** What the markup says about an element that `FlowElement` does not hold, for listElements alone. */
+interface Trait {
+  /** A `form` attribute gives it to a form it is not inside. */
+  owned: boolean;
+  /** `<input type="file">`, which the accessibility tree calls a button. */
+  file: boolean;
+  acts?: string;
+}
+
 /**
  * Parse one page. `url` is the absolute URL it was read from, used to resolve
  * relative hrefs. Links are returned absolute and unfiltered; the crawl decides
  * which are in scope. Two passes: the first collects what other elements say
  * about a control (ids, labels), the second names each control from them.
  */
-export function parseSnapshot(page: string, url: string): PageSnapshot {
+export function parseSnapshot(page: string, url: string): PageSnapshot & { traits: Trait[] } {
   // Script and style bodies are not markup: a tag inside a string literal is not an element.
   const html = page.replaceAll(/<(script|style)\b[\s\S]*?<\/\1\s*>/gi, "");
   const title = collapse(decodeText(html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] ?? ""));
   const sources = collectNameSources(html);
   const links: string[] = [];
   const elements: FlowElement[] = [];
+  const traits: Trait[] = [];
   let formDepth = 0;
   // The one open element still collecting its text, if any. Nesting an anchor in
   // a button is invalid HTML, so one slot is enough.
@@ -148,6 +161,7 @@ export function parseSnapshot(page: string, url: string): PageSnapshot {
     const submits = role === "button" && (attrs["type"] ?? "").toLowerCase() !== "button" && (attrs["type"] ?? "").toLowerCase() !== "reset";
     const mutating = (inForm && (role !== "link" || submits)) || DESTRUCTIVE.test(name);
     elements.push({ role, name, mutating });
+    traits.push({ owned: (attrs["form"] ?? "") !== "", file: attrs["type"]?.toLowerCase() === "file", acts: attrs[ACTS_ATTR] });
   };
 
   for (const match of html.matchAll(TAG)) {
@@ -178,7 +192,7 @@ export function parseSnapshot(page: string, url: string): PageSnapshot {
     if (tag === "a" || tag === "button") open = { tag, role, attrs, from: end, label };
     else push(role, attrs, "", label, formDepth > 0);
   }
-  return { url, title, links, elements };
+  return { url, title, links, elements, traits };
 }
 
 /** The roles worth a target. Structure (headings, lists, landmarks) and plain text are not. */
@@ -242,6 +256,15 @@ export function mergeAriaNames(
   return { elements, corrected, appended };
 }
 
+/**
+ * An aria snapshot with its quoted lines plain. Playwright prints a line as a YAML
+ * string, `- 'button "Sort: Newest"':`, when the name holds `: `, ` #`, a brace or
+ * a backtick, with any `'` doubled. parseAriaSnapshot does not know such a line.
+ */
+export function unquoteAria(text: string): string {
+  return text.replaceAll(/^(\s*- )'((?:[^'\n]|'')*)'/gm, (_, dash: string, line: string) => dash + line.replaceAll("''", "'"));
+}
+
 /** Roles the parser gives an input or a select that the accessibility tree may call something narrower, and what it may call them. */
 const GUESSED = new Set(["textbox", "combobox"]);
 const NARROWER = new Set(["searchbox", "spinbutton", "slider", "combobox", "listbox", "textbox"]);
@@ -257,13 +280,17 @@ export function listedRoles(parsed: readonly FlowElement[]): ReadonlySet<string>
  * alone, so a hidden element takes the name, and gives its `mutating` flag, to the
  * next one of its role. Here equal names pair first. What is left pairs by order
  * when the counts agree; when they do not, nothing says which is which, so each
- * name left in the tree counts as a write if any element it could be does.
+ * name left in the tree counts as a write if any element it could be does. So does
+ * a control a form owns from outside it, and a file input.
  */
-export function listElements(parsed: readonly FlowElement[], tree: readonly Control[]): ListedElement[] {
-  const out: ListedElement[] = parsed.map((e) => ({ ...e, visible: false }));
+export function listElements({ elements: parsed, traits }: { elements: readonly FlowElement[]; traits: readonly Trait[] }, tree: readonly Control[]): ListedElement[] {
+  const out: ListedElement[] = parsed.map((e, i) => {
+    const { owned, file, acts } = traits[i] ?? { owned: false, file: false };
+    return { ...e, role: file ? "button" : e.role, mutating: e.mutating || owned || file, visible: false, ...(acts ? { acts } : {}) };
+  });
   const extra: ListedElement[] = [];
   const treeOnly = ({ role, name }: Control): ListedElement => ({ role, name, mutating: role !== "link" || DESTRUCTIVE.test(name), visible: true });
-  for (const role of new Set([...parsed, ...tree].map((e) => e.role))) {
+  for (const role of new Set([...out, ...tree].map((e) => e.role))) {
     const names = tree.filter((c) => c.role === role);
     const unnamed: ListedElement[] = [];
     for (const element of out.filter((e) => e.role === role)) {

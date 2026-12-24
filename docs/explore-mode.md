@@ -178,6 +178,10 @@ page's elements with the click, or the two clicks, that showed it:
 - A control with the role and name of one already on the page is not listed again,
   since a spec could not tell the two apart. The summary line counts them, and if
   either one writes, both count as writing.
+- A name also counts as writing when a click puts another control in the place of the
+  one that had it, and the new one writes, or its click handler or form is not the one
+  that was there. Only a handler set as an attribute or as `onclick` can be read, so one
+  swapped with `addEventListener` goes unseen.
 - What writes is decided as anywhere else: a Delete button in a dialog is a target
   only on a route in `allow_mutations`. The same goes for anything shown by a click
   that sent something the crawl blocked, since a spec would have to make that click.
@@ -187,6 +191,8 @@ page's elements with the click, or the two clicks, that showed it:
 - A page that itself needs a click keeps the two apart: the way to the page, then the
   click on it. The crawl never makes more than two clicks in a row from an address
   that opens, so on a page two clicks away it opens no panel.
+- A control past the second click is never tried. If it writes only by its script, and
+  its name does not say so, it can become a target, and the generated spec would write.
 
 The prompt lists the elements on the page first, then each group under a line such as
 `After clicking tab "History":`. When a spec fails and it names a target behind a click
