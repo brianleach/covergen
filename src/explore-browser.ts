@@ -234,7 +234,9 @@ export async function openBrowserReader(options: BrowserReaderOptions = {}): Pro
       // A service worker outlives its page and opens sockets nothing here can see.
       const attempt = await own.newContext({ ...session, serviceWorkers: "block", acceptDownloads: false });
       const guard = await guardBrowser(own, attempt, scope);
-      const run = async (): Promise<Omit<ClickResult, "blocked">> => {
+      const sent: number[] = [];
+      const unassigned = (): number => guard.blocked() - sent.reduce((sum, n) => sum + n, 0);
+      const run = async (): Promise<Omit<ClickResult, "blocked" | "sent">> => {
         const page = await attempt.newPage();
         await open(page, url);
         if (!(await guard.start(timeout))) return { unguarded: true };
@@ -242,6 +244,7 @@ export async function openBrowserReader(options: BrowserReaderOptions = {}): Pro
         for (const control of clicks) {
           if (!(await clickControl(page, control, Math.min(timeout, CLICK_TIMEOUT_MS)))) return {};
           await quiet();
+          sent.push(unassigned());
         }
         return { page: (await snapshotOf(page)).page };
       };
@@ -249,7 +252,13 @@ export async function openBrowserReader(options: BrowserReaderOptions = {}): Pro
       // stands. The deadline is for a script that never returns, which no read of the page
       // survives; twice the timeout leaves room for a page whose network never idles.
       const result = await Promise.race([run().catch(() => ({})), sleep(2 * timeout, {}, { ref: false })]);
-      return { ...result, blocked: guard.blocked() };
+      // What came after the last count belongs to the click being tried, or else to the last one made.
+      const late = unassigned();
+      if (late > 0) {
+        const at = Math.min(sent.length, clicks.length - 1);
+        sent[at] = (sent[at] ?? 0) + late;
+      }
+      return { ...result, blocked: guard.blocked(), sent };
     } finally {
       await own.close();
     }

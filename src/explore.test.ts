@@ -355,14 +355,14 @@ function clickingReader(app: Record<string, AppPage>, calls: string[]): PageRead
     async click(url, clicks): Promise<ClickResult> {
       let route = new URL(url).pathname;
       calls.push(`click ${route} ${clicks.map((c) => c.name).join(" > ")}`);
-      if (app[route]?.unguarded) return { blocked: 0, unguarded: true };
+      if (app[route]?.unguarded) return { blocked: 0, sent: [], unguarded: true };
       let revealed: string[] = [];
       for (const { name } of clicks) {
         const to = app[route]?.on?.[name];
         if (typeof to === "string") route = to;
         revealed = Array.isArray(to) ? to : [];
       }
-      return { page: shot(route, revealed), blocked: 0 };
+      return { page: shot(route, revealed), blocked: 0, sent: clicks.map(() => 0) };
     },
     async close() {},
   };
@@ -441,7 +441,7 @@ describe("the click pass", () => {
   it("keeps what the guard stopped on the way, and does not target such a page unless it is writable", async () => {
     const app: Record<string, AppPage> = { "/": { controls: ["Reports"], on: { Reports: "/reports" } }, "/reports": { controls: ["Filter"] } };
     const inner = clickingReader(app, []);
-    const reader: PageReader = { ...inner, click: async (url, clicks) => ({ ...(await inner.click!(url, clicks)), blocked: 2 }) };
+    const reader: PageReader = { ...inner, click: async (url, clicks) => ({ ...(await inner.click!(url, clicks)), blocked: 2, sent: [2] }) };
     const { pages } = await crawlSite(reader, { ...site, maxClicks: 1 });
     expect(via(pages, "/reports")?.blocked).toBe(2);
     const reason = (allow: string[], list = pages) => {
@@ -462,11 +462,13 @@ describe("the click pass", () => {
     };
     const inner = clickingReader(app, []);
     // Account writes on / and not on /a; Share, shown by Menu, writes too.
-    const sends = (url: string, clicks: readonly { name: string }[]): number => {
-      const last = clicks.at(-1)?.name;
-      return (last === "Account" && url.endsWith("test/")) || last === "Share" ? 2 : 0;
+    const reader: PageReader = {
+      ...inner,
+      async click(url, clicks) {
+        const sent: number[] = clicks.map((c) => ((c.name === "Account" && url.endsWith("test/")) || c.name === "Share" ? 2 : 0));
+        return { ...(await inner.click!(url, clicks)), blocked: sent.reduce((a, b) => a + b, 0), sent };
+      },
     };
-    const reader: PageReader = { ...inner, click: async (url, clicks) => ({ ...(await inner.click!(url, clicks)), blocked: sends(url, clicks) }) };
     // Five clicks: Account, Menu, Filter and Share once each, then Account again on /a. /b keeps its own untried.
     const { pages, clicks } = await crawlSite(reader, { ...site, maxClicks: 5 });
     const flows = buildFlows(pages, site.baseUrl, indexSpecs([], site.baseUrl), ["/b"]);
@@ -476,6 +478,27 @@ describe("the click pass", () => {
     expect(flows.find((f) => f.route === "/")?.elements.find((e) => e.name === "Share")).toMatchObject({ mutating: true, sent: 2 });
     const report = renderReport(flows, { baseUrl: site.baseUrl, pages: 3, maxPages: 20, clicks });
     expect(report).toContain('\nbutton "Account": a click sent 2 requests the crawl blocked, so it counts as a write on /, /b\n');
+  });
+
+  it("blames the click that sent something, not the one after it, and clears a control only by a click that landed", async () => {
+    const app: Record<string, AppPage> = { "/": { controls: ["Account"], on: { Account: ["Log"] }, links: ["/a"] }, "/a": { controls: ["Account"] } };
+    for (const [onA, read] of [[[], true], [[0], false], [[0], true]] as const) {
+      const cleared = onA.length > 0 && read;
+      const inner = clickingReader(app, []);
+      const reader: PageReader = {
+        ...inner,
+        async click(url, clicks) {
+          const { page } = await inner.click!(url, clicks);
+          if (url.endsWith("/a")) return { ...(read ? { page } : {}), blocked: 0, sent: [...onA] };
+          return { page, blocked: 2, sent: clicks.map((_, i) => (i === 0 ? 2 : 0)) };
+        },
+      };
+      const { pages } = await crawlSite(reader, { ...site, maxClicks: 3 });
+      const element = (i: number, name: string) => pages[i]?.elements.find((e) => e.name === name);
+      expect(element(0, "Account")).toMatchObject({ mutating: true, sent: 2 });
+      expect(element(0, "Log")).toBeUndefined();
+      expect(element(1, "Account")?.sent).toBe(cleared ? undefined : 2);
+    }
   });
 
   it("starts a click path in the case the address has", async () => {
@@ -637,11 +660,20 @@ describe.skipIf(!hasBrowser)("the browser reader's aria correction", () => {
   }, 60_000);
 });
 
+const BAR = `<button type="button" id="account">Account</button><button type="button">Filter</button><script>
+  document.getElementById("account").onclick = () => { fetch("/seen", { method: "POST" }).catch(() => {}); navigator.sendBeacon("/seen", "x"); };
+</script>`;
+const COVER = `<div style="position:fixed;inset:0;z-index:9"></div>`;
+
 /**
  * An app whose controls do what a click can do to a server. Every request,
  * socket and socket message is recorded, so a write that got past the guard shows.
  */
 const CLICK_APP: Record<string, string> = {
+  "/bar": `<body>${BAR}<a href="/bar-worker">Worker</a><a href="/bar-covered">Covered</a></body>`,
+  "/bar-worker": `<body>${BAR}<script>new Worker("/worker.js")</script></body>`,
+  "/bar-covered": `<body>${BAR}${COVER}</body>`,
+  "/bar-noisy": `<body>${BAR}${COVER}<script>setTimeout(() => fetch("/seen", { method: "POST" }).catch(() => {}), 2500)</script></body>`,
   "/": `<html><body>
     <div role="tablist"><button role="tab" type="button" data-to="/reports">Reports</button></div>
     <button type="button" data-to="/team">Team</button>
@@ -872,7 +904,7 @@ describe.skipIf(!hasBrowser)("clicking in a real browser", () => {
     const hasty = await openBrowserReader({ timeoutMs: 3_000, scope: { baseUrl: `${origin}/`, ignore: IGNORE } });
     try {
       const started = performance.now();
-      expect(await hasty.click?.(`${origin}/forever`, [button("Go")])).toEqual({ blocked: 0 });
+      expect(await hasty.click?.(`${origin}/forever`, [button("Go")])).toEqual({ blocked: 0, sent: [0] });
       expect(performance.now() - started).toBeLessThan(15_000);
     } finally {
       await hasty.close();
@@ -922,10 +954,28 @@ describe.skipIf(!hasBrowser)("clicking in a real browser", () => {
   it("does not click on a page that has opened a worker, whose sockets nothing here can see", async () => {
     for (const path of ["/worker", "/shared"]) {
       seen.length = 0;
-      expect(await reader.click(origin + path, [button("Go")]), path).toEqual({ blocked: 0, unguarded: true });
+      expect(await reader.click(origin + path, [button("Go")]), path).toEqual({ blocked: 0, sent: [], unguarded: true });
       expect(writes(), path).toEqual([]);
     }
   }, 120_000);
+
+  it("does not take a click that never landed as proof that a control sends nothing", async () => {
+    // Account writes on /bar, and is not clicked on a page with a worker nor under a cover that outlasts the click.
+    const { pages, clicks } = await crawlSite(reader, { baseUrl: `${origin}/bar`, maxPages: 20, ignore: IGNORE, maxClicks: 3 });
+    expect(clicks).toMatchObject({ tried: 3, blocked: 2, unguarded: 1 });
+    expect(pages.map((p) => [new URL(p.url).pathname, p.elements.find((e) => e.name === "Account")?.sent])).toEqual([
+      ["/bar", 2],
+      ["/bar-worker", 2],
+      ["/bar-covered", 2],
+    ]);
+  }, 120_000);
+
+  it("counts click by click what was stopped", async () => {
+    const result = await reader.click(`${origin}/bar`, [button("Account"), button("Filter")]);
+    expect(result).toMatchObject({ blocked: 2, sent: [2, 0] });
+    // A request stopped while a click is being tried is that click's, whether or not it lands.
+    expect(await reader.click(`${origin}/bar-noisy`, [button("Account")])).toEqual({ blocked: 1, sent: [1] });
+  }, 60_000);
 
   it("runs no service worker, whose requests the guard would not see", async () => {
     seen.length = 0;

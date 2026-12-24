@@ -215,7 +215,7 @@ describe("runExplore", () => {
         const page = await inner.read(url);
         return new URL(url).pathname === "/" ? { ...page, elements: [...page.elements, tab], visible: [tab] } : page;
       },
-      click: async () => ({ page: { url: `${base}archive`, title: "Archive", links: [], elements: [], visible: [] }, blocked: 2 }),
+      click: async () => ({ page: { url: `${base}archive`, title: "Archive", links: [], elements: [], visible: [] }, blocked: 2, sent: [2] }),
     };
     const summary = await runExplore(runArgs(config, repo, { reader, maxSpecs: 0 }));
     expect(summary.report).toContain('/archive: tab "Archive" on /, cannot be opened directly\n');

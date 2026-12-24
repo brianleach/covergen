@@ -70,6 +70,11 @@ export interface ClickResult {
   page?: PageSnapshot;
   /** Requests, sockets and socket messages the guard stopped. */
   blocked: number;
+  /**
+   * The same count click by click, in order. A click that did not land has no
+   * entry, unless something was stopped while it was tried.
+   */
+  sent: number[];
   /** True when the page had opened a channel the guard cannot see into, so nothing was clicked. */
   unguarded?: boolean;
 }
@@ -256,7 +261,7 @@ interface Attempt {
   last: Control;
 }
 
-/** What clicking one control on one page made the guard stop, 0 included. */
+/** What one click that landed made the guard stop, 0 included. */
 interface Clicked {
   page: PageSnapshot;
   control: Control;
@@ -330,7 +335,14 @@ export async function crawlSite(
     const clicks = [...next.clicks, next.last];
     const result = await reader.click(next.url, clicks);
     stats.blocked += result.blocked;
-    clicked.push({ page: pages[next.page] as PageSnapshot, control: next.last, sent: result.blocked });
+    const start = pages.find((p) => p.url === next.url);
+    for (const [i, control] of clicks.entries()) {
+      const page = i === clicks.length - 1 ? pages[next.page] : start;
+      const sent = result.sent[i];
+      // No page read means the attempt was cut short, by a script that never returned for one, so a zero proves nothing.
+      const known = sent !== undefined && (sent > 0 || result.page !== undefined);
+      if (page && known) clicked.push({ page, control, sent });
+    }
     if (result.unguarded) {
       stats.unguarded += 1;
       pending = pending.filter((a) => a.url !== next.url);

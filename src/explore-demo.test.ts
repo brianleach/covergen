@@ -93,6 +93,7 @@ describe.skipIf(!hasBrowser)(`the explore demo${hasBrowser ? "" : ` (skipped: ${
   it("does not press a control the crawl saw write on a page any link reaches, unless that page is writable", async () => {
     const readOnly = await writing("Account", []);
     expect(readOnly.report).toContain('button "Account": a click sent 2 requests the crawl blocked, so it counts as a write on /, /activity\n');
+    expect(readOnly.report).not.toContain('menuitem "Activity": a click sent');
     // The canned spec for / presses Account, so it is refused before it runs.
     expect(readOnly.verdicts).toEqual({ "/": "mutation_not_allowed" });
     expect(readOnly.writes).toEqual([]);

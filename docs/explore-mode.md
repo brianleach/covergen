@@ -95,11 +95,12 @@ targets, so a generation pass would exercise the page without pressing Delete.
 A control counts as writing when it sits in a form, when its name reads
 destructive, when only the accessibility tree lists it, or when the crawl clicked it
 and the click guard (below) stopped something. The last counts on every page with a
-control of that role and name, except one where the crawl clicked it and nothing was
+control of that role and name, except one where a click on it landed and nothing was
 sent. A page is also not targeted when the clicks that reach it sent something,
 unless the page's route is in `allow_mutations`; allowing it allows those clicks. The
 report says so for each control and each page. A page that sends requests of its own
-while the crawl clicks looks the same, and is held back too.
+while the crawl clicks looks the same, and is held back too. So a site that posts on
+every click, as click analytics do, has every control the crawl clicked held back.
 
 The rest covergen cannot tell. A generated spec runs in the target's own Playwright
 with nothing guarding the network, so a harmless-looking control whose script sends a
