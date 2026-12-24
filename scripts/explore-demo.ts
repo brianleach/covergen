@@ -7,7 +7,8 @@
  * written), starts the sample app, writes a storage state carrying its
  * synthetic session cookie outside the copy, and runs `runExplore` with the
  * replay generator and the fixture's own `npx playwright test`, clicking a few
- * harmless controls to find the page no link reaches. Prints the flow
+ * harmless controls to find the page no link reaches and the button only a tab
+ * shows. Prints the flow
  * map, one verdict line per flow, the specs written and the PR body preview,
  * and exits 1 when any expected verdict is missing.
  */
@@ -35,10 +36,11 @@ export const EXPECTED: Readonly<Record<string, string>> = {
   "/settings/profile": "credential_in_spec",
   "/archive": "off_site",
   "/activity": "accepted",
+  "/reminders": "accepted",
 };
 
-/** Enough to open the Account menu and its one item, then to look for the same on a page or two more. */
-const MAX_CLICKS = 4;
+/** Enough to open the Account menu and its one item, then to try the reminders' tabs and the button the second one shows. */
+const MAX_CLICKS = 5;
 
 export interface DemoRun {
   summary: ExploreSummary;

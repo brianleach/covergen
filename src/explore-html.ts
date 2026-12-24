@@ -11,7 +11,7 @@
  * reader then corrects them against the accessibility tree.
  */
 
-import type { FlowElement, PageReader, PageSnapshot } from "./explore.js";
+import type { Control, FlowElement, ListedElement, PageReader, PageSnapshot } from "./explore.js";
 
 const TAG = /<(\/?)([a-zA-Z][a-zA-Z0-9-]*)((?:[^>"']|"[^"]*"|'[^']*')*)>/g;
 const ATTR = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g;
@@ -182,7 +182,7 @@ export function parseSnapshot(page: string, url: string): PageSnapshot {
 }
 
 /** The roles worth a target. Structure (headings, lists, landmarks) and plain text are not. */
-const INTERACTIVE = new Set([
+export const INTERACTIVE: ReadonlySet<string> = new Set([
   "link", "button", "textbox", "searchbox", "checkbox", "radio", "combobox", "switch",
   "slider", "spinbutton", "tab", "menuitem", "menuitemcheckbox", "menuitemradio", "option",
 ]);
@@ -190,13 +190,14 @@ const INTERACTIVE = new Set([
 /**
  * The interactive entries of a Playwright aria snapshot, in document order. The
  * snapshot is YAML shaped: `- role "name" [attrs]:` per node, with text and
- * property lines (`- text: ...`, `- /url: ...`) that are not elements.
+ * property lines (`- text: ...`, `- /url: ...`) that are not elements. `roles`
+ * says which to keep when the interactive ones are not what is asked for.
  */
-export function parseAriaSnapshot(text: string): { role: string; name: string }[] {
+export function parseAriaSnapshot(text: string, roles: ReadonlySet<string> = INTERACTIVE): { role: string; name: string }[] {
   const out: { role: string; name: string }[] = [];
   for (const line of text.split("\n")) {
     const match = line.match(/^\s*-\s+([a-z]+)(?:\s+"((?:[^"\\]|\\.)*)")?/);
-    if (!match || !INTERACTIVE.has(match[1] ?? "")) continue;
+    if (!match || !roles.has(match[1] ?? "")) continue;
     let name = match[2] ?? "";
     try {
       name = JSON.parse(`"${name}"`) as string;
@@ -239,6 +240,55 @@ export function mergeAriaNames(
     }
   }
   return { elements, corrected, appended };
+}
+
+/** Roles the parser gives an input or a select that the accessibility tree may call something narrower, and what it may call them. */
+const GUESSED = new Set(["textbox", "combobox"]);
+const NARROWER = new Set(["searchbox", "spinbutton", "slider", "combobox", "listbox", "textbox"]);
+
+/** The roles the tree is read for when the question is what is on screen: the interactive ones and any other the parser found. */
+export function listedRoles(parsed: readonly FlowElement[]): ReadonlySet<string> {
+  return new Set([...INTERACTIVE, "listbox", ...parsed.map((e) => e.role)]);
+}
+
+/**
+ * The parsed elements, each with whether it is on screen, and after them the
+ * interactive ones only the accessibility tree has. mergeAriaNames pairs by order
+ * alone, so a hidden element takes the name, and gives its `mutating` flag, to the
+ * next one of its role. Here equal names pair first. What is left pairs by order
+ * when the counts agree; when they do not, nothing says which is which, so each
+ * name left in the tree counts as a write if any element it could be does.
+ */
+export function listElements(parsed: readonly FlowElement[], tree: readonly Control[]): ListedElement[] {
+  const out: ListedElement[] = parsed.map((e) => ({ ...e, visible: false }));
+  const extra: ListedElement[] = [];
+  const treeOnly = ({ role, name }: Control): ListedElement => ({ role, name, mutating: role !== "link" || DESTRUCTIVE.test(name), visible: true });
+  for (const role of new Set([...parsed, ...tree].map((e) => e.role))) {
+    const names = tree.filter((c) => c.role === role);
+    const unnamed: ListedElement[] = [];
+    for (const element of out.filter((e) => e.role === role)) {
+      const at = names.findIndex((c) => c.name === element.name);
+      if (at === -1) unnamed.push(element);
+      else {
+        names.splice(at, 1);
+        element.visible = true;
+      }
+    }
+    const paired = Math.min(unnamed.length, names.length);
+    const unsure = unnamed.length !== names.length;
+    const anyWrites = unnamed.some((e) => e.mutating) || names.length > unnamed.length;
+    for (const [i, element] of unnamed.slice(0, paired).entries()) {
+      const { name } = names[i] as Control;
+      const mutating = element.mutating || DESTRUCTIVE.test(name) || (unsure && role !== "link" && anyWrites);
+      Object.assign(element, { parsedName: element.name, name, mutating, visible: true });
+    }
+    // An <input type="search"> is a textbox to the parser and a searchbox to the tree. It is on screen all the same.
+    for (const element of unnamed.slice(paired)) {
+      element.visible = GUESSED.has(role) && tree.some((c) => c.role !== role && NARROWER.has(c.role) && c.name === element.name);
+    }
+    if (INTERACTIVE.has(role)) extra.push(...names.slice(paired).map(treeOnly));
+  }
+  return [...out, ...extra];
 }
 
 /**

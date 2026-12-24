@@ -212,6 +212,27 @@ describe("flow prompt blocks", () => {
     });
   });
 
+  it("group the targets by the click that shows them, those on the page first", () => {
+    const base = "http://127.0.0.1:1";
+    const at = (name: string, ...behind: string[]) => ({ role: "button", name, mutating: false, ...(behind.length > 0 ? { behind: behind.map((n) => ({ role: "tab", name: n })) } : {}) });
+    const elements = [at("Undo", "History"), at("Filter"), at("Deep", "History", "More"), at("Export", "History")];
+    const flows = buildFlows([{ url: `${base}/log`, title: "", links: [], elements }], base, indexSpecs([], base), []);
+    expect(buildFlowPromptBlocks({ flow: flows[0]!, flows, explore, idiomPack: "" }).volatile).toContain(
+      [
+        "",
+        "Elements to exercise (role and accessible name):",
+        '- button "Filter"',
+        'After clicking tab "History":',
+        '- button "Undo"',
+        '- button "Export"',
+        'After clicking tab "History", then tab "More":',
+        '- button "Deep"',
+        "",
+        "",
+      ].join("\n"),
+    );
+  });
+
   it("pick the smallest spec visiting the route, else the smallest overall", () => {
     expect(pickStyleSpec(SPECS, "/items", "http://x.test")?.path).toBe("e2e/items.spec.ts");
     expect(pickStyleSpec(SPECS, "/billing", "http://x.test")?.path).toBe("e2e/a.spec.ts");

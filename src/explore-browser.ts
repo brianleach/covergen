@@ -20,7 +20,7 @@
 
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Browser, BrowserContext, Page, Request } from "playwright-core";
-import { mergeAriaNames, parseAriaSnapshot, parseSnapshot } from "./explore-html.js";
+import { listedRoles, listElements, mergeAriaNames, parseAriaSnapshot, parseSnapshot } from "./explore-html.js";
 import { inScope, type ClickResult, type Control, type PageReader, type PageSnapshot } from "./explore.js";
 
 /** The base origin, minus the route patterns a click must not open. */
@@ -223,7 +223,8 @@ export async function openBrowserReader(options: BrowserReaderOptions = {}): Pro
     if (tree === undefined) return { page: snapshot };
     const visible = parseAriaSnapshot(tree);
     const { elements, corrected, appended } = mergeAriaNames(snapshot.elements, visible);
-    return { page: { ...snapshot, elements, visible }, corrected, appended };
+    const listed = listElements(snapshot.elements, parseAriaSnapshot(tree, listedRoles(snapshot.elements)));
+    return { page: { ...snapshot, elements, visible, listed }, corrected, appended };
   };
 
   const click = (scope: ClickScope): PageReader["click"] => async (url, clicks) => {
@@ -241,12 +242,15 @@ export async function openBrowserReader(options: BrowserReaderOptions = {}): Pro
         await open(page, url);
         if (!(await guard.start(timeout))) return { unguarded: true };
         const quiet = watchQuiet(attempt);
-        for (const control of clicks) {
+        let before: PageSnapshot | undefined;
+        for (const [i, control] of clicks.entries()) {
+          // What is there just before the last click was not shown by it, however late it came.
+          if (i === clicks.length - 1) before = await snapshotOf(page).then((s) => s.page, () => undefined);
           if (!(await clickControl(page, control, Math.min(timeout, CLICK_TIMEOUT_MS)))) return {};
           await quiet();
           sent.push(unassigned());
         }
-        return { page: (await snapshotOf(page)).page };
+        return { page: (await snapshotOf(page)).page, before };
       };
       // A click that timed out or closed its page found nothing; the crawl behind it still
       // stands. The deadline is for a script that never returns, which no read of the page

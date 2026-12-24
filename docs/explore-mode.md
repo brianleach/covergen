@@ -161,7 +161,38 @@ it, and says when its address does not open by itself:
 clicks: 5 tried, 2 pages found, 2 requests blocked, 0 controls skipped as mutating
 ```
 
-`npx tsx scripts/click-routes-demo.ts` prints that report for a small invented
+### Tabs, menus and dialogs that keep the address
+
+The same clicks also show what is behind a control that opens no page. No click is
+made for this alone. When a click leaves the path alone and controls appear that
+were on the page neither when it was read nor just before the click, each joins the
+page's elements with the click, or the two clicks, that showed it:
+
+```
+/reminders: tab "Upcoming", tab "History", button "Show dates" behind tab "History"
+```
+
+- An element that is in the HTML but not visible gets its click the same way. If no
+  click tried showed it, it is reported as `not visible` and is not a target. With
+  `max_clicks` at 0 covergen does not check, and lists it as if it were on screen.
+- A control with the role and name of one already on the page is not listed again,
+  since a spec could not tell the two apart. The summary line counts them, and if
+  either one writes, both count as writing.
+- What writes is decided as anywhere else: a Delete button in a dialog is a target
+  only on a route in `allow_mutations`. The same goes for anything shown by a click
+  that sent something the crawl blocked, since a spec would have to make that click.
+- These elements count in the ranking like any other, so the value of a page with
+  panels can rise when `max_clicks` is set. A spec has to address them too before
+  the page counts as covered.
+- A page that itself needs a click keeps the two apart: the way to the page, then the
+  click on it. The crawl never makes more than two clicks in a row from an address
+  that opens, so on a page two clicks away it opens no panel.
+
+The prompt lists the elements on the page first, then each group under a line such as
+`After clicking tab "History":`. When a spec fails and it names a target behind a click
+it never makes, the repair message names that click.
+
+`npx tsx scripts/click-routes-demo.ts` prints the click-only report for a small invented
 app, with no model and no live site.
 
 ### Testing a page only a click reaches
@@ -390,18 +421,19 @@ explore: / action_removable (line 5)  [gate, round by round: action_removable, a
 explore: /notes/new accepted, wrote e2e/covergen/notes-new.spec.ts  [gate, round by round: accepted]
 explore: /settings/profile credential_in_spec (line 5)  [gate, round by round: credential_in_spec, ...]
 explore: /notes/:id mutation_not_allowed (line 5)  [gate, round by round: mutation_not_allowed, ...]
+explore: /reminders accepted, wrote e2e/covergen/reminders.spec.ts  [gate, round by round: test_failed, accepted]
 explore: /settings accepted, wrote e2e/covergen/settings.spec.ts  [gate, round by round: no_assertion, accepted]
 explore: /activity accepted, wrote e2e/covergen/activity.spec.ts  [gate, round by round: test_failed, accepted]
 explore: /archive off_site (line 5)  [gate, round by round: off_site, ...]
 ```
 
 before them the flow map (`/notes` covered by the fixture's one existing spec,
-`/archive` reached only through the sitemap, `/activity` only through the Account
+`/archive` and `/reminders` reached only through the sitemap, `/activity` only through the Account
 menu) with the clicks that found it:
 
 ```
 /activity: button "Account", then menuitem "Activity" on /, cannot be opened directly
-clicks: 4 tried, 1 page found, 0 requests blocked, 3 controls skipped as mutating
+clicks: 5 tried, 1 page found, 0 requests blocked, 3 controls skipped as mutating
 ```
 
 and after them the PR body
@@ -409,7 +441,9 @@ preview with each accepted spec's 3 of 3 passes and the action whose removal
 broke it. `/settings` shows the repair loop: a title-only spec refused as
 `no_assertion`, then a repaired one accepted. `/activity` shows it for a page only a
 click reaches: the server answers 404 for its address, so the first spec, which
-opens it, fails, and the second starts on `/` and clicks. The script exits 1 when any
+opens it, fails, and the second starts on `/` and clicks. `/reminders` shows it for a
+button only a tab shows: the first spec looks for the button without opening the tab
+and fails, and the second clicks the tab first. The script exits 1 when any
 expected verdict is missing, and `src/explore-demo.test.ts` asserts the same
 under `npm test`. Nothing is written into the checkout.
 
@@ -422,8 +456,11 @@ under `npm test`. Nothing is written into the checkout.
   accessibility tree's name win where the two disagree; elements only the tree
   lists (shadow DOM, custom elements) are added and treated as writes unless they
   are plain links. Still approximate: the parser pairs elements with the tree by
-  role and order, so a page whose DOM order differs from its tree order can pair
-  the wrong two, and CSS-generated text and `aria-hidden` subtrees are only right
+  role and order, so a page whose DOM order differs from its tree order, or that
+  hides one control before another of its role, can pair the wrong two. With
+  `max_clicks` set the elements are paired by name first, but which controls to click
+  is still decided on the pairing by order, so a control after a hidden one that
+  writes may go untried. And CSS-generated text and `aria-hidden` subtrees are only right
   through the browser reader.
 - **Client-side routing produces no links.** A router that pushes state from a
   click leaves nothing in the DOM to follow. `seed_routes` and `sitemap: true`

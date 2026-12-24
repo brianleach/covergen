@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { mergeAriaNames, parseAriaSnapshot, parseSnapshot } from "./explore-html.js";
+import { listElements, mergeAriaNames, parseAriaSnapshot, parseSnapshot } from "./explore-html.js";
 
 const names = (html: string) => parseSnapshot(`<html><body>${html}</body></html>`, "https://app.test/").elements.map((e) => `${e.role}:${e.name}`);
 
@@ -81,6 +81,43 @@ describe("mergeAriaNames", () => {
   it("appends a link as read-only unless its name is destructive", () => {
     const merged = mergeAriaNames([], [{ role: "link", name: "Reports" }, { role: "link", name: "Sign out" }]);
     expect(merged.elements.map((e) => e.mutating)).toEqual([false, true]);
+  });
+});
+
+describe("listElements", () => {
+  const el = (name: string, mutating = false, role = "button") => ({ role, name, mutating });
+  const list = (parsed: ReturnType<typeof el>[], ...tree: [role: string, name: string][]) =>
+    listElements(parsed, tree.map(([role, name]) => ({ role, name }))).map((e) => [e.role, e.name, e.mutating, e.visible]);
+
+  it("does not give a hidden control's flag, or its place, to the next one", () => {
+    // mergeAriaNames pairs these by order, which leaves a harmless "Save" and a Close that writes.
+    expect(list([el("Panel"), el("Save", true), el("Close")], ["button", "Save"], ["button", "Close"])).toEqual([
+      ["button", "Panel", false, false],
+      ["button", "Save", true, true],
+      ["button", "Close", false, true],
+    ]);
+  });
+
+  it("takes the tree's name when the counts agree, and remembers the parser's", () => {
+    expect(listElements([el("x"), el("Close")], [{ role: "button", name: "Close" }, { role: "button", name: "Remove" }])).toEqual([
+      { role: "button", name: "Remove", parsedName: "x", mutating: true, visible: true },
+      { role: "button", name: "Close", mutating: false, visible: true },
+    ]);
+  });
+
+  it("counts a name as a write when it could belong to an element that writes, or to none", () => {
+    expect(list([el(""), el("Go", true)], ["button", "Open"])).toEqual([["button", "Open", true, true], ["button", "Go", true, false]]);
+    expect(list([el("")], ["button", "Open"], ["button", "Pin"])).toEqual([["button", "Open", true, true], ["button", "Pin", true, true]]);
+    expect(list([el("", false, "link")], ["link", "Open"], ["link", "Pin"])).toEqual([["link", "Open", false, true], ["link", "Pin", false, true]]);
+  });
+
+  it("adds what only the tree has when it is interactive, and knows a search box by its narrower role", () => {
+    expect(list([el("Find", false, "textbox"), el("Gone", false, "textbox")], ["searchbox", "Find"], ["listbox", "Rows"], ["link", "Log out"])).toEqual([
+      ["textbox", "Find", false, true],
+      ["textbox", "Gone", false, false],
+      ["searchbox", "Find", true, true],
+      ["link", "Log out", true, true],
+    ]);
   });
 });
 

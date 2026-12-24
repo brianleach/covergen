@@ -14,11 +14,12 @@
  * (EXPLORE_SHARED_ROUNDS). The defaults are the unit pipeline's.
  */
 
-import { clickSteps, wayIn } from "./explore.js";
+import { clickSteps, controlWords, wayIn } from "./explore.js";
+import type { Control } from "./explore.js";
 import type { FlowGateResult } from "./explore-gate.js";
-import { arrivalViolation } from "./explore-rules.js";
+import { actedTargets, arrivalViolation, targetMatches } from "./explore-rules.js";
 import type { RuleContext } from "./explore-rules.js";
-import { indexSpecs, maskLiterals, scanSpec, specAddresses } from "./explore-specs.js";
+import { indexSpecs, maskLiterals, scanSpec, specAddresses, targetKey } from "./explore-specs.js";
 import { COUNTING_MATCHERS } from "./explore-steps.js";
 import { extractCode, hashCode, type Generator } from "./generate.js";
 import type { Candidate, FlowCandidate, GateResult, PromptBlocks, PromptMessage } from "./types.js";
@@ -357,6 +358,24 @@ function clickPathNote(candidate: FlowCandidate, ctx: ExploreRepairContext): str
   ];
 }
 
+/** The clicks a spec left out: it names a target they show, and never makes them. Read from the spec, not from the runner's error. */
+function shownByNote(candidate: FlowCandidate, { flow, baseUrl }: ExploreRepairContext): string[] {
+  const masked = maskLiterals(candidate.code);
+  // An action in a comment did not run.
+  const acted = actedTargets(candidate.code).filter((t) => masked.startsWith("getByRole", t.index));
+  const named = new Set(scanSpec({ path: "", text: candidate.code }, baseUrl).targets);
+  // getByRole finds "History" by a part of it, unless the spec asks for the exact name.
+  const clicked = (c: Control): boolean =>
+    acted.some((t) => targetMatches(t, c) || (!t.pattern && t.role === c.role && c.name.toLowerCase().includes(t.name.trim().toLowerCase())));
+  return flow.targets.flatMap((e) => {
+    if (!e.behind || !(named.has(targetKey(e.role, e.name)) || acted.some((t) => targetMatches(t, e)))) return [];
+    const missed = e.behind.filter((c) => !clicked(c));
+    if (missed.length === 0) return [];
+    const path = e.behind.length > 1 ? ` The clicks in order: ${controlWords(e.behind)}.` : "";
+    return [`${e.role} "${e.name}" is on the page only after a click, and the spec never clicks ${controlWords(missed)} by role and name. Click that first.${path}`];
+  });
+}
+
 /**
  * The user turn for one repair round of an end to end spec. Every error it
  * quotes is already scrubbed of the base URL and the session path, and a rule
@@ -367,7 +386,7 @@ export function exploreRepairMessage(candidate: FlowCandidate, result: FlowGateR
   const errorBlock = error ? ["", "```", error, "```"].join("\n") : "";
   const at = result.line ? ` at line ${result.line}` : "";
   const counting = [...COUNTING_MATCHERS].join(", ");
-  const path = clickPathNote(candidate, ctx);
+  const path = [...clickPathNote(candidate, ctx), ...shownByNote(candidate, ctx)];
 
   switch (result.status) {
     case "credential_in_spec":
