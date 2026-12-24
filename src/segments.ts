@@ -1,10 +1,11 @@
 /**
  * Turn uncovered lines into prompt-sized segments.
  *
- * Uncovered lines are clustered (small covered gaps stay inside one cluster),
- * each cluster is expanded to its enclosing definition when one is detectable,
- * and anything larger than `maxLines` falls back to the cluster plus a few
- * lines of context.
+ * Uncovered lines are clustered (small covered gaps stay inside one cluster).
+ * A cluster longer than `maxLines`, which is what a file nobody tests turns
+ * into, is split by declaration first and into plain runs where that is not
+ * enough. Each piece is then expanded to its enclosing definition when one is
+ * detectable and fits in `maxLines`, and otherwise gets a few lines of context.
  */
 
 import type { FileCoverage, Segment } from "./types.js";
@@ -518,6 +519,60 @@ export function numberLines(lines: string[], startLine: number, endLine: number)
   return out.join("\n");
 }
 
+/** Cut a cluster into runs that each span at most `maxLines`. */
+function cutIntoRuns(cluster: Cluster, maxLines: number): Cluster[] {
+  const runs: Cluster[] = [];
+  for (const line of cluster.lines) {
+    const last = runs[runs.length - 1];
+    if (last && line - last.start < maxLines) {
+      last.end = line;
+      last.lines.push(line);
+    } else {
+      runs.push({ start: line, end: line, lines: [line] });
+    }
+  }
+  return runs;
+}
+
+/**
+ * Split `wanted`, uncovered lines between the 0-based `from` and `to`, by the
+ * declarations that open there. A declaration of at most `maxLines` is one
+ * piece, a longer one is walked inside, and what no declaration holds is
+ * clustered on its own.
+ */
+function splitByDeclaration(
+  lines: string[],
+  language: Language,
+  wanted: number[],
+  from: number,
+  to: number,
+  maxLines: number,
+): Cluster[] {
+  const at = language === "ruby" ? rubyBlockAt : language === "brace" ? braceBlockAt : () => undefined;
+  const pieces: Cluster[] = [];
+  let loose = wanted;
+  let index = from;
+  while (index < to) {
+    const block = at(lines, index);
+    if (!block) {
+      index += 1;
+      continue;
+    }
+    const inside = (n: number): boolean => n >= block.start && n <= block.end;
+    const held = loose.filter(inside);
+    if (held.length > 0) {
+      loose = loose.filter((n) => !inside(n));
+      if (block.end - block.start + 1 <= maxLines) {
+        pieces.push({ start: held[0]!, end: held[held.length - 1]!, lines: held });
+      } else {
+        pieces.push(...splitByDeclaration(lines, language, held, index + 1, block.end, maxLines));
+      }
+    }
+    index = block.end;
+  }
+  return [...pieces, ...clusterLines(loose).flatMap((cluster) => cutIntoRuns(cluster, maxLines))];
+}
+
 export function buildSegments(args: BuildSegmentsArgs): Segment[] {
   const { path, source, coverage, maxLines, maxPerFile } = args;
   const missing = uncoveredLines(coverage);
@@ -526,7 +581,12 @@ export function buildSegments(args: BuildSegmentsArgs): Segment[] {
   const lines = source.split(/\r?\n/);
   const totalLines = lines.length;
   const language = languageFor(path);
-  const clusters = clusterLines(missing.filter((n) => n >= 1 && n <= totalLines));
+  // A single line always fits, so it goes through before its span is compared.
+  const clusters = clusterLines(missing.filter((n) => n >= 1 && n <= totalLines)).flatMap((cluster) =>
+    cluster.lines.length === 1 || cluster.end - cluster.start < maxLines
+      ? [cluster]
+      : splitByDeclaration(lines, language, cluster.lines, 0, totalLines, maxLines),
+  );
 
   const segments: Segment[] = [];
   for (const cluster of clusters) {
