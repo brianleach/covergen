@@ -67,6 +67,7 @@ describe("arrivals", () => {
     "await expect(page).toHaveURL(/\\/items\\/\\d+$/);",
     "await expect(page).toHaveURL(/\\/(settings|billing)$/);",
     "await expect(page).toHaveURL(/settings/);",
+    "await expect(page).toHaveURL(/\\/v1.2/);",
     'await expect(page).not.toHaveURL("/settings/profile");',
     'await expect(page)\n  .not\n  .toHaveURL("/settings/profile");',
     'await expect(page).toHaveURL("https://elsewhere.test/items");',

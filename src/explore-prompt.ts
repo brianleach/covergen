@@ -5,16 +5,16 @@
  *   stable      Playwright idiom pack + explore rules + output format. Identical for a run.
  *   semiStable  one existing spec as the style example + the flow map. Identical for
  *               every flow that shares a style example, and the map for the whole run.
- *   volatile    the target flow: route, title, targets, writes, what specs already address.
+ *   volatile    the target flow: route, title, how clicks reach it, targets, writes, what specs already address.
  *
  * Only environment variable NAMES enter a block. The base URL and the storage
  * state path are values, and neither is ever passed in: a flow carries the
- * crawled URL, and this module reads its route, never its url.
+ * crawled URL, and this module takes at most its path, never its origin or query.
  */
 
 import { readFileSync } from "node:fs";
 import { exploreIdiomPackPath } from "./config.js";
-import { blockedReason } from "./explore.js";
+import { blockedReason, wayIn } from "./explore.js";
 import type { Flow, FlowElement } from "./explore.js";
 import { flowSpecPath } from "./explore-generate.js";
 import { exploreRulesText } from "./explore-rules.js";
@@ -36,6 +36,15 @@ export interface FlowPromptArgs {
 }
 
 const describe = (e: FlowElement): string => `${e.role} "${e.name}"${e.mutating ? " (mutating)" : ""}`;
+
+/** How to reach a page no link leads to. Nothing for a flow the link crawl found, so its prompt stays as it was. */
+function arrival({ route, url, via, targets }: Flow): string[] {
+  if (!via) return [];
+  return [
+    wayIn({ route, url, via }),
+    ...(targets.length > 0 ? ["Once there, make the main action one on an element listed below, and assert its effect. The clicks that lead here are not the main action."] : []),
+  ];
+}
 
 /** Read the explore idiom pack: the configured one, else the bundled playwright pack. */
 export function loadExploreIdiomPack(explore: Pick<ExploreOptions, "idiomPackPath">): string {
@@ -86,6 +95,7 @@ export function buildFlowPromptBlocks(args: FlowPromptArgs): PromptBlocks {
   const addressed = flow.elements.filter((e) => !flow.uncovered.includes(e));
   const volatile = [
     `Target flow: ${flow.route}${flow.title ? ` (title "${flow.title}")` : ""}.`,
+    ...arrival(flow),
     flow.writable
       ? "This route is writable: its mutating elements may be pressed, with unique run-scoped test data."
       : "This route is read-only: do not press any mutating element.",

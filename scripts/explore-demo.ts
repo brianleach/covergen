@@ -6,7 +6,8 @@
  * Copies fixtures/explore-app to a temp directory (the checkout is never
  * written), starts the sample app, writes a storage state carrying its
  * synthetic session cookie outside the copy, and runs `runExplore` with the
- * replay generator and the fixture's own `npx playwright test`. Prints the flow
+ * replay generator and the fixture's own `npx playwright test`, clicking a few
+ * harmless controls to find the page no link reaches. Prints the flow
  * map, one verdict line per flow, the specs written and the PR body preview,
  * and exits 1 when any expected verdict is missing.
  */
@@ -16,11 +17,12 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import pino from "pino";
-import { startApp, SESSION_COOKIE, SESSION_VALUE } from "../fixtures/explore-app/app.js";
-import { replayGenerator } from "../fixtures/explore-app/replay.js";
+import { startApp, SESSION_COOKIE, SESSION_VALUE, type Writer } from "../fixtures/explore-app/app.js";
+import { replayGenerator, type ReplayCall } from "../fixtures/explore-app/replay.js";
 import { findRepo, loadConfig } from "../src/config.js";
 import { runExplore, verdictLine, type ExploreSummary, type FlowVerdict } from "../src/explore-run.js";
 import { exploreBody, readJournal } from "../src/journal.js";
+import type { ExploreOptions } from "../src/types.js";
 
 const CHECKOUT = resolve(import.meta.dirname, "..");
 
@@ -32,7 +34,11 @@ export const EXPECTED: Readonly<Record<string, string>> = {
   "/settings": "accepted",
   "/settings/profile": "credential_in_spec",
   "/archive": "off_site",
+  "/activity": "accepted",
 };
+
+/** Enough to open the Account menu and its one item, then to look for the same on a page or two more. */
+const MAX_CLICKS = 4;
 
 export interface DemoRun {
   summary: ExploreSummary;
@@ -43,7 +49,11 @@ export interface DemoRun {
   body: string;
   journalText: string;
   logs: string[];
-  calls: { route: string; round: number }[];
+  calls: ReplayCall[];
+  /** Requests the app got during the crawl that were not a GET or a HEAD. */
+  crawlWrites: string[];
+  /** The same over the whole run, the gate's passes included. */
+  writes: string[];
   /** The variables the explore block names, set to this run's values. */
   env: Record<string, string>;
 }
@@ -63,13 +73,22 @@ export function gateTrail(logs: readonly string[], route: string): string[] {
     .map((l) => (l.msg ?? "").slice("explore gate: ".length).split(" ")[0] ?? "");
 }
 
+export interface DemoOptions {
+  maxClicks?: number;
+  maxSpecs?: number;
+  /** A control whose click sends writes too. */
+  writer?: Writer;
+  /** Changes to the fixture's explore: block. */
+  explore?: Partial<ExploreOptions>;
+}
+
 /** Run the demo, hand the result to `inspect` while the app is still up, then remove everything. */
-export async function runDemo<T>(inspect: (run: DemoRun) => Promise<T>): Promise<T> {
+export async function runDemo<T>(inspect: (run: DemoRun) => Promise<T>, opts: DemoOptions = {}): Promise<T> {
   const config = loadConfig(join(CHECKOUT, "fixtures", "covergen.fixtures.yaml"));
   const fixture = findRepo(config, "explore-app");
   const root = await mkdtemp(join(tmpdir(), "covergen-explore-demo-"));
   const copy = join(root, "explore-app");
-  const app = await startApp();
+  const app = await startApp({ writer: opts.writer });
   try {
     await cp(join(CHECKOUT, "fixtures", "explore-app"), copy, { recursive: true });
     // The copy resolves @playwright/test from this checkout, as every fixture does.
@@ -78,25 +97,33 @@ export async function runDemo<T>(inspect: (run: DemoRun) => Promise<T>): Promise
     await mkdir(join(root, "session"));
     const cookie = { name: SESSION_COOKIE, value: SESSION_VALUE, domain: "127.0.0.1", path: "/", expires: -1, httpOnly: true, secure: false, sameSite: "Lax" };
     await writeFile(storageStatePath, JSON.stringify({ cookies: [cookie], origins: [] }));
-    const explore = fixture.explore;
-    if (!explore) throw new Error("the explore-app fixture has no explore: block");
+    if (!fixture.explore) throw new Error("the explore-app fixture has no explore: block");
+    const explore = { ...fixture.explore, ...opts.explore };
     const env = { [explore.baseUrlEnv]: app.url, [explore.storageStateEnv]: storageStatePath };
 
     const logs: string[] = [];
     const log = pino({ level: "debug" }, { write: (line: string) => void logs.push(line) });
     const generator = replayGenerator();
+    // The crawl is over when the first prompt is asked; the specs' own writes come after.
+    let crawlWrites: string[] | undefined;
     const summary = await runExplore({
       config,
-      repo: { ...fixture, root, cwd: copy },
+      repo: { ...fixture, root, cwd: copy, explore },
       log,
-      maxSpecs: Object.keys(EXPECTED).length,
-      generator,
+      maxSpecs: opts.maxSpecs ?? Object.keys(EXPECTED).length,
+      maxClicks: opts.maxClicks ?? MAX_CLICKS,
+      generator: {
+        continueChat(history, message) {
+          crawlWrites ??= [...app.writes];
+          return generator.continueChat(history, message);
+        },
+      },
       env,
       abort: { aborted: () => false, signal: () => undefined, guard: () => {}, release: () => {} },
     });
     const journalText = await readFile(summary.journal, "utf8");
     const body = exploreBody(await readJournal(summary.journal));
-    return await inspect({ summary, copy, baseUrl: app.url, storageStatePath, body, journalText, logs, calls: generator.calls, env });
+    return await inspect({ summary, copy, baseUrl: app.url, storageStatePath, body, journalText, logs, calls: generator.calls, crawlWrites: crawlWrites ?? [...app.writes], writes: [...app.writes], env });
   } finally {
     await app.close();
     await rm(root, { recursive: true, force: true });

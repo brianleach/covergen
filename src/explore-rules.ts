@@ -53,7 +53,7 @@ export const exploreRules: readonly ExploreRule[] = [
   {
     id: "no_assertion",
     description: "Assert something a regression could break: a visible state change, a network response, or a URL change.",
-    test: (code) => noAssertionViolation(code),
+    test: (code, ctx) => noAssertionViolation(code) ?? arrivalViolation(code, ctx),
   },
   { id: "action_removable", description: "With its main action commented out the spec must fail, so assert the effect of that action, not that the page loaded." },
   {
@@ -411,7 +411,11 @@ export function mutationViolation(code: string, ctx: Pick<RuleContext, "baseUrl"
   const locators = locatorNames(masked);
   const firstClick = masked.search(CLICK);
   const has = (f: Flow, t: ActedTarget): boolean => f.elements.some((e) => targetMatches(t, e));
-  const writes = (f: Flow, t: ActedTarget): boolean => !f.writable && f.elements.some((e) => e.mutating && targetMatches(t, e));
+  // Allowing a click-only page allows the clicks that lead to it, whatever the crawl saw them send.
+  const wayIn = (t: ActedTarget): boolean =>
+    ctx.flow.writable && !t.pattern && (ctx.flow.via?.clicks ?? []).some((c) => targetKey(c.role, c.name) === targetKey(t.role, t.name));
+  const writes = (f: Flow, t: ActedTarget): boolean =>
+    !f.writable && f.elements.some((e) => e.mutating && targetMatches(t, e) && !(e.sent !== undefined && wayIn(t)));
   const onWritablePage = (t: ActedTarget, use: number): boolean => {
     const page = settled.filter((a) => a.from <= use && use < a.to).at(-1);
     const rest = page && withoutStays(masked.slice(page.from, use), locators);
@@ -476,4 +480,22 @@ export function noAssertionViolation(code: string): RuleViolation | undefined {
     message: "no assertion after the first action checks a URL, visibility, text, value, count, checked state, attribute, or a response's status or JSON",
     line: action.startLine,
   };
+}
+
+/**
+ * no_assertion, for a page only clicks found: the spec neither opens the page nor
+ * checks that it got there, so it would be kept as the test of a page it may never
+ * have reached. An address that fits another known page as well proves neither.
+ */
+export function arrivalViolation(code: string, { flow, flows, baseUrl }: Pick<RuleContext, "baseUrl" | "flow" | "flows">): RuleViolation | undefined {
+  if (!flow.via) return undefined;
+  const masked = maskLiterals(code);
+  const reached = specAddresses(code, baseUrl).some(
+    (a) =>
+      a.route === flow.route &&
+      (a.via === "arrival" || masked.startsWith("goto", a.index)) &&
+      !flows.some((f) => f.route !== flow.route && (a.fits?.test(f.route) || a.fits?.test(f.url))),
+  );
+  if (reached) return undefined;
+  return { rule: "no_assertion", message: `the spec never opens ${flow.route} or checks for an address that is only that page`, line: 1 };
 }

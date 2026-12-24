@@ -21,6 +21,11 @@ export interface FlowElement {
   name: string;
   /** True when using it writes: a control inside a form, or a destructive name. */
   mutating: boolean;
+  /**
+   * Requests the click guard stopped when the crawl clicked this control, here or,
+   * when it was not clicked here, on another page. It makes the control `mutating`.
+   */
+  sent?: number;
 }
 
 /** A control addressed by role and exact name, which is how a click finds it again. */
@@ -31,12 +36,14 @@ export interface Control {
 
 /** How a click reached a page no link reaches. */
 export interface ClickRoute {
-  /** The route the clicks start on, one that opens by its address. */
+  /** The route the clicks start on, one that opens by its address, in the case that address has. */
   from: string;
   /** The one or two controls clicked, in order. */
   clicks: Control[];
   /** True when opening the page's own address works too. */
   direct: boolean;
+  /** What the guard stopped while these clicks were made. A spec that makes them runs with no guard. */
+  blocked: number;
 }
 
 /** What a reader returns for one page: its shape, never its body. */
@@ -63,6 +70,11 @@ export interface ClickResult {
   page?: PageSnapshot;
   /** Requests, sockets and socket messages the guard stopped. */
   blocked: number;
+  /**
+   * The same count click by click, in order. A click that did not land has no
+   * entry, unless something was stopped while it was tried.
+   */
+  sent: number[];
   /** True when the page had opened a channel the guard cannot see into, so nothing was clicked. */
   unguarded?: boolean;
 }
@@ -249,6 +261,33 @@ interface Attempt {
   last: Control;
 }
 
+/** What one click that landed made the guard stop, 0 included. */
+interface Clicked {
+  page: PageSnapshot;
+  control: Control;
+  sent: number;
+}
+
+/**
+ * The pages with every control the crawl saw write marked as one. A control of the
+ * same role and name on a page where it was not clicked is taken to do the same,
+ * as a header button does. One the page only shows after a click joins its elements.
+ */
+function markWriters(pages: readonly PageSnapshot[], clicked: readonly Clicked[]): PageSnapshot[] {
+  const writers = clicked.filter((c) => c.sent > 0);
+  return pages.map((page) => {
+    const here = clicked.filter((c) => c.page === page);
+    const sentBy = (e: Control): number => {
+      const own = here.filter((c) => controlKey(c.control) === controlKey(e));
+      return Math.max(0, ...(own.length > 0 ? own : writers.filter((c) => controlKey(c.control) === controlKey(e))).map((c) => c.sent));
+    };
+    const listed = new Set(page.elements.map(controlKey));
+    const revealed = here.filter((c) => c.sent > 0 && !listed.has(controlKey(c.control))).map((c) => ({ ...c.control, mutating: true }));
+    const elements = [...page.elements, ...revealed].map((e) => (sentBy(e) > 0 ? { ...e, mutating: true, sent: sentBy(e) } : e));
+    return { ...page, elements };
+  });
+}
+
 /**
  * The link crawl, then, with `maxClicks` above 0, a bounded pass over the
  * harmless controls of the pages it found, for the routes a client-side router
@@ -268,6 +307,7 @@ export async function crawlSite(
   const stats: ClickStats = { tried: 0, found: 0, blocked: 0, skippedMutating: 0, unguarded: 0 };
   const skipped = new Set<string>();
   const tried = new Set<string>();
+  const clicked: Clicked[] = [];
   let pending: Attempt[] = [];
   const add = (controls: Control[], at: Omit<Attempt, "last">): void => {
     if (at.clicks.length >= MAX_CLICKS_TO_A_PAGE) return;
@@ -281,7 +321,7 @@ export async function crawlSite(
   };
   const addFrom = (index: number): void => {
     for (const [i, page] of pages.entries()) {
-      if (i >= index) addPage(i, { url: page.url, from: routeOf(page.url), clicks: [] });
+      if (i >= index) addPage(i, { url: page.url, from: addressOf(routeOf(page.url), page.url), clicks: [] });
     }
   };
   addFrom(0);
@@ -295,6 +335,14 @@ export async function crawlSite(
     const clicks = [...next.clicks, next.last];
     const result = await reader.click(next.url, clicks);
     stats.blocked += result.blocked;
+    const start = pages.find((p) => p.url === next.url);
+    for (const [i, control] of clicks.entries()) {
+      const page = i === clicks.length - 1 ? pages[next.page] : start;
+      const sent = result.sent[i];
+      // No page read means the attempt was cut short, by a script that never returned for one, so a zero proves nothing.
+      const known = sent !== undefined && (sent > 0 || result.page !== undefined);
+      if (page && known) clicked.push({ page, control, sent });
+    }
     if (result.unguarded) {
       stats.unguarded += 1;
       pending = pending.filter((a) => a.url !== next.url);
@@ -318,14 +366,14 @@ export async function crawlSite(
     // Opened normally when it can be: that read was not limited by the guard.
     const opened = await reader.read(after.url).catch(() => undefined);
     const direct = opened?.status !== undefined && opened.status < 400 && routeOf(opened.url) === route ? opened : undefined;
-    const page: PageSnapshot = { ...(direct ?? after), via: { from: next.from, clicks, direct: direct !== undefined } };
+    const page: PageSnapshot = { ...(direct ?? after), via: { from: next.from, clicks, direct: direct !== undefined, blocked: result.blocked } };
     const index = pages.push(page) - 1;
-    addPage(index, direct ? { url: page.url, from: route, clicks: [] } : { url: next.url, from: next.from, clicks });
+    addPage(index, direct ? { url: page.url, from: addressOf(route, page.url), clicks: [] } : { url: next.url, from: next.from, clicks });
     enqueue(page);
     await drain();
     addFrom(index + 1);
   }
-  return { pages, clicks: { ...stats, skippedMutating: skipped.size } };
+  return { pages: markWriters(pages, clicked), clicks: { ...stats, skippedMutating: skipped.size } };
 }
 
 /**
@@ -454,7 +502,56 @@ export function blockedReason(flow: Flow): string {
   if (flow.covered) return "already covered";
   if (flow.uncovered.length === 0) return "no addressable elements";
   if (flow.targets.length === 0) return "not in explore.allow_mutations";
+  // The crawl held these requests back. The gate, and every later run of the spec, would send them.
+  if (flow.via && flow.via.blocked > 0 && !flow.writable) return "the clicks that reach it sent requests the crawl blocked, not in explore.allow_mutations";
   return "";
+}
+
+/** How clicks reached a page, in words: `button "Menu", then menuitem "Exports" on /`. */
+export function clickWords(via: ClickRoute): string {
+  return `${via.clicks.map((c) => `${c.role} "${c.name}"`).join(", then ")} on ${via.from}`;
+}
+
+/**
+ * The route in the case the address really has, for a spec to open: a route is
+ * lowercased and a server may not be. One that collapsed a record id stays a route.
+ */
+function addressOf(route: string, url: string): string {
+  const { pathname } = new URL(url);
+  return pathname.toLowerCase() === route ? pathname : route;
+}
+
+/** The parts of the address pattern a prompt gives, which the spec scanner reads back as the route. */
+export const PATTERN = {
+  /** The origin, so the path is read from its start and never inside a query. */
+  start: String.raw`^https?:\/\/[^/?#]+`,
+  /** What normalizeRoute collapses to `:id`, and nothing else, so `/items/new` is not an item. */
+  id: String.raw`(?:\d+|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|(?=[a-z]*\d)[0-9a-z]{16,})`,
+  /** A trailing slash, then a query, a hash or the end. */
+  end: String.raw`\/?(?:[?#]|$)`,
+};
+
+/** A pattern for toHaveURL that fits this route and no other, in any case and with any query. */
+function addressPattern(route: string): string {
+  const segment = (s: string): string =>
+    s === ":id" ? PATTERN.id : encodeURI(s).replaceAll("?", "%3F").replaceAll("#", "%23").replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return `/${PATTERN.start}\\/${route.split("/").filter(Boolean).map(segment).join("\\/")}${PATTERN.end}/i`;
+}
+
+/** The steps a spec takes to reach a page by clicking, for the prompt and the repair message. */
+export function clickSteps({ route, via }: { route: string; via: ClickRoute }): string {
+  const clicks = via.clicks.map((c) => `${c.role} "${c.name}"`).join(", then click ");
+  const steps = `page.goto("${via.from}"), click ${clicks}, then expect the page to have a URL matching ${addressPattern(route)} before anything else.`;
+  const record = [via.from, ...(via.direct ? [route] : [])].some((r) => r.split("/").includes(":id"));
+  return record ? `${steps} Here ":id" stands for one record's id: read it from the page, never write ":id" itself.` : steps;
+}
+
+/** How a spec gets to a page no link leads to. */
+export function wayIn({ route, url, via }: { route: string; url: string; via: ClickRoute }): string {
+  const steps = clickSteps({ route, via });
+  return via.direct
+    ? `No link leads here. It can be opened by its address, page.goto("${addressOf(route, url)}"), or by clicks: start with ${steps}`
+    : `No link leads here and it cannot be opened by its address. Start with ${steps}`;
 }
 
 const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? "" : "s"}`;
@@ -465,9 +562,18 @@ function clickLines(flows: readonly Flow[], clicks: ClickOutcome): string[] {
   if (clicks === "untried") return ["", "clicks: not tried, this reader cannot click"];
   const lines = flows.flatMap(({ route, via }) => {
     if (!via) return [];
-    const path = via.clicks.map((c) => `${c.role} "${c.name}"`).join(", then ");
-    return [`${route}: ${path} on ${via.from}${via.direct ? "" : ", cannot be opened directly"}`];
+    return [`${route}: ${clickWords(via)}${via.direct ? "" : ", cannot be opened directly"}`];
   });
+  const writers = new Map<string, { sent: number; routes: string[] }>();
+  for (const { route, elements } of flows) {
+    for (const { role, name, sent } of elements) {
+      if (sent === undefined) continue;
+      const key = `${role} "${name}"`;
+      const seen = writers.get(key);
+      writers.set(key, { sent: Math.max(sent, seen?.sent ?? 0), routes: [...new Set([...(seen?.routes ?? []), route])] });
+    }
+  }
+  for (const [control, { sent, routes }] of writers) lines.push(`${control}: a click sent ${plural(sent, "request")} the crawl blocked, so it counts as a write on ${routes.join(", ")}`);
   const unguarded = clicks.unguarded > 0 ? `, ${plural(clicks.unguarded, "page")} not clicked because the guard could not cover it` : "";
   lines.push(
     `clicks: ${clicks.tried} tried, ${plural(clicks.found, "page")} found, ${plural(clicks.blocked, "request")} blocked, ${plural(clicks.skippedMutating, "control")} skipped as mutating${unguarded}`,
