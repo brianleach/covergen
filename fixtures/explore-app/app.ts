@@ -3,6 +3,8 @@
  * dependencies, invented data, loopback only. The session is one synthetic
  * cookie value, so a storage state that carries it is all a crawl needs. The
  * server does not know `/activity`: only the Account menu's script opens it.
+ * `/reminders` has two tabs that leave the address alone; the second one's
+ * button is built when the tab is clicked.
  */
 
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -54,6 +56,23 @@ const accountScript = (writer: Writer | undefined): string => `
   });
 `;
 
+const REMINDERS = `<h1>Reminders</h1><div role="tablist" aria-label="Reminders"><button type="button" role="tab" aria-selected="true">Upcoming</button>
+<button type="button" role="tab" aria-selected="false">History</button></div><section><p>Water the plants</p><a href="/">Home</a></section>
+<script>
+  const [upcoming, past] = document.querySelectorAll("[role=tab]");
+  const panel = document.querySelector("section");
+  const first = panel.innerHTML;
+  const show = (tab, html) => {
+    for (const t of [upcoming, past]) t.setAttribute("aria-selected", String(t === tab));
+    panel.innerHTML = html;
+  };
+  upcoming.addEventListener("click", () => show(upcoming, first));
+  past.addEventListener("click", () => {
+    show(past, '<p>Call the plumber <time hidden>on 3 March</time></p><button type="button">Show dates</button>');
+    panel.querySelector("button").addEventListener("click", () => { panel.querySelector("time").hidden = false; });
+  });
+</script>`;
+
 function render(title: string, body: string, account: boolean, writer?: Writer): string {
   const header = account ? `<header><button type="button" aria-haspopup="menu">Account</button></header>` : "";
   const script = account ? `<script>${accountScript(writer)}</script>` : "";
@@ -91,7 +110,7 @@ export async function startApp(opts: { writer?: Writer } = {}): Promise<{ url: s
     };
 
     if (path === "/sitemap.xml") {
-      const locs = ["/", "/notes", "/archive"].map((p) => `<url><loc>http://${req.headers.host}${p}</loc></url>`);
+      const locs = ["/", "/notes", "/archive", "/reminders"].map((p) => `<url><loc>http://${req.headers.host}${p}</loc></url>`);
       return send(200, `<?xml version="1.0"?><urlset>${locs.join("")}</urlset>`, "application/xml");
     }
     if (path === "/login") {
@@ -132,6 +151,7 @@ export async function startApp(opts: { writer?: Writer } = {}): Promise<{ url: s
       const items = notes.filter((n) => n.archived).map((n) => `<li><a href="/notes/${n.id}">${esc(n.title)}</a></li>`);
       return send(200, page("Archive", `<h1>Archive</h1><ul>${items.join("")}</ul>`));
     }
+    if (path === "/reminders") return send(200, page("Reminders", REMINDERS));
     if (path === "/settings") {
       return send(200, page("Settings", `<h1>Settings</h1><a href="/settings/profile">Profile</a> <a href="/">Home</a>`));
     }

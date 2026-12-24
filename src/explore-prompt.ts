@@ -14,7 +14,7 @@
 
 import { readFileSync } from "node:fs";
 import { exploreIdiomPackPath } from "./config.js";
-import { blockedReason, wayIn } from "./explore.js";
+import { blockedReason, controlWords, wayIn } from "./explore.js";
 import type { Flow, FlowElement } from "./explore.js";
 import { flowSpecPath } from "./explore-generate.js";
 import { exploreRulesText } from "./explore-rules.js";
@@ -44,6 +44,18 @@ function arrival({ route, url, via, targets }: Flow): string[] {
     wayIn({ route, url, via }),
     ...(targets.length > 0 ? ["Once there, make the main action one on an element listed below, and assert its effect. The clicks that lead here are not the main action."] : []),
   ];
+}
+
+/** The targets: those on the page as it opens, then each group a click shows, under the click. */
+function targetLines(targets: readonly FlowElement[]): string[] {
+  const groups = new Map<string, FlowElement[]>();
+  for (const e of targets) {
+    const after = e.behind ? controlWords(e.behind) : "";
+    groups.set(after, [...(groups.get(after) ?? []), e]);
+  }
+  const items = (list: readonly FlowElement[] = []): string[] => list.map((e) => `- ${describe(e)}`);
+  const behind = [...groups].filter(([after]) => after !== "");
+  return [...items(groups.get("")), ...behind.flatMap(([after, list]) => [`After clicking ${after}:`, ...items(list)])];
 }
 
 /** Read the explore idiom pack: the configured one, else the bundled playwright pack. */
@@ -101,7 +113,7 @@ export function buildFlowPromptBlocks(args: FlowPromptArgs): PromptBlocks {
       : "This route is read-only: do not press any mutating element.",
     "",
     "Elements to exercise (role and accessible name):",
-    ...flow.targets.map((e) => `- ${describe(e)}`),
+    ...targetLines(flow.targets),
     "",
     addressed.length > 0
       ? ["Elements existing specs already address (do not repeat them as the main action):", ...addressed.map((e) => `- ${describe(e)}`)].join("\n")

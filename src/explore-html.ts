@@ -11,7 +11,7 @@
  * reader then corrects them against the accessibility tree.
  */
 
-import type { FlowElement, PageReader, PageSnapshot } from "./explore.js";
+import type { Control, FlowElement, ListedElement, PageReader, PageSnapshot } from "./explore.js";
 
 const TAG = /<(\/?)([a-zA-Z][a-zA-Z0-9-]*)((?:[^>"']|"[^"]*"|'[^']*')*)>/g;
 const ATTR = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g;
@@ -119,19 +119,32 @@ function nameOf(attrs: Record<string, string>, text: string, label: string | und
   return "";
 }
 
+/** The attribute the browser reader adds, in a copy of the page, with what a control does when it is used. */
+export const ACTS_ATTR = "data-covergen-acts";
+
+/** What the markup says about an element that `FlowElement` does not hold, for listElements alone. */
+interface Trait {
+  /** A `form` attribute gives it to a form it is not inside. */
+  owned: boolean;
+  /** `<input type="file">`, which the accessibility tree calls a button. */
+  file: boolean;
+  acts?: string;
+}
+
 /**
  * Parse one page. `url` is the absolute URL it was read from, used to resolve
  * relative hrefs. Links are returned absolute and unfiltered; the crawl decides
  * which are in scope. Two passes: the first collects what other elements say
  * about a control (ids, labels), the second names each control from them.
  */
-export function parseSnapshot(page: string, url: string): PageSnapshot {
+export function parseSnapshot(page: string, url: string): PageSnapshot & { traits: Trait[] } {
   // Script and style bodies are not markup: a tag inside a string literal is not an element.
   const html = page.replaceAll(/<(script|style)\b[\s\S]*?<\/\1\s*>/gi, "");
   const title = collapse(decodeText(html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] ?? ""));
   const sources = collectNameSources(html);
   const links: string[] = [];
   const elements: FlowElement[] = [];
+  const traits: Trait[] = [];
   let formDepth = 0;
   // The one open element still collecting its text, if any. Nesting an anchor in
   // a button is invalid HTML, so one slot is enough.
@@ -148,6 +161,7 @@ export function parseSnapshot(page: string, url: string): PageSnapshot {
     const submits = role === "button" && (attrs["type"] ?? "").toLowerCase() !== "button" && (attrs["type"] ?? "").toLowerCase() !== "reset";
     const mutating = (inForm && (role !== "link" || submits)) || DESTRUCTIVE.test(name);
     elements.push({ role, name, mutating });
+    traits.push({ owned: (attrs["form"] ?? "") !== "", file: attrs["type"]?.toLowerCase() === "file", acts: attrs[ACTS_ATTR] });
   };
 
   for (const match of html.matchAll(TAG)) {
@@ -178,11 +192,11 @@ export function parseSnapshot(page: string, url: string): PageSnapshot {
     if (tag === "a" || tag === "button") open = { tag, role, attrs, from: end, label };
     else push(role, attrs, "", label, formDepth > 0);
   }
-  return { url, title, links, elements };
+  return { url, title, links, elements, traits };
 }
 
 /** The roles worth a target. Structure (headings, lists, landmarks) and plain text are not. */
-const INTERACTIVE = new Set([
+export const INTERACTIVE: ReadonlySet<string> = new Set([
   "link", "button", "textbox", "searchbox", "checkbox", "radio", "combobox", "switch",
   "slider", "spinbutton", "tab", "menuitem", "menuitemcheckbox", "menuitemradio", "option",
 ]);
@@ -190,13 +204,14 @@ const INTERACTIVE = new Set([
 /**
  * The interactive entries of a Playwright aria snapshot, in document order. The
  * snapshot is YAML shaped: `- role "name" [attrs]:` per node, with text and
- * property lines (`- text: ...`, `- /url: ...`) that are not elements.
+ * property lines (`- text: ...`, `- /url: ...`) that are not elements. `roles`
+ * says which to keep when the interactive ones are not what is asked for.
  */
-export function parseAriaSnapshot(text: string): { role: string; name: string }[] {
+export function parseAriaSnapshot(text: string, roles: ReadonlySet<string> = INTERACTIVE): { role: string; name: string }[] {
   const out: { role: string; name: string }[] = [];
   for (const line of text.split("\n")) {
     const match = line.match(/^\s*-\s+([a-z]+)(?:\s+"((?:[^"\\]|\\.)*)")?/);
-    if (!match || !INTERACTIVE.has(match[1] ?? "")) continue;
+    if (!match || !roles.has(match[1] ?? "")) continue;
     let name = match[2] ?? "";
     try {
       name = JSON.parse(`"${name}"`) as string;
@@ -239,6 +254,68 @@ export function mergeAriaNames(
     }
   }
   return { elements, corrected, appended };
+}
+
+/**
+ * An aria snapshot with its quoted lines plain. Playwright prints a line as a YAML
+ * string, `- 'button "Sort: Newest"':`, when the name holds `: `, ` #`, a brace or
+ * a backtick, with any `'` doubled. parseAriaSnapshot does not know such a line.
+ */
+export function unquoteAria(text: string): string {
+  return text.replaceAll(/^(\s*- )'((?:[^'\n]|'')*)'/gm, (_, dash: string, line: string) => dash + line.replaceAll("''", "'"));
+}
+
+/** Roles the parser gives an input or a select that the accessibility tree may call something narrower, and what it may call them. */
+const GUESSED = new Set(["textbox", "combobox"]);
+const NARROWER = new Set(["searchbox", "spinbutton", "slider", "combobox", "listbox", "textbox"]);
+
+/** The roles the tree is read for when the question is what is on screen: the interactive ones and any other the parser found. */
+export function listedRoles(parsed: readonly FlowElement[]): ReadonlySet<string> {
+  return new Set([...INTERACTIVE, "listbox", ...parsed.map((e) => e.role)]);
+}
+
+/**
+ * The parsed elements, each with whether it is on screen, and after them the
+ * interactive ones only the accessibility tree has. mergeAriaNames pairs by order
+ * alone, so a hidden element takes the name, and gives its `mutating` flag, to the
+ * next one of its role. Here equal names pair first. What is left pairs by order
+ * when the counts agree; when they do not, nothing says which is which, so each
+ * name left in the tree counts as a write if any element it could be does. So does
+ * a control a form owns from outside it, and a file input.
+ */
+export function listElements({ elements: parsed, traits }: { elements: readonly FlowElement[]; traits: readonly Trait[] }, tree: readonly Control[]): ListedElement[] {
+  const out: ListedElement[] = parsed.map((e, i) => {
+    const { owned, file, acts } = traits[i] ?? { owned: false, file: false };
+    return { ...e, role: file ? "button" : e.role, mutating: e.mutating || owned || file, visible: false, ...(acts ? { acts } : {}) };
+  });
+  const extra: ListedElement[] = [];
+  const treeOnly = ({ role, name }: Control): ListedElement => ({ role, name, mutating: role !== "link" || DESTRUCTIVE.test(name), visible: true });
+  for (const role of new Set([...out, ...tree].map((e) => e.role))) {
+    const names = tree.filter((c) => c.role === role);
+    const unnamed: ListedElement[] = [];
+    for (const element of out.filter((e) => e.role === role)) {
+      const at = names.findIndex((c) => c.name === element.name);
+      if (at === -1) unnamed.push(element);
+      else {
+        names.splice(at, 1);
+        element.visible = true;
+      }
+    }
+    const paired = Math.min(unnamed.length, names.length);
+    const unsure = unnamed.length !== names.length;
+    const anyWrites = unnamed.some((e) => e.mutating) || names.length > unnamed.length;
+    for (const [i, element] of unnamed.slice(0, paired).entries()) {
+      const { name } = names[i] as Control;
+      const mutating = element.mutating || DESTRUCTIVE.test(name) || (unsure && role !== "link" && anyWrites);
+      Object.assign(element, { parsedName: element.name, name, mutating, visible: true });
+    }
+    // An <input type="search"> is a textbox to the parser and a searchbox to the tree. It is on screen all the same.
+    for (const element of unnamed.slice(paired)) {
+      element.visible = GUESSED.has(role) && tree.some((c) => c.role !== role && NARROWER.has(c.role) && c.name === element.name);
+    }
+    if (INTERACTIVE.has(role)) extra.push(...names.slice(paired).map(treeOnly));
+  }
+  return [...out, ...extra];
 }
 
 /**

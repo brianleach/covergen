@@ -396,6 +396,40 @@ describe("exploreRepairMessage", () => {
     expect(msg("test_failed", { error: "expect failed" })).toContain("expect failed");
   });
 
+  describe("on a page with controls behind a click", () => {
+    const tab = { role: "tab", name: "History" };
+    const more = { role: "button", name: "More" };
+    const plain = flowAt("/billing");
+    const extra = [{ role: "button", name: "Export", mutating: false, behind: [tab] }, { role: "button", name: "Deep", mutating: false, behind: [tab, more] }];
+    const flow = { ...plain, elements: [...plain.elements, tab, more, ...extra].map((e) => ({ mutating: false, ...e })), targets: extra };
+    const press = (role: string, name: string) => `await page.getByRole("${role}", { name: ${name} }).click();`;
+    const told = (status: FlowCandidate["status"], ...lines: string[]) => msg(status, { error: "x" }, spec("/billing", lines.join("\n")), flow);
+    const same = (status: FlowCandidate["status"], ...lines: string[]) => msg(status, { error: "x" }, spec("/billing", lines.join("\n")), plain);
+
+    it("names the click a failed spec left out, and only that one", () => {
+      for (const status of ["test_failed", "flaky"] as const) {
+        expect(told(status, press("button", '"Export"'))).toContain('button "Export" is on the page only after a click, and the spec never clicks tab "History" by role and name. Click that first.\n');
+      }
+      expect(told("test_failed", press("button", "/^exp/i"))).toContain('never clicks tab "History"');
+      expect(told("test_failed", 'await expect(page.getByRole("button", { name: "Export" })).toBeVisible();')).toContain('never clicks tab "History"');
+      expect(told("test_failed", press("tab", '"History"'), press("button", '"Deep"'))).toContain('never clicks button "More" by role and name. Click that first. The clicks in order: tab "History", then button "More".');
+      // A click in a comment was not made.
+      expect(told("test_failed", `// ${press("tab", '"History"')}`, press("button", '"Export"'))).toContain('never clicks tab "History"');
+    });
+
+    it("says nothing when the click is there, when no such control is named, or for another verdict", () => {
+      for (const opener of ['"History"', "/history/i", '"Hist"']) {
+        const lines = [press("tab", opener), press("button", '"Export"')];
+        expect(told("test_failed", ...lines), opener).toBe(same("test_failed", ...lines));
+      }
+      expect(told("test_failed", press("link", '"Invoices"'))).toBe(same("test_failed", press("link", '"Invoices"')));
+      // Not a target, for one because the click that shows it writes: nothing should send the spec there.
+      const writes = { ...flow, targets: [] };
+      expect(msg("test_failed", { error: "x" }, spec("/billing", press("button", '"Export"')), writes)).toBe(same("test_failed", press("button", '"Export"')));
+      expect(told("build_failed", press("button", '"Export"'))).toBe(same("build_failed", press("button", '"Export"')));
+    });
+  });
+
   describe("on a page only a click opens", () => {
     const PATH = 'Start with page.goto("/"), click tab "Billing", then expect the page to have a URL matching /^https?:\\/\\/[^/?#]+\\/billing\\/?(?:[?#]|$)/i before anything else.';
     const CAUSE = 'The cause is page.goto("/billing")';

@@ -38,8 +38,16 @@ describe.skipIf(!hasBrowser)(`the explore demo${hasBrowser ? "" : ` (skipped: ${
       expect(run.body).toContain("| `e2e/covergen/activity.spec.ts` | `/activity` | 3 of 3 | `click` on line 9 |");
       expect(run.crawlWrites).toEqual([]);
 
+      // A tab that leaves the address alone hides the button: the first spec skips the tab, and the repair names it.
+      expect(run.summary.report).toMatch(/\n {2}\/reminders: .*, tab "History", button "Show dates" behind tab "History"\n/);
+      expect(gateTrail(run.logs, "/reminders")).toEqual(["test_failed", "accepted"]);
+      const [asked, told] = run.calls.filter((c) => c.route === "/reminders").map((c) => c.message);
+      expect(asked).toContain('\nAfter clicking tab "History":\n- button "Show dates"\n');
+      expect(told).toContain('the spec never clicks tab "History" by role and name');
+      expect(run.body).toContain("| `e2e/covergen/reminders.spec.ts` | `/reminders` | 3 of 3 | `click` on line 7 |");
+
       // The copy holds the accepted specs, the checkout does not.
-      expect(run.summary.written.sort()).toEqual(["e2e/covergen/activity.spec.ts", "e2e/covergen/notes-new.spec.ts", "e2e/covergen/settings.spec.ts"]);
+      expect(run.summary.written.sort()).toEqual(["e2e/covergen/activity.spec.ts", "e2e/covergen/notes-new.spec.ts", "e2e/covergen/reminders.spec.ts", "e2e/covergen/settings.spec.ts"]);
       for (const spec of run.summary.written) expect(existsSync(join(run.copy, spec))).toBe(true);
       expect(existsSync(CHECKOUT_SPECS)).toBe(false);
 
@@ -65,7 +73,7 @@ describe.skipIf(!hasBrowser)(`the explore demo${hasBrowser ? "" : ` (skipped: ${
   }, 120_000);
 
   // Only / and /activity are left to target, so the gate runs few specs.
-  const ignorePatterns = ["/logout", "/notes", "/notes/**", "/settings", "/settings/**", "/archive"];
+  const ignorePatterns = ["/logout", "/notes", "/notes/**", "/settings", "/settings/**", "/archive", "/reminders"];
   const writing = (writer: Writer, allowMutations: string[]) =>
     runDemo(
       async ({ summary, crawlWrites, writes }) => ({

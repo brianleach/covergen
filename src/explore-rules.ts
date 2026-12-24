@@ -271,7 +271,8 @@ export function actedTargets(code: string): ActedTarget[] {
   return out;
 }
 
-function targetMatches(t: ActedTarget, e: FlowElement): boolean {
+/** Whether an action in a spec is on this element, by role and name. */
+export function targetMatches(t: ActedTarget, e: Pick<FlowElement, "role" | "name">): boolean {
   if (t.role !== e.role.toLowerCase()) return false;
   if (t.pattern) return t.pattern.test(e.name);
   return targetKey(t.role, t.name) === targetKey(e.role, e.name);

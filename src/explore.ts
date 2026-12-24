@@ -9,7 +9,7 @@
  * testable against a fixture site with no browser.
  */
 
-import { DESTRUCTIVE } from "./explore-html.js";
+import { DESTRUCTIVE, INTERACTIVE } from "./explore-html.js";
 import { targetKey } from "./explore-specs.js";
 import type { ExploreOptions } from "./types.js";
 
@@ -26,6 +26,19 @@ export interface FlowElement {
    * when it was not clicked here, on another page. It makes the control `mutating`.
    */
   sent?: number;
+  /** The one or two clicks on the page that show this element, in order. Absent when it is there from the start. */
+  behind?: Control[];
+  /** True when the page holds the element, it is not visible, and no click the crawl made showed it. Set only when it clicks. */
+  hidden?: true;
+}
+
+/** An element with whether it was on screen when the page was read. */
+export interface ListedElement extends FlowElement {
+  visible: boolean;
+  /** The name the HTML parser gave it, when the accessibility tree has another. */
+  parsedName?: string;
+  /** What using it does, as far as the page says: its handler, and the form it submits. Compared, never shown. */
+  acts?: string;
 }
 
 /** A control addressed by role and exact name, which is how a click finds it again. */
@@ -60,6 +73,8 @@ export interface PageSnapshot {
   status?: number;
   /** The interactive controls in the accessibility tree, so a closed menu's items are not here. */
   visible?: Control[];
+  /** The elements again, each paired with the accessibility tree by name, for the click pass. */
+  listed?: ListedElement[];
   /** Set when only clicks reached this page. */
   via?: ClickRoute;
 }
@@ -68,6 +83,8 @@ export interface PageSnapshot {
 export interface ClickResult {
   /** The page after the last click. Absent when a click could not be made. */
   page?: PageSnapshot;
+  /** The page just before the last click. Absent when that click was not reached. */
+  before?: PageSnapshot;
   /** Requests, sockets and socket messages the guard stopped. */
   blocked: number;
   /**
@@ -101,7 +118,7 @@ export interface Flow {
   coveredBy: string[];
   /** Elements no spec addresses by role and name. */
   uncovered: FlowElement[];
-  /** The uncovered elements generation may use: no writes unless `writable`. */
+  /** The uncovered elements generation may use: none that stay hidden, and no writes, nor clicks that write to get there, unless `writable`. */
   targets: FlowElement[];
   covered: boolean;
   /** True when explore.allow_mutations covers this route. */
@@ -223,6 +240,8 @@ export interface ClickStats {
   skippedMutating: number;
   /** Pages nothing was clicked on, because they had opened a channel the guard cannot see into. */
   unguarded: number;
+  /** Controls a click showed, or showed more of, under a role and name already on the page. */
+  sameName: number;
 }
 
 /** What `explore.max_clicks` came to: absent when it is 0, "untried" when the reader cannot click. */
@@ -268,12 +287,79 @@ interface Clicked {
   sent: number;
 }
 
+/** What the clicks tried on one page showed that was not there before, by role and name. */
+interface Shown {
+  elements: Map<string, ListedElement & { behind: Control[] }>;
+  /** Names a click put on the page a second time. */
+  sameName: Set<string>;
+  /** Names already there that a control that writes, or may, came to have too, or instead. */
+  writes: Set<string>;
+}
+
+// Case is ignored, as getByRole ignores it: two names that differ only there cannot be told apart by a spec.
+const nameKey = (c: Control): string => targetKey(c.role, c.name);
+
+/** The path as the site spells it. A click that moves from one record to the next keeps the route and shows another page. */
+const pathOf = (url: string): string => new URL(url).pathname.replace(/\/+$/, "");
+
+/** Note the controls one attempt put on `page`, which `behind` are the clicks of. It reads what the attempt returned and clicks nothing. */
+function noteShown(shown: Shown, page: PageSnapshot, { before, page: after }: ClickResult, behind: Control[]): void {
+  if (!page.listed || !after?.listed) return;
+  const samePage = pathOf(after.url) === pathOf(page.url);
+  const onScreen = (snapshot: PageSnapshot | undefined, key: string): ListedElement[] => (snapshot?.listed ?? []).filter((e) => e.visible && nameKey(e) === key);
+  for (const key of new Set(after.listed.filter((e) => e.visible).map(nameKey))) {
+    const now = onScreen(after, key);
+    const had = Math.max(onScreen(page, key).length, onScreen(before, key).length);
+    const mutating = now.some((e) => e.mutating);
+    const listed = [...onScreen(page, key), ...(shown.elements.has(key) ? [shown.elements.get(key) as ListedElement] : [])];
+    // No more of them, and still not the same control: a click can put a submit button in the
+    // place of a plain one, or give the one there another handler, which nothing has tried.
+    const does = onScreen(before, key).map((e) => e.acts);
+    const changed = does.length > 0 && now.some((e) => e.acts !== undefined && !does.includes(e.acts));
+    if (now.length <= had || !samePage) {
+      if (listed.length === 0 || listed.some((e) => e.mutating) || !(mutating || changed)) continue;
+      shown.sameName.add(key);
+      shown.writes.add(key);
+      continue;
+    }
+    if (had > 0 || now.length > 1) {
+      shown.sameName.add(key);
+      if (mutating) shown.writes.add(key);
+    }
+    if (had > 0) continue;
+    const known = shown.elements.get(key);
+    // The clicks are tried shortest first, so the first way in is the one to keep.
+    if (known) known.mutating ||= mutating;
+    else shown.elements.set(key, { ...(now[0] as ListedElement), mutating, behind });
+  }
+}
+
+/** The elements of a page the crawl clicked on: what is on screen, what a click shows and how, and what stays hidden. */
+function elementsWithShown(page: PageSnapshot, shown: Shown | undefined): FlowElement[] {
+  if (!page.listed) return page.elements;
+  const left = new Map(shown?.elements);
+  const named = new Set([...page.listed.filter((e) => e.visible).map(nameKey), ...left.keys()]);
+  const elements: FlowElement[] = page.listed.flatMap(({ visible, parsedName: _, acts: __, ...element }) => {
+    if (visible) return element;
+    const found = [...left].find(([key, s]) => key === nameKey(element) || (s.role === element.role && s.parsedName === element.name));
+    // Shown under a name that is taken, so it is counted and not listed. If it writes, `writes` has it.
+    if (!found) return shown?.sameName.has(nameKey(element)) && named.has(nameKey(element)) ? [] : { ...element, hidden: true };
+    const [key, { name, mutating, behind }] = found;
+    left.delete(key);
+    return { ...element, name, mutating: mutating || element.mutating, behind };
+  });
+  for (const { role, name, mutating, behind } of left.values()) if (INTERACTIVE.has(role)) elements.push({ role, name, mutating, behind });
+  // A spec finds an element by role and name, so it may press the one that writes when it means its namesake.
+  const writes = new Set([...(shown?.writes ?? []), ...elements.filter((e) => e.mutating).map(nameKey)]);
+  return elements.map((e) => (writes.has(nameKey(e)) ? { ...e, mutating: true } : e));
+}
+
 /**
- * The pages with every control the crawl saw write marked as one. A control of the
- * same role and name on a page where it was not clicked is taken to do the same,
- * as a header button does. One the page only shows after a click joins its elements.
+ * The pages with what the clicks showed on them, and every control the crawl saw
+ * write marked as one. A control of the same role and name on a page where it was
+ * not clicked is taken to do the same, as a header button does.
  */
-function markWriters(pages: readonly PageSnapshot[], clicked: readonly Clicked[]): PageSnapshot[] {
+function withClicks(pages: readonly PageSnapshot[], clicked: readonly Clicked[], shown: ReadonlyMap<PageSnapshot, Shown>): PageSnapshot[] {
   const writers = clicked.filter((c) => c.sent > 0);
   return pages.map((page) => {
     const here = clicked.filter((c) => c.page === page);
@@ -281,9 +367,10 @@ function markWriters(pages: readonly PageSnapshot[], clicked: readonly Clicked[]
       const own = here.filter((c) => controlKey(c.control) === controlKey(e));
       return Math.max(0, ...(own.length > 0 ? own : writers.filter((c) => controlKey(c.control) === controlKey(e))).map((c) => c.sent));
     };
-    const listed = new Set(page.elements.map(controlKey));
+    const known = elementsWithShown(page, shown.get(page));
+    const listed = new Set(known.map(controlKey));
     const revealed = here.filter((c) => c.sent > 0 && !listed.has(controlKey(c.control))).map((c) => ({ ...c.control, mutating: true }));
-    const elements = [...page.elements, ...revealed].map((e) => (sentBy(e) > 0 ? { ...e, mutating: true, sent: sentBy(e) } : e));
+    const elements = [...known, ...revealed].map((e) => (sentBy(e) > 0 ? { ...e, mutating: true, sent: sentBy(e) } : e));
     return { ...page, elements };
   });
 }
@@ -304,10 +391,11 @@ export async function crawlSite(
   if (!reader.click) return { pages, clicks: "untried" };
 
   const routeOf = (url: string): string => normalizeRoute(url, opts.baseUrl);
-  const stats: ClickStats = { tried: 0, found: 0, blocked: 0, skippedMutating: 0, unguarded: 0 };
+  const stats: ClickStats = { tried: 0, found: 0, blocked: 0, skippedMutating: 0, unguarded: 0, sameName: 0 };
   const skipped = new Set<string>();
   const tried = new Set<string>();
   const clicked: Clicked[] = [];
+  const shown = new Map<PageSnapshot, Shown>();
   let pending: Attempt[] = [];
   const add = (controls: Control[], at: Omit<Attempt, "last">): void => {
     if (at.clicks.length >= MAX_CLICKS_TO_A_PAGE) return;
@@ -353,6 +441,10 @@ export async function crawlSite(
     const route = routeOf(after.url);
     const before = pages[next.page] as PageSnapshot;
     if (route === routeOf(before.url)) {
+      const on: Shown = shown.get(before) ?? { elements: new Map(), sameName: new Set(), writes: new Set() };
+      shown.set(before, on);
+      // The first clicks of a page that does not open by its address only lead to it.
+      noteShown(on, before, result, clicks.slice(before.via && !before.via.direct ? before.via.clicks.length : 0));
       const known = new Set((before.visible ?? []).map(controlKey));
       const { allowed, mutating } = clickableControls(after);
       for (const c of mutating) skipped.add(controlKey(c));
@@ -373,7 +465,8 @@ export async function crawlSite(
     await drain();
     addFrom(index + 1);
   }
-  return { pages: markWriters(pages, clicked), clicks: { ...stats, skippedMutating: skipped.size } };
+  for (const { sameName } of shown.values()) stats.sameName += sameName.size;
+  return { pages: withClicks(pages, clicked, shown), clicks: { ...stats, skippedMutating: skipped.size } };
 }
 
 /**
@@ -480,6 +573,9 @@ export function buildFlows(pages: readonly PageSnapshot[], baseUrl: string, spec
     const coveredBy = specs.specsForRoute(route);
     const uncovered = page.elements.filter((e) => !specs.addressesElement(e));
     const writable = allowMutations.some((pattern) => matchRoute(route, pattern));
+    const writes = new Set(page.elements.filter((e) => e.mutating).map(nameKey));
+    // A click that writes writes for a spec too, however harmless what it shows is.
+    const harmless = (e: FlowElement): boolean => !e.mutating && !(e.behind ?? []).some((c) => writes.has(nameKey(c)));
     return {
       route,
       url: page.url,
@@ -488,7 +584,7 @@ export function buildFlows(pages: readonly PageSnapshot[], baseUrl: string, spec
       ...withArrival(rankFlow(route, page.elements, route === entry), page),
       coveredBy,
       uncovered,
-      targets: uncovered.filter((e) => writable || !e.mutating),
+      targets: uncovered.filter((e) => !e.hidden && (writable || harmless(e))),
       covered: coveredBy.length > 0 && uncovered.length === 0,
       writable,
       ...(page.via ? { via: page.via } : {}),
@@ -501,6 +597,7 @@ export function buildFlows(pages: readonly PageSnapshot[], baseUrl: string, spec
 export function blockedReason(flow: Flow): string {
   if (flow.covered) return "already covered";
   if (flow.uncovered.length === 0) return "no addressable elements";
+  if (flow.uncovered.every((e) => e.hidden)) return "nothing left to test is visible";
   if (flow.targets.length === 0) return "not in explore.allow_mutations";
   // The crawl held these requests back. The gate, and every later run of the spec, would send them.
   if (flow.via && flow.via.blocked > 0 && !flow.writable) return "the clicks that reach it sent requests the crawl blocked, not in explore.allow_mutations";
@@ -509,7 +606,12 @@ export function blockedReason(flow: Flow): string {
 
 /** How clicks reached a page, in words: `button "Menu", then menuitem "Exports" on /`. */
 export function clickWords(via: ClickRoute): string {
-  return `${via.clicks.map((c) => `${c.role} "${c.name}"`).join(", then ")} on ${via.from}`;
+  return `${controlWords(via.clicks)} on ${via.from}`;
+}
+
+/** One or two controls in the order to click them: `button "Menu", then tab "History"`. */
+export function controlWords(clicks: readonly Control[]): string {
+  return clicks.map((c) => `${c.role} "${c.name}"`).join(", then ");
 }
 
 /**
@@ -574,9 +676,15 @@ function clickLines(flows: readonly Flow[], clicks: ClickOutcome): string[] {
     }
   }
   for (const [control, { sent, routes }] of writers) lines.push(`${control}: a click sent ${plural(sent, "request")} the crawl blocked, so it counts as a write on ${routes.join(", ")}`);
+  for (const { route, elements } of flows) {
+    const hidden = elements.filter((e) => e.hidden);
+    const more = hidden.length > 4 ? ` and ${hidden.length - 4} more` : "";
+    if (hidden.length > 0) lines.push(`${route}: not visible, so not a target: ${hidden.slice(0, 4).map((e) => `${e.role} "${e.name}"`).join(", ")}${more}`);
+  }
+  const sameName = clicks.sameName > 0 ? `, ${plural(clicks.sameName, "control")} shown under a name already on the page` : "";
   const unguarded = clicks.unguarded > 0 ? `, ${plural(clicks.unguarded, "page")} not clicked because the guard could not cover it` : "";
   lines.push(
-    `clicks: ${clicks.tried} tried, ${plural(clicks.found, "page")} found, ${plural(clicks.blocked, "request")} blocked, ${plural(clicks.skippedMutating, "control")} skipped as mutating${unguarded}`,
+    `clicks: ${clicks.tried} tried, ${plural(clicks.found, "page")} found, ${plural(clicks.blocked, "request")} blocked, ${plural(clicks.skippedMutating, "control")} skipped as mutating${sameName}${unguarded}`,
   );
   return ["", ...lines];
 }
@@ -607,7 +715,8 @@ export function renderReport(
   const open = flows.filter((f) => blockedReason(f) === "");
   lines.push("", `${plural(open.length, "flow")} a generation pass would target:`);
   for (const flow of open.slice(0, 10)) {
-    const missing = flow.targets.slice(0, 4).map((e) => `${e.role} "${e.name}"`).join(", ");
+    const listed = [...flow.targets.filter((e) => !e.behind).slice(0, 4), ...flow.targets.filter((e) => e.behind).slice(0, 4)];
+    const missing = listed.map((e) => `${e.role} "${e.name}"${e.behind ? ` behind ${controlWords(e.behind)}` : ""}`).join(", ");
     const seen = flow.coveredBy.length > 0 ? ` (route seen in ${flow.coveredBy.join(", ")})` : "";
     lines.push(`  ${flow.route}${seen}: ${missing}`);
   }
