@@ -14,8 +14,9 @@
  * (EXPLORE_SHARED_ROUNDS). The defaults are the unit pipeline's.
  */
 
-import { clickSteps } from "./explore.js";
+import { clickSteps, wayIn } from "./explore.js";
 import type { FlowGateResult } from "./explore-gate.js";
+import { arrivalViolation } from "./explore-rules.js";
 import type { RuleContext } from "./explore-rules.js";
 import { indexSpecs, maskLiterals, scanSpec, specAddresses } from "./explore-specs.js";
 import { COUNTING_MATCHERS } from "./explore-steps.js";
@@ -410,6 +411,10 @@ export function exploreRepairMessage(candidate: FlowCandidate, result: FlowGateR
     }
     case "no_assertion":
     case "action_removable": {
+      const missed = result.status === "no_assertion" ? arrivalViolation(candidate.code, ctx) : undefined;
+      if (missed && ctx.flow.via && error === missed.message) {
+        return [`That spec was refused: ${missed.message}, so it does not test that page.`, "", wayIn({ ...ctx.flow, via: ctx.flow.via }), SPEC_BLOCK].join("\n");
+      }
       const what =
         result.status === "action_removable" && result.verb
           ? `With its main action, the ${result.verb} on line ${result.line}, commented out, ${error?.includes("did not build") ? "the spec did not build, so the check could not tell whether it protects anything" : "the spec still passed, so it checks nothing that action does"}.`

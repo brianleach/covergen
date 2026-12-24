@@ -11,6 +11,7 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { domainToUnicode } from "node:url";
 import { clickWords, type ClickRoute, type Flow } from "./explore.js";
 import { credentialViolation, exploreRuleIds } from "./explore-rules.js";
 import { normalizedHash } from "./normalized-hash.js";
@@ -227,7 +228,7 @@ export function newJournal(repo: string, id: string, now: Date = new Date()): Ru
  * for at most `cap` flows. Built from the route alone, never the crawled URL,
  * so the base URL value cannot reach the file. The one text from the page is the
  * name of a clicked control, and the journal becomes a PR body, so a name holding
- * the host or anything credential-shaped (an account button named by its email) is
+ * the host name, in any case, or anything credential-shaped (an account button named by its email) is
  * left out.
  */
 export function journalFlowMap(flows: readonly Flow[], cap: number): FlowMapEntry[] {
@@ -236,7 +237,8 @@ export function journalFlowMap(flows: readonly Flow[], cap: number): FlowMapEntr
 
 function viaWords(url: string, via: ClickRoute): string {
   const words = clickWords(via);
-  const isPrivate = words.includes(new URL(url).host) || credentialViolation(JSON.stringify(words), "") !== undefined;
+  const { hostname } = new URL(url);
+  const isPrivate = [hostname, domainToUnicode(hostname)].some((h) => h !== "" && words.toLowerCase().includes(h)) || credentialViolation(JSON.stringify(words), "") !== undefined;
   return isPrivate ? `a control whose name is left out on ${via.from}` : words;
 }
 

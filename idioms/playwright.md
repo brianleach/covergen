@@ -26,12 +26,13 @@ exactly.
 
 - When the prompt says a page opens only from a click, never `goto` its address.
   Start on the page the prompt names, make the same clicks by role and exact
-  name, and check the address right after the last one, before anything else:
+  name, and check the address right after the last one, before anything else,
+  with the pattern the prompt gives, which allows a query and any case:
 
 ```typescript
 await page.goto("/");
 await page.getByRole("tab", { name: "Reports", exact: true }).click();
-await expect(page).toHaveURL("/reports");
+await expect(page).toHaveURL(/\/reports\/?(?:[?#]|$)/i);
 ```
 
 ## Waiting and assertions

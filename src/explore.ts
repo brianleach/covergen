@@ -31,12 +31,14 @@ export interface Control {
 
 /** How a click reached a page no link reaches. */
 export interface ClickRoute {
-  /** The route the clicks start on, one that opens by its address. */
+  /** The route the clicks start on, one that opens by its address, in the case that address has. */
   from: string;
   /** The one or two controls clicked, in order. */
   clicks: Control[];
   /** True when opening the page's own address works too. */
   direct: boolean;
+  /** What the guard stopped while these clicks were made. A spec that makes them runs with no guard. */
+  blocked: number;
 }
 
 /** What a reader returns for one page: its shape, never its body. */
@@ -281,7 +283,7 @@ export async function crawlSite(
   };
   const addFrom = (index: number): void => {
     for (const [i, page] of pages.entries()) {
-      if (i >= index) addPage(i, { url: page.url, from: routeOf(page.url), clicks: [] });
+      if (i >= index) addPage(i, { url: page.url, from: addressOf(routeOf(page.url), page.url), clicks: [] });
     }
   };
   addFrom(0);
@@ -318,9 +320,9 @@ export async function crawlSite(
     // Opened normally when it can be: that read was not limited by the guard.
     const opened = await reader.read(after.url).catch(() => undefined);
     const direct = opened?.status !== undefined && opened.status < 400 && routeOf(opened.url) === route ? opened : undefined;
-    const page: PageSnapshot = { ...(direct ?? after), via: { from: next.from, clicks, direct: direct !== undefined } };
+    const page: PageSnapshot = { ...(direct ?? after), via: { from: next.from, clicks, direct: direct !== undefined, blocked: result.blocked } };
     const index = pages.push(page) - 1;
-    addPage(index, direct ? { url: page.url, from: route, clicks: [] } : { url: next.url, from: next.from, clicks });
+    addPage(index, direct ? { url: page.url, from: addressOf(route, page.url), clicks: [] } : { url: next.url, from: next.from, clicks });
     enqueue(page);
     await drain();
     addFrom(index + 1);
@@ -454,6 +456,8 @@ export function blockedReason(flow: Flow): string {
   if (flow.covered) return "already covered";
   if (flow.uncovered.length === 0) return "no addressable elements";
   if (flow.targets.length === 0) return "not in explore.allow_mutations";
+  // The crawl held these requests back. The gate, and every later run of the spec, would send them.
+  if (flow.via && flow.via.blocked > 0 && !flow.writable) return "the clicks that reach it sent requests the crawl blocked, not in explore.allow_mutations";
   return "";
 }
 
@@ -462,12 +466,39 @@ export function clickWords(via: ClickRoute): string {
   return `${via.clicks.map((c) => `${c.role} "${c.name}"`).join(", then ")} on ${via.from}`;
 }
 
+/**
+ * The route in the case the address really has, for a spec to open: a route is
+ * lowercased and a server may not be. One that collapsed a record id stays a route.
+ */
+function addressOf(route: string, url: string): string {
+  const { pathname } = new URL(url);
+  return pathname.toLowerCase() === route ? pathname : route;
+}
+
+/**
+ * A pattern for toHaveURL that fits the route however the site spells it: in any
+ * case, with a trailing slash, a query or a hash, and with any id for `:id`.
+ */
+function addressPattern(route: string): string {
+  const segment = (s: string): string =>
+    s === ":id" ? "[^/?#]+" : encodeURI(s).replaceAll("?", "%3F").replaceAll("#", "%23").replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return `/\\/${route.split("/").filter(Boolean).map(segment).join("\\/")}\\/?(?:[?#]|$)/i`;
+}
+
 /** The steps a spec takes to reach a page by clicking, for the prompt and the repair message. */
-export function clickSteps(flow: { route: string; via: ClickRoute }): string {
-  const { from, clicks } = flow.via;
-  const steps = `page.goto("${from}"), click ${clicks.map((c) => `${c.role} "${c.name}"`).join(", then click ")}, then expect the page to have the URL "${flow.route}" before anything else.`;
-  const record = [from, flow.route].some((r) => r.split("/").includes(":id"));
+export function clickSteps({ route, via }: { route: string; via: ClickRoute }): string {
+  const clicks = via.clicks.map((c) => `${c.role} "${c.name}"`).join(", then click ");
+  const steps = `page.goto("${via.from}"), click ${clicks}, then expect the page to have a URL matching ${addressPattern(route)} before anything else.`;
+  const record = [via.from, ...(via.direct ? [route] : [])].some((r) => r.split("/").includes(":id"));
   return record ? `${steps} Here ":id" stands for one record's id: read it from the page, never write ":id" itself.` : steps;
+}
+
+/** How a spec gets to a page no link leads to. */
+export function wayIn({ route, url, via }: { route: string; url: string; via: ClickRoute }): string {
+  const steps = clickSteps({ route, via });
+  return via.direct
+    ? `No link leads here. It can be opened by its address, page.goto("${addressOf(route, url)}"), or by clicks: start with ${steps}`
+    : `No link leads here and it cannot be opened by its address. Start with ${steps}`;
 }
 
 const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? "" : "s"}`;

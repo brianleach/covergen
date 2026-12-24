@@ -10,12 +10,12 @@ vi.mock("./openai-compatible.js", async (orig) => ({
 
 import { createClaudeCodeGenerator } from "./claude-code.js";
 import { bundledIdiomPack, exploreIdiomPackPath } from "./config.js";
-import { buildFlows, exploreEnv } from "./explore.js";
+import { buildFlows, exploreEnv, normalizeRoute } from "./explore.js";
 import type { ClickRoute, PageSnapshot } from "./explore.js";
 import { checkFlowShape, dedupeFlowCandidates, flowSpecPath, generateFlowCandidate, specDirOf } from "./explore-generate.js";
 import { buildFlowPromptBlocks, loadExploreIdiomPack, pickStyleSpec, showFlowPrompt } from "./explore-prompt.js";
 import { exploreRuleIds, exploreRulesText } from "./explore-rules.js";
-import { indexSpecs } from "./explore-specs.js";
+import { indexSpecs, specAddresses } from "./explore-specs.js";
 import type { SpecFile } from "./explore-specs.js";
 import { createGenerator } from "./generate.js";
 import type { Generator } from "./generate.js";
@@ -143,10 +143,10 @@ describe("flow prompt blocks", () => {
     const MAIN = "Once there, make the main action one on an element listed below, and assert its effect. The clicks that lead here are not the main action.";
 
     it("give the click path right after the target line, and nothing for a flow a link reached", () => {
-      const lines = volatile("/reports", { from: "/", clicks: [TAB], direct: false }).split("\n");
+      const lines = volatile("/reports", { from: "/", clicks: [TAB], direct: false, blocked: 0 }).split("\n");
       expect(lines.slice(0, 3)).toEqual([
         "Target flow: /reports.",
-        'No link leads here and it cannot be opened by its address. Start with page.goto("/"), click tab "Reports", then expect the page to have the URL "/reports" before anything else.',
+        'No link leads here and it cannot be opened by its address. Start with page.goto("/"), click tab "Reports", then expect the page to have a URL matching /\\/reports\\/?(?:[?#]|$)/i before anything else.',
         MAIN,
       ]);
       expect(volatile("/reports", undefined)).toBe(
@@ -166,27 +166,48 @@ describe("flow prompt blocks", () => {
 
     it("name two clicks in order", () => {
       const clicks = [{ role: "button", name: "Menu" }, { role: "menuitem", name: "Exports" }];
-      expect(volatile("/exports", { from: "/", clicks, direct: false })).toContain(
-        'Start with page.goto("/"), click button "Menu", then click menuitem "Exports", then expect the page to have the URL "/exports" before anything else.\n',
+      expect(volatile("/exports", { from: "/", clicks, direct: false, blocked: 0 })).toContain(
+        'Start with page.goto("/"), click button "Menu", then click menuitem "Exports", then expect the page to have a URL matching /\\/exports\\/?(?:[?#]|$)/i before anything else.\n',
       );
     });
 
     it("offer the clicks as the alternative when the address opens", () => {
-      const text = volatile("/reports", { from: "/", clicks: [TAB], direct: true });
+      const text = volatile("/reports", { from: "/", clicks: [TAB], direct: true, blocked: 0 });
       expect(text).toContain('No link leads here. It can be opened by its address, page.goto("/reports"), or by clicks: start with page.goto("/"), click tab "Reports", then expect');
       expect(text).toContain(MAIN);
       expect(text).not.toContain("cannot be opened");
     });
 
     it("ask for no action on the page when it has no target", () => {
-      expect(volatile("/reports", { from: "/", clicks: [TAB], direct: false }, [])).not.toContain(MAIN);
+      expect(volatile("/reports", { from: "/", clicks: [TAB], direct: false, blocked: 0 }, [])).not.toContain(MAIN);
     });
 
-    it("say what :id stands for, on either end of the path", () => {
+    it("say what :id stands for where the spec has to write it", () => {
       const note = 'Here ":id" stands for one record\'s id: read it from the page, never write ":id" itself.';
-      expect(volatile("/items/7/log", { from: "/items", clicks: [TAB], direct: false })).toContain(note);
-      expect(volatile("/log", { from: "/items/:id", clicks: [TAB], direct: false })).toContain(note);
-      expect(volatile("/log", { from: "/items", clicks: [TAB], direct: false })).not.toContain(note);
+      expect(volatile("/log", { from: "/items/:id", clicks: [TAB], direct: false, blocked: 0 })).toContain(note);
+      expect(volatile("/items/7", { from: "/items", clicks: [TAB], direct: true, blocked: 0 })).toContain(note);
+      expect(volatile("/items/7", { from: "/items", clicks: [TAB], direct: false, blocked: 0 })).not.toContain(note);
+    });
+
+    it("expect an address that fits however the site spells it, and that the scanner reads back as the route", () => {
+      const cases = [
+        ["/reports", "/reports", "/reports?range=week", "/Reports/", "/reports#top"],
+        ["/items/7/log", "/items/7/log", "/items/8/log?x=1"],
+        ["/v1.2/a+b", "/v1.2/a+b", "/v1.2/a+b?x"],
+        ["/caf%C3%A9 (old)", "/caf%C3%A9%20(old)"],
+      ] as const;
+      for (const [path, ...lands] of cases) {
+        const text = volatile(path, { from: "/", clicks: [TAB], direct: false, blocked: 0 });
+        const source = text.match(/URL matching \/(.*)\/i before/)?.[1] ?? "";
+        const pattern = new RegExp(source, "i");
+        for (const land of lands) expect(`${base}${land}`).toMatch(pattern);
+        expect(`${base}${lands[0]}-old`).not.toMatch(pattern);
+        expect(specAddresses(`await expect(page).toHaveURL(/${source}/i);`, base).map((a) => a.route)).toEqual([normalizeRoute(path, base)]);
+      }
+    });
+
+    it("open an address in the case the site uses", () => {
+      expect(volatile("/Reports", { from: "/", clicks: [TAB], direct: true, blocked: 0 })).toContain('page.goto("/Reports")');
     });
   });
 

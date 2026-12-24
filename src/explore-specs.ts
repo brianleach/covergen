@@ -39,6 +39,13 @@ const NEGATED = /\.\s*not\s*$/;
 const BEFORE_REGEX = /(?:^|[(,=:[!&|?{};+\-*%<>~^]|\b(?:return|await|case|typeof))\s*$/;
 const REGEX = /\/(?![/*])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\[\n])+\//y;
 
+/** The end of an address in a regex that allows a trailing slash, a query or a hash, as the explore prompt writes it. */
+const OPEN_END = "\\/?(?:[?#]|$)";
+/** Any one segment in a regex, as the explore prompt writes `:id`. */
+const ANY_ID = "[^/?#]+";
+/** A regex that is only a path: plain characters and escaped punctuation, nothing that varies. */
+const LITERAL_PATH = /^\/(?:[\w~%@,:;&=!'/-]|\\[.*+?^${}()|[\]])+$/;
+
 const collapse = (value: string): string => value.trim().replaceAll(/\s+/g, " ");
 
 /** `/items/${id}/edit` -> `/items/:id/edit`, before normalizeRoute sees it. */
@@ -118,9 +125,10 @@ function arrivalAddress(text: string, masked: string, open: number): Address | u
   if (close === -1 || flags === undefined) return undefined;
   const raw = text.slice(open + 1, close);
   if (quote === "/") {
-    const path = raw.replace(/^\^/, "").replace(/\$$/, "").replaceAll("\\/", "/");
+    const end = raw.endsWith(OPEN_END) ? -OPEN_END.length : undefined;
+    const path = raw.slice(0, end).replace(/^\^/, "").replace(/\$$/, "").replaceAll("\\/", "/").replaceAll(ANY_ID, ":id");
     // A lone slash matches every address that ends in one, so it names no page.
-    return /^\/[\w~%@,/-]+$/.test(path) ? { path, fits: new RegExp(raw, flags.includes("i") ? "i" : "") } : undefined;
+    return LITERAL_PATH.test(path) ? { path: path.replaceAll(/\\(.)/g, "$1"), fits: new RegExp(raw, flags.includes("i") ? "i" : "") } : undefined;
   }
   const { path: full, fits } = plainAddress(raw);
   const bare = full.replace(/[?#].*$/s, "");

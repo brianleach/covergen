@@ -425,7 +425,7 @@ describe("the click pass", () => {
     );
     expect(calls.slice(0, 3)).toEqual(["read /", "read /items", "click / Reports"]);
     expect(calls).toContain("click / Menu > Exports");
-    expect(via(pages, "/reports")).toEqual({ from: "/", clicks: [{ role: "button", name: "Reports" }], direct: true });
+    expect(via(pages, "/reports")).toEqual({ from: "/", clicks: [{ role: "button", name: "Reports" }], direct: true, blocked: 0 });
     expect(via(pages, "/exports")?.direct).toBe(false);
     expect(via(pages, "/items")).toBeUndefined();
     const reasons = Object.fromEntries(flows.map((f) => [f.route, f.reasons]));
@@ -436,6 +436,27 @@ describe("the click pass", () => {
     expect(report).toContain('\n/exports: button "Menu", then button "Exports" on /, cannot be opened directly\n');
     expect(clicks).toEqual({ tried: 3, found: 2, blocked: 0, skippedMutating: 0, unguarded: 0 });
     expect(report).toContain("\nclicks: 3 tried, 2 pages found, 0 requests blocked, 0 controls skipped as mutating\n");
+  });
+
+  it("keeps what the guard stopped on the way, and does not target such a page unless it is writable", async () => {
+    const app: Record<string, AppPage> = { "/": { controls: ["Reports"], on: { Reports: "/reports" } }, "/reports": { controls: ["Filter"] } };
+    const inner = clickingReader(app, []);
+    const reader: PageReader = { ...inner, click: async (url, clicks) => ({ ...(await inner.click!(url, clicks)), blocked: 2 }) };
+    const { pages } = await crawlSite(reader, { ...site, maxClicks: 1 });
+    expect(via(pages, "/reports")?.blocked).toBe(2);
+    const reason = (allow: string[], list = pages) => {
+      const flow = buildFlows(list, site.baseUrl, indexSpecs([], site.baseUrl), allow).find((f) => f.route === "/reports");
+      return blockedReason(flow as never);
+    };
+    expect(reason([])).toBe("the clicks that reach it sent requests the crawl blocked, not in explore.allow_mutations");
+    expect(reason(["/reports"])).toBe("");
+    const quiet = await run(app, { maxClicks: 1 });
+    expect(reason([], quiet.pages)).toBe("");
+  });
+
+  it("starts a click path in the case the address has", async () => {
+    const { pages } = await run({ "/": { links: ["/Boards"] }, "/Boards": { controls: ["Reports"], on: { Reports: "/reports" } } }, { maxClicks: 3 });
+    expect(via(pages, "/reports")?.from).toBe("/Boards");
   });
 
   it("is not direct when the address opens on another route, or does not open at all", async () => {
@@ -775,9 +796,9 @@ describe.skipIf(!hasBrowser)("clicking in a real browser", () => {
     const { pages, clicks } = await crawlSite(reader, { baseUrl: `${origin}/`, maxPages: 20, ignore: IGNORE, maxClicks: 10 });
     const found = Object.fromEntries(pages.filter((p) => p.via).map((p) => [new URL(p.url).pathname, p.via]));
     expect(found).toEqual({
-      "/reports": { from: "/", clicks: [{ role: "tab", name: "Reports" }], direct: false },
-      "/team": { from: "/", clicks: [button("Team")], direct: false },
-      "/exports": { from: "/", clicks: [button("Menu"), { role: "menuitem", name: "Exports" }], direct: false },
+      "/reports": { from: "/", clicks: [{ role: "tab", name: "Reports" }], direct: false, blocked: 0 },
+      "/team": { from: "/", clicks: [button("Team")], direct: false, blocked: 0 },
+      "/exports": { from: "/", clicks: [button("Menu"), { role: "menuitem", name: "Exports" }], direct: false, blocked: 0 },
     });
     expect(pages.map((p) => new URL(p.url).pathname)).toContain("/linked");
     expect((clicks as ClickStats).found).toBe(3);

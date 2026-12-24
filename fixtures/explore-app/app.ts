@@ -26,10 +26,12 @@ const esc = (s: string): string =>
  * one item opens. Built then rather than hidden in the page, since the HTML
  * parser lists hidden items and would add a target to every page.
  */
-const ACCOUNT_SCRIPT = `
+const accountScript = (activityWrites: boolean): string => `
   const account = document.querySelector("header button");
   const activity = () => {
-    history.pushState({}, "", "/activity");
+    history.pushState({}, "", "/activity?range=week");
+    ${activityWrites ? `fetch("/activity/seen", { method: "POST", body: "{}" }).catch(() => {});
+    navigator.sendBeacon("/activity/seen", "seen");` : ""}
     document.title = "Activity";
     document.querySelector("[role=menu]").remove();
     document.querySelector("main").innerHTML = '<h1>Activity</h1><button type="button" aria-pressed="false">Edits only</button>' +
@@ -48,9 +50,9 @@ const ACCOUNT_SCRIPT = `
   });
 `;
 
-function page(title: string, body: string, account = true): string {
+function page(title: string, body: string, account = true, activityWrites = false): string {
   const header = account ? `<header><button type="button" aria-haspopup="menu">Account</button></header>` : "";
-  const script = account ? `<script>${ACCOUNT_SCRIPT}</script>` : "";
+  const script = account ? `<script>${accountScript(activityWrites)}</script>` : "";
   return `<!doctype html><html><head><title>${esc(title)}</title></head><body>${header}<main>${body}</main>${script}</body></html>`;
 }
 
@@ -60,7 +62,8 @@ async function form(req: IncomingMessage): Promise<URLSearchParams> {
   return new URLSearchParams(raw);
 }
 
-export async function startApp(): Promise<{ url: string; writes: string[]; close: () => Promise<void> }> {
+/** `activityWrites`: the Activity menu item also reports the visit, with a POST and a beacon. */
+export async function startApp(opts: { activityWrites?: boolean } = {}): Promise<{ url: string; writes: string[]; close: () => Promise<void> }> {
   /** Every request that was not a GET or a HEAD, method and path. */
   const writes: string[] = [];
   const notes: Note[] = [
@@ -96,7 +99,7 @@ export async function startApp(): Promise<{ url: string; writes: string[]; close
 
     if (path === "/") {
       const nav = `<nav><a href="/notes">Notes</a> <a href="/notes/new">New note</a> <a href="/settings">Settings</a> <a href="/logout">Log out</a></nav>`;
-      return send(200, page("Home", `<h1>Home</h1>${nav}`));
+      return send(200, page("Home", `<h1>Home</h1>${nav}`, true, opts.activityWrites));
     }
     if (path === "/notes" && req.method === "POST") {
       const data = await form(req);

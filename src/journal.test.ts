@@ -137,9 +137,9 @@ describe("exploreBody", () => {
   });
 
   it("shows the clicks that reached a page under Why, as text a control's name cannot break out of", () => {
-    const at = (name: string, path = "/log"): string => {
-      const via = { from: "/", clicks: [{ role: "button", name: "Menu" }, { role: "menuitem", name }], direct: false };
-      const clicked = buildFlows([{ url: `${BASE}${path}`, title: "", links: [], elements: [], via }], BASE, indexSpecs([], BASE), []);
+    const at = (name: string, base = BASE): string => {
+      const via = { from: "/", clicks: [{ role: "button", name: "Menu" }, { role: "menuitem", name }], direct: false, blocked: 0 };
+      const clicked = buildFlows([{ url: `${base}/log`, title: "", links: [], elements: [], via }], base, indexSpecs([], base), []);
       return exploreBody({ ...exploreJournal(), flowMap: journalFlowMap(clicked, 25) });
     };
     expect(at("Log")).toContain('| `/log` | 1.00 | click-only, via `button "Menu", then menuitem "Log" on /` | no | no |');
@@ -150,6 +150,13 @@ describe("exploreBody", () => {
       expect(body).toContain("via `a control whose name is left out on /`");
       expect(body).not.toContain(name);
       expect(body).not.toContain("sentinel-journal");
+    }
+    for (const [name, base] of [
+      ["Open 127.0.0.1", "http://127.0.0.1:4173"],
+      ["Open App.Example.TEST", "https://app.example.test:8443"],
+      ["Open b\u00fccher.test", "https://xn--bcher-kva.test"],
+    ] as const) {
+      expect(at(name, base)).toContain("via `a control whose name is left out on /`");
     }
   });
 

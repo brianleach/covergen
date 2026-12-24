@@ -9,12 +9,12 @@
  *
  * Only environment variable NAMES enter a block. The base URL and the storage
  * state path are values, and neither is ever passed in: a flow carries the
- * crawled URL, and this module reads its route, never its url.
+ * crawled URL, and this module takes at most its path, never its origin or query.
  */
 
 import { readFileSync } from "node:fs";
 import { exploreIdiomPackPath } from "./config.js";
-import { blockedReason, clickSteps } from "./explore.js";
+import { blockedReason, wayIn } from "./explore.js";
 import type { Flow, FlowElement } from "./explore.js";
 import { flowSpecPath } from "./explore-generate.js";
 import { exploreRulesText } from "./explore-rules.js";
@@ -38,13 +38,10 @@ export interface FlowPromptArgs {
 const describe = (e: FlowElement): string => `${e.role} "${e.name}"${e.mutating ? " (mutating)" : ""}`;
 
 /** How to reach a page no link leads to. Nothing for a flow the link crawl found, so its prompt stays as it was. */
-function arrival({ route, via, targets }: Flow): string[] {
+function arrival({ route, url, via, targets }: Flow): string[] {
   if (!via) return [];
-  const steps = clickSteps({ route, via });
   return [
-    via.direct
-      ? `No link leads here. It can be opened by its address, page.goto("${route}"), or by clicks: start with ${steps}`
-      : `No link leads here and it cannot be opened by its address. Start with ${steps}`,
+    wayIn({ route, url, via }),
     ...(targets.length > 0 ? ["Once there, make the main action one on an element listed below, and assert its effect. The clicks that lead here are not the main action."] : []),
   ];
 }

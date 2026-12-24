@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { buildFlows } from "./explore.js";
 import type { Flow, PageSnapshot } from "./explore.js";
-import { credentialViolation, duplicateViolation, mutationViolation, offSiteViolation } from "./explore-rules.js";
+import { arrivalViolation, credentialViolation, duplicateViolation, exploreRules, mutationViolation, offSiteViolation } from "./explore-rules.js";
 import { indexSpecs, scanSpec } from "./explore-specs.js";
 import type { SpecFile } from "./explore-specs.js";
 
@@ -454,3 +454,28 @@ describe("duplicate_flow", () => {
   });
 });
 
+describe("arriving at a page only clicks found", () => {
+  const via = { from: "/items", clicks: [{ role: "button", name: "Menu" }], direct: false, blocked: 0 };
+  const log: PageSnapshot = { url: `${BASE}/log`, title: "", links: [], elements: [{ role: "button", name: "Edits", mutating: false }] };
+  const known = buildFlows([...pages, { ...log, via }, { ...log, url: `${BASE}/log-archive` }], BASE, indexSpecs([], BASE), []);
+  const flow = known.find((f) => f.route === "/log") as Flow;
+  const ctx = { baseUrl: BASE, storageStateEnv: "APP_STORAGE_STATE", flow, flows: known, existing: [], acceptedThisRun: [] };
+  const menu = 'await page.getByRole("button", { name: "Menu" }).click();';
+  const seen = 'await expect(page.getByRole("menuitem", { name: "Log" })).toBeVisible();';
+  const reaches = (code: string) => arrivalViolation(code, ctx) === undefined;
+
+  it("refuses a spec that only opened the menu, through the no_assertion rule", () => {
+    const rule = exploreRules.find((r) => r.id === "no_assertion");
+    expect(rule?.test?.(spec("/items", menu, seen), ctx)).toEqual({ rule: "no_assertion", message: "the spec never opens /log or checks that it arrived there", line: 1 });
+    // The same spec for a flow a link reached is judged as it was.
+    expect(rule?.test?.(spec("/items", menu, seen), { ...ctx, flow: { ...flow, via: undefined } })).toBeUndefined();
+  });
+
+  it("takes an address check or a goto on the page, not one in a comment or one that fits another page", () => {
+    expect(reaches(spec("/items", menu, "await expect(page).toHaveURL(/\\/log\\/?(?:[?#]|$)/i);"))).toBe(true);
+    expect(reaches(spec("/items", menu, 'await page.waitForURL("/log");'))).toBe(true);
+    expect(reaches(spec("/log", seen))).toBe(true);
+    expect(reaches(spec("/items", menu, '// await page.goto("/log");', seen))).toBe(false);
+    expect(reaches(spec("/items", menu, "await expect(page).toHaveURL(/\\/log/);"))).toBe(false);
+  });
+});

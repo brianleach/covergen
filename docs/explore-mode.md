@@ -41,6 +41,7 @@ written in the call:
 | `toHaveURL("/reports")`, `toHaveURL("/reports?tab=1")` | `/reports` |
 | ``toHaveURL(`/items/${id}`)`` | `/items/:id` |
 | `toHaveURL(/\/reports$/)`, a regex that is only a path | `/reports` |
+| `toHaveURL(/\/reports\/?(?:[?#]\|$)/i)`, the form the prompt gives, which allows a query and any case | `/reports` |
 | `waitForURL("**/reports")` | `/reports` |
 | `.not.toHaveURL(...)`, a check in a comment, a variable, an address off the base origin | nothing |
 | `toHaveURL(/\/$/)`, a regex or a glob with a wildcard inside | nothing |
@@ -85,11 +86,20 @@ never fills, submits or follows a logout route, which is in `ignore_patterns` by
 default, and it never clicks unless `max_clicks` is set. `max_pages` is a hard
 ceiling with no unlimited setting.
 
-Writes are opt in per route. `explore.allow_mutations` lists the route patterns
+The controls known to write are opt in per route. `explore.allow_mutations` lists the route patterns
 whose mutating elements may be generated against, and the owner is expected to
 point `base_url_env` at a deployment they have marked disposable before setting
 it. On every other route the mutating elements are reported and excluded from the
 targets, so a generation pass would exercise the page without pressing Delete.
+
+A control counts as writing when it sits in a form, when its name reads
+destructive, or when only the accessibility tree lists it. That is all covergen can
+tell from the page. A generated spec runs in the target's own Playwright with
+nothing guarding the network, so a harmless-looking control whose script sends a
+POST does send it, on each of the gate's runs and on every run of the kept spec.
+The one case the crawl has seen for itself it acts on: a page is not targeted when
+the clicks that reach it made the click guard (below) stop anything, unless the
+page's route is in `allow_mutations`. The report says so beside the flow.
 
 ### Clicking, when you ask for it
 
@@ -148,9 +158,11 @@ app, with no model and no live site.
 ### Testing a page only a click reaches
 
 The prompt for such a page says how to get there: the page to start on, the click
-or clicks by role and name, then the address to expect. When the address opens by
+or clicks by role and name, then a pattern the address has to match, in any case and
+with any query. When the address opens by
 itself too, it says that first and gives the clicks as the other way in. It asks
-for the main action on the page itself, after arriving. A spec that only clicks
+for the main action on the page itself, after arriving. A spec that neither opens the
+page nor checks that it arrived there is refused as `no_assertion`. One that only clicks
 and checks the address is still accepted if it fails without the click, as for a
 link; the PR body then shows that click as what it protects.
 
@@ -159,9 +171,13 @@ When one fails, or passes and then fails, the repair message repeats the clicks,
 and names the `goto` as the cause if the spec has one. In a path, `:id` stands for
 one record: the prompt holds no real id, so the spec has to find one on the page.
 
+A page whose clicks sent something the crawl blocked is not targeted unless its route
+is in `allow_mutations`, since making the clicks in a spec would send it.
+
 The journal and the PR body's flow map name the clicked controls. A name that holds
-the site's host or something shaped like a credential, such as an account button
-named by an email address, is left out of both.
+the site's host name, in any case, or something shaped like a credential, such as an
+account button named by an email address, is left out of both. Nothing recognizes a
+person's name or a phone number, so check the flow map before the PR goes public.
 
 ## Config
 
@@ -199,7 +215,7 @@ name the report prints:
 | Rejection | Meaning |
 | --- | --- |
 | `flaky` | Did not pass three times in a row against the live target. |
-| `no_assertion` | Asserts nothing a regression could break: no visible state change, no network response, no URL change. |
+| `no_assertion` | Asserts nothing a regression could break: no visible state change, no network response, no URL change. For a page only a click reaches, also a spec that never opens it or checks its address. |
 | `action_removable` | Still passed with its main action commented out. This is the end to end analogue of the mutation spot-check, and it is the one that catches a spec that only proves the page loaded. |
 | `mutation_not_allowed` | Uses a mutating element on a route outside `allow_mutations`. |
 | `credential_in_spec` | Contains something shaped like an email, password, cookie or token. Refused before it is ever written. |

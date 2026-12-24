@@ -32,7 +32,7 @@ describe.skipIf(!hasBrowser)(`the explore demo${hasBrowser ? "" : ` (skipped: ${
       expect(run.calls.filter((c) => c.route === "/activity").map((c) => c.round)).toEqual([1, 2]);
       const repair = run.calls.find((c) => c.route === "/activity" && c.round === 2)?.message;
       expect(repair).toContain('The cause is page.goto("/activity")');
-      expect(repair).toContain('page.goto("/"), click button "Account", then click menuitem "Activity", then expect the page to have the URL "/activity"');
+      expect(repair).toContain('page.goto("/"), click button "Account", then click menuitem "Activity", then expect the page to have a URL matching /\\/activity\\/?(?:[?#]|$)/i');
       expect(run.body).toContain('click-only, via `button "Account", then menuitem "Activity" on /`');
       expect(run.body).toContain("| `e2e/covergen/activity.spec.ts` | `/activity` | 3 of 3 | `click` on line 9 |");
       expect(run.crawlWrites).toEqual([]);
@@ -62,4 +62,23 @@ describe.skipIf(!hasBrowser)(`the explore demo${hasBrowser ? "" : ` (skipped: ${
     expect(off).not.toContain("/activity");
     expect((await routes()).filter((r) => !off.includes(r))).toEqual(["/activity"]);
   }, 120_000);
+
+  it("sends no write the crawl blocked, unless the route is in allow_mutations", async () => {
+    const seen = (writes: readonly string[]): number => writes.filter((w) => w === "POST /activity/seen").length;
+    // Only / and /activity are left to target, so the gate runs few specs.
+    const ignorePatterns = ["/logout", "/notes", "/notes/**", "/settings", "/settings/**", "/archive"];
+    const run = (allowMutations: string[]) =>
+      runDemo(async (r) => ({ ...r, verdict: r.summary.verdicts.find((v) => v.route === "/activity")?.status }), { activityWrites: true, explore: { ignorePatterns, allowMutations } });
+
+    const readOnly = await run([]);
+    expect(readOnly.summary.verdicts.map((v) => v.route)).toEqual(["/"]);
+    expect(readOnly.summary.report).toMatch(/\/activity .*click-only, the clicks that reach it sent requests the crawl blocked, not in explore\.allow_mutations\n/);
+    expect(readOnly.writes).toEqual([]);
+
+    // The same click, allowed: nothing leaves during the crawl, and the gate's runs then send it.
+    const allowed = await run(["/activity"]);
+    expect(allowed.verdict).toBe("accepted");
+    expect(allowed.crawlWrites).toEqual([]);
+    expect(seen(allowed.writes)).toBeGreaterThan(0);
+  }, 300_000);
 });

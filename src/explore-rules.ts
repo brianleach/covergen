@@ -53,7 +53,7 @@ export const exploreRules: readonly ExploreRule[] = [
   {
     id: "no_assertion",
     description: "Assert something a regression could break: a visible state change, a network response, or a URL change.",
-    test: (code) => noAssertionViolation(code),
+    test: (code, ctx) => noAssertionViolation(code) ?? arrivalViolation(code, ctx),
   },
   { id: "action_removable", description: "With its main action commented out the spec must fail, so assert the effect of that action, not that the page loaded." },
   {
@@ -476,4 +476,22 @@ export function noAssertionViolation(code: string): RuleViolation | undefined {
     message: "no assertion after the first action checks a URL, visibility, text, value, count, checked state, attribute, or a response's status or JSON",
     line: action.startLine,
   };
+}
+
+/**
+ * no_assertion, for a page only clicks found: the spec neither opens the page nor
+ * checks that it got there, so it would be kept as the test of a page it may never
+ * have reached. An address that fits another known page as well proves neither.
+ */
+export function arrivalViolation(code: string, { flow, flows, baseUrl }: Pick<RuleContext, "baseUrl" | "flow" | "flows">): RuleViolation | undefined {
+  if (!flow.via) return undefined;
+  const masked = maskLiterals(code);
+  const reached = specAddresses(code, baseUrl).some(
+    (a) =>
+      a.route === flow.route &&
+      (a.via === "arrival" || masked.startsWith("goto", a.index)) &&
+      !flows.some((f) => f.route !== flow.route && (a.fits?.test(f.route) || a.fits?.test(f.url))),
+  );
+  if (reached) return undefined;
+  return { rule: "no_assertion", message: `the spec never opens ${flow.route} or checks that it arrived there`, line: 1 };
 }
