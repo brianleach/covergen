@@ -11,8 +11,8 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { Flow } from "./explore.js";
-import { exploreRuleIds } from "./explore-rules.js";
+import { clickWords, type ClickRoute, type Flow } from "./explore.js";
+import { credentialViolation, exploreRuleIds } from "./explore-rules.js";
 import { normalizedHash } from "./normalized-hash.js";
 import { writeJsonAtomic } from "./state.js";
 
@@ -64,6 +64,8 @@ export interface FlowMapEntry {
   reasons: string[];
   /** Covered by an existing spec before this run. */
   covered: boolean;
+  /** How clicks reached it, in words, when no link did. */
+  via?: string;
 }
 
 /** A flow the gate refused, by verdict name, with the rule's line when one fired. */
@@ -223,10 +225,19 @@ export function newJournal(repo: string, id: string, now: Date = new Date()): Ru
 /**
  * The flow map an explore journal records: route, value, reasons and coverage
  * for at most `cap` flows. Built from the route alone, never the crawled URL,
- * so the base URL value cannot reach the file.
+ * so the base URL value cannot reach the file. The one text from the page is the
+ * name of a clicked control, and the journal becomes a PR body, so a name holding
+ * the host or anything credential-shaped (an account button named by its email) is
+ * left out.
  */
 export function journalFlowMap(flows: readonly Flow[], cap: number): FlowMapEntry[] {
-  return flows.slice(0, cap).map((f) => ({ route: f.route, value: f.value, reasons: [...f.reasons], covered: f.covered }));
+  return flows.slice(0, cap).map((f) => ({ route: f.route, value: f.value, reasons: [...f.reasons], covered: f.covered, ...(f.via ? { via: viaWords(f.url, f.via) } : {}) }));
+}
+
+function viaWords(url: string, via: ClickRoute): string {
+  const words = clickWords(via);
+  const isPrivate = words.includes(new URL(url).host) || credentialViolation(JSON.stringify(words), "") !== undefined;
+  return isPrivate ? `a control whose name is left out on ${via.from}` : words;
 }
 
 export async function writeJournal(path: string, journal: RunJournal): Promise<string> {
@@ -400,6 +411,9 @@ export function journalBody(journal: RunJournal): string {
 
 const cell = (text: string): string => text.replaceAll("|", "\\|");
 
+/** Text from a web page as a code span in a table cell, so a name cannot mention, link or close the span. */
+const pageText = (text: string): string => `\`${cell(text.replaceAll("`", "'"))}\``;
+
 /**
  * The PR body for an explore run, from its journal alone: the flow map, each
  * spec written with the gate's pass^k and action-removal results, and the flows
@@ -423,7 +437,8 @@ export function exploreBody(journal: RunJournal): string {
   ];
   for (const f of journal.flowMap ?? []) {
     const now = f.covered || written.has(f.route);
-    out.push(`| \`${cell(f.route)}\` | ${f.value.toFixed(2)} | ${cell(f.reasons.join(", "))} | ${f.covered ? "yes" : "no"} | ${now ? "yes" : "no"} |`);
+    const why = [cell(f.reasons.join(", ")), f.via ? `via ${pageText(f.via)}` : ""].filter((s) => s.length > 0).join(", ");
+    out.push(`| \`${cell(f.route)}\` | ${f.value.toFixed(2)} | ${why} | ${f.covered ? "yes" : "no"} | ${now ? "yes" : "no"} |`);
   }
   out.push("", "## Specs written", "");
   if (n === 0) out.push("None.");

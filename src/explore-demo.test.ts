@@ -26,8 +26,19 @@ describe.skipIf(!hasBrowser)(`the explore demo${hasBrowser ? "" : ` (skipped: ${
       expect(gateTrail(run.logs, "/settings")).toEqual(["no_assertion", "accepted"]);
       expect(gateTrail(run.logs, "/").slice(0, 1)).toEqual(["action_removable"]);
 
+      // Only a click reaches /activity: a spec that opens its address fails, and the repair is told the way in.
+      expect(run.summary.report).toContain('/activity: button "Account", then menuitem "Activity" on /, cannot be opened directly\n');
+      expect(gateTrail(run.logs, "/activity")).toEqual(["test_failed", "accepted"]);
+      expect(run.calls.filter((c) => c.route === "/activity").map((c) => c.round)).toEqual([1, 2]);
+      const repair = run.calls.find((c) => c.route === "/activity" && c.round === 2)?.message;
+      expect(repair).toContain('The cause is page.goto("/activity")');
+      expect(repair).toContain('page.goto("/"), click button "Account", then click menuitem "Activity", then expect the page to have the URL "/activity"');
+      expect(run.body).toContain('click-only, via `button "Account", then menuitem "Activity" on /`');
+      expect(run.body).toContain("| `e2e/covergen/activity.spec.ts` | `/activity` | 3 of 3 | `click` on line 9 |");
+      expect(run.crawlWrites).toEqual([]);
+
       // The copy holds the accepted specs, the checkout does not.
-      expect(run.summary.written.sort()).toEqual(["e2e/covergen/notes-new.spec.ts", "e2e/covergen/settings.spec.ts"]);
+      expect(run.summary.written.sort()).toEqual(["e2e/covergen/activity.spec.ts", "e2e/covergen/notes-new.spec.ts", "e2e/covergen/settings.spec.ts"]);
       for (const spec of run.summary.written) expect(existsSync(join(run.copy, spec))).toBe(true);
       expect(existsSync(CHECKOUT_SPECS)).toBe(false);
 
@@ -44,4 +55,11 @@ describe.skipIf(!hasBrowser)(`the explore demo${hasBrowser ? "" : ` (skipped: ${
       }
     });
   }, 300_000);
+
+  it("finds the page only a click reaches only when it may click", async () => {
+    const routes = (maxClicks?: number) => runDemo(async (run) => run.summary.flows.map((f) => f.route), { maxClicks, maxSpecs: 0 });
+    const off = await routes(0);
+    expect(off).not.toContain("/activity");
+    expect((await routes()).filter((r) => !off.includes(r))).toEqual(["/activity"]);
+  }, 120_000);
 });

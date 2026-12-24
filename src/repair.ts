@@ -14,9 +14,10 @@
  * (EXPLORE_SHARED_ROUNDS). The defaults are the unit pipeline's.
  */
 
+import { clickSteps } from "./explore.js";
 import type { FlowGateResult } from "./explore-gate.js";
 import type { RuleContext } from "./explore-rules.js";
-import { indexSpecs, scanSpec } from "./explore-specs.js";
+import { indexSpecs, maskLiterals, scanSpec, specAddresses } from "./explore-specs.js";
 import { COUNTING_MATCHERS } from "./explore-steps.js";
 import { extractCode, hashCode, type Generator } from "./generate.js";
 import type { Candidate, FlowCandidate, GateResult, PromptBlocks, PromptMessage } from "./types.js";
@@ -343,6 +344,18 @@ export type ExploreRepairContext = Pick<RuleContext, "storageStateEnv" | "flow" 
 const listElements = (elements: readonly { role: string; name: string; route?: string }[]): string =>
   elements.length > 0 ? elements.map((e) => `- ${e.role} "${e.name}"${e.route ? ` on ${e.route}` : ""}`).join("\n") : "- (none)";
 
+/** The way in to a page that only clicks open, naming a `goto` on it as the cause when the spec has one. */
+function clickPathNote(candidate: FlowCandidate, ctx: ExploreRepairContext): string[] {
+  const { route, via } = ctx.flow;
+  if (!via || via.direct) return [];
+  const code = maskLiterals(candidate.code);
+  // Only a goto that runs: an arrival check names the route too, and a repaired spec may keep the old goto in a comment.
+  const opened = specAddresses(candidate.code, ctx.baseUrl).some((a) => a.route === route && code.startsWith("goto", a.index));
+  return [
+    `${opened ? `The cause is page.goto("${route}"): that page cannot be opened by its address.` : `${route} cannot be opened by its address.`} Start with ${clickSteps({ route, via })}`,
+  ];
+}
+
 /**
  * The user turn for one repair round of an end to end spec. Every error it
  * quotes is already scrubbed of the base URL and the session path, and a rule
@@ -353,6 +366,7 @@ export function exploreRepairMessage(candidate: FlowCandidate, result: FlowGateR
   const errorBlock = error ? ["", "```", error, "```"].join("\n") : "";
   const at = result.line ? ` at line ${result.line}` : "";
   const counting = [...COUNTING_MATCHERS].join(", ");
+  const path = clickPathNote(candidate, ctx);
 
   switch (result.status) {
     case "credential_in_spec":
@@ -412,12 +426,13 @@ export function exploreRepairMessage(candidate: FlowCandidate, result: FlowGateR
         `That spec passed and then failed on a repeat run against the live target. The failing run said:${errorBlock}`,
         "",
         "Wait with web-first assertions (await expect(locator).toBeVisible(), toHaveURL, toHaveText) instead of timers, waitForTimeout or fixed sleeps, and do not depend on data a previous run left behind.",
+        ...path,
         SPEC_BLOCK,
       ].join("\n");
     case "build_failed":
       return [`That spec did not build. The runner said:${errorBlock}`, "", `Fix the cause, not the symptom. ${SPEC_BLOCK}`].join("\n");
     case "test_failed":
-      return [`That spec failed against the live target. The runner said:${errorBlock}`, "", "The site is correct; the spec's locators, waits or expectations are wrong. Fix them.", SPEC_BLOCK].join("\n");
+      return [`That spec failed against the live target. The runner said:${errorBlock}`, "", "The site is correct; the spec's locators, waits or expectations are wrong. Fix them.", ...path, SPEC_BLOCK].join("\n");
     default:
       return SPEC_BLOCK;
   }

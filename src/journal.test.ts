@@ -136,6 +136,33 @@ describe("exploreBody", () => {
     expect(body).not.toMatch(/\u2014/);
   });
 
+  it("shows the clicks that reached a page under Why, as text a control's name cannot break out of", () => {
+    const at = (name: string, path = "/log"): string => {
+      const via = { from: "/", clicks: [{ role: "button", name: "Menu" }, { role: "menuitem", name }], direct: false };
+      const clicked = buildFlows([{ url: `${BASE}${path}`, title: "", links: [], elements: [], via }], BASE, indexSpecs([], BASE), []);
+      return exploreBody({ ...exploreJournal(), flowMap: journalFlowMap(clicked, 25) });
+    };
+    expect(at("Log")).toContain('| `/log` | 1.00 | click-only, via `button "Menu", then menuitem "Log" on /` | no | no |');
+    expect(at("a|b `@someone`")).toContain("menuitem \"a\\|b '@someone'\" on /` |");
+    // The body is a pull request, so a name that is an address or holds the host stays out of it.
+    for (const name of ["sam@example.test", `Copy ${BASE}/log`]) {
+      const body = at(name);
+      expect(body).toContain("via `a control whose name is left out on /`");
+      expect(body).not.toContain(name);
+      expect(body).not.toContain("sentinel-journal");
+    }
+  });
+
+  it("prints a journal written before the clicks were recorded as it did then", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "covergen-journal-"));
+    const path = join(dir, "old-explore.json");
+    const old = { ...exploreJournal(), flowMap: [{ route: "/", value: 4.24, reasons: ["entry point"], covered: false }, { route: "/log", value: 1, reasons: ["click-only"], covered: true }] };
+    await writeFile(path, JSON.stringify(old), "utf8");
+    const read = await readJournal(path);
+    expect(read).toEqual(old);
+    expect(exploreBody(read)).toContain("| `/` | 4.24 | entry point | no | no |\n| `/log` | 1.00 | click-only | yes | yes |\n");
+  });
+
   it("says so when no spec was written", () => {
     const body = exploreBody({ ...exploreJournal(), accepted: [] });
     expect(body).toContain("0 specs written");

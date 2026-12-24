@@ -457,6 +457,19 @@ export function blockedReason(flow: Flow): string {
   return "";
 }
 
+/** How clicks reached a page, in words: `button "Menu", then menuitem "Exports" on /`. */
+export function clickWords(via: ClickRoute): string {
+  return `${via.clicks.map((c) => `${c.role} "${c.name}"`).join(", then ")} on ${via.from}`;
+}
+
+/** The steps a spec takes to reach a page by clicking, for the prompt and the repair message. */
+export function clickSteps(flow: { route: string; via: ClickRoute }): string {
+  const { from, clicks } = flow.via;
+  const steps = `page.goto("${from}"), click ${clicks.map((c) => `${c.role} "${c.name}"`).join(", then click ")}, then expect the page to have the URL "${flow.route}" before anything else.`;
+  const record = [from, flow.route].some((r) => r.split("/").includes(":id"));
+  return record ? `${steps} Here ":id" stands for one record's id: read it from the page, never write ":id" itself.` : steps;
+}
+
 const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? "" : "s"}`;
 
 /** One line per page only a click reaches, then what the click pass did. Names and routes only. */
@@ -465,8 +478,7 @@ function clickLines(flows: readonly Flow[], clicks: ClickOutcome): string[] {
   if (clicks === "untried") return ["", "clicks: not tried, this reader cannot click"];
   const lines = flows.flatMap(({ route, via }) => {
     if (!via) return [];
-    const path = via.clicks.map((c) => `${c.role} "${c.name}"`).join(", then ");
-    return [`${route}: ${path} on ${via.from}${via.direct ? "" : ", cannot be opened directly"}`];
+    return [`${route}: ${clickWords(via)}${via.direct ? "" : ", cannot be opened directly"}`];
   });
   const unguarded = clicks.unguarded > 0 ? `, ${plural(clicks.unguarded, "page")} not clicked because the guard could not cover it` : "";
   lines.push(

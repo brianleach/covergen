@@ -395,6 +395,36 @@ describe("exploreRepairMessage", () => {
     expect(msg("build_failed", { error: "SyntaxError at ${APP_BASE_URL}" })).toContain("SyntaxError at ${APP_BASE_URL}");
     expect(msg("test_failed", { error: "expect failed" })).toContain("expect failed");
   });
+
+  describe("on a page only a click opens", () => {
+    const PATH = 'Start with page.goto("/"), click tab "Billing", then expect the page to have the URL "/billing" before anything else.';
+    const CAUSE = 'The cause is page.goto("/billing")';
+    const via = (direct: boolean) => ({ ...flowAt("/billing"), via: { from: "/", clicks: [{ role: "tab", name: "Billing" }], direct } });
+    const clicked = spec("/", 'await page.getByRole("tab", { name: "Billing" }).click();');
+
+    it("repeats the path on test_failed and flaky, and names a goto on the page as the cause", () => {
+      for (const status of ["test_failed", "flaky"] as const) {
+        const opened = msg(status, { error: "x" }, spec("/billing"), via(false));
+        expect(opened).toContain(`${CAUSE}: that page cannot be opened by its address. ${PATH}`);
+        const arrived = msg(status, { error: "x" }, clicked, via(false));
+        expect(arrived).toContain(`/billing cannot be opened by its address. ${PATH}`);
+        expect(arrived).not.toContain(CAUSE);
+      }
+      // A goto left behind in a comment did not run.
+      expect(msg("test_failed", { error: "x" }, `${clicked}\n// not page.goto("/billing")`, via(false))).not.toContain(CAUSE);
+    });
+
+    it("changes no other message", () => {
+      for (const status of ["test_failed", "flaky"] as const) {
+        const plain = msg(status, { error: "x" }, spec("/billing"), flowAt("/billing"));
+        expect(plain).not.toContain("Start with");
+        expect(msg(status, { error: "x" }, spec("/billing"), via(true))).toBe(plain);
+      }
+      for (const status of ["build_failed", "action_removable", "off_site"] as const) {
+        expect(msg(status, { error: "x" }, spec("/billing"), via(false))).toBe(msg(status, { error: "x" }, spec("/billing"), flowAt("/billing")));
+      }
+    });
+  });
 });
 
 describe("scrubEnvValues", () => {

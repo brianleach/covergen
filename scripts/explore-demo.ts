@@ -6,7 +6,8 @@
  * Copies fixtures/explore-app to a temp directory (the checkout is never
  * written), starts the sample app, writes a storage state carrying its
  * synthetic session cookie outside the copy, and runs `runExplore` with the
- * replay generator and the fixture's own `npx playwright test`. Prints the flow
+ * replay generator and the fixture's own `npx playwright test`, clicking a few
+ * harmless controls to find the page no link reaches. Prints the flow
  * map, one verdict line per flow, the specs written and the PR body preview,
  * and exits 1 when any expected verdict is missing.
  */
@@ -17,7 +18,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import pino from "pino";
 import { startApp, SESSION_COOKIE, SESSION_VALUE } from "../fixtures/explore-app/app.js";
-import { replayGenerator } from "../fixtures/explore-app/replay.js";
+import { replayGenerator, type ReplayCall } from "../fixtures/explore-app/replay.js";
 import { findRepo, loadConfig } from "../src/config.js";
 import { runExplore, verdictLine, type ExploreSummary, type FlowVerdict } from "../src/explore-run.js";
 import { exploreBody, readJournal } from "../src/journal.js";
@@ -32,7 +33,11 @@ export const EXPECTED: Readonly<Record<string, string>> = {
   "/settings": "accepted",
   "/settings/profile": "credential_in_spec",
   "/archive": "off_site",
+  "/activity": "accepted",
 };
+
+/** Enough to open the Account menu and its one item, then to look for the same on a page or two more. */
+const MAX_CLICKS = 4;
 
 export interface DemoRun {
   summary: ExploreSummary;
@@ -43,7 +48,9 @@ export interface DemoRun {
   body: string;
   journalText: string;
   logs: string[];
-  calls: { route: string; round: number }[];
+  calls: ReplayCall[];
+  /** Requests the app got during the crawl that were not a GET or a HEAD. */
+  crawlWrites: string[];
   /** The variables the explore block names, set to this run's values. */
   env: Record<string, string>;
 }
@@ -64,7 +71,7 @@ export function gateTrail(logs: readonly string[], route: string): string[] {
 }
 
 /** Run the demo, hand the result to `inspect` while the app is still up, then remove everything. */
-export async function runDemo<T>(inspect: (run: DemoRun) => Promise<T>): Promise<T> {
+export async function runDemo<T>(inspect: (run: DemoRun) => Promise<T>, opts: { maxClicks?: number; maxSpecs?: number } = {}): Promise<T> {
   const config = loadConfig(join(CHECKOUT, "fixtures", "covergen.fixtures.yaml"));
   const fixture = findRepo(config, "explore-app");
   const root = await mkdtemp(join(tmpdir(), "covergen-explore-demo-"));
@@ -85,18 +92,26 @@ export async function runDemo<T>(inspect: (run: DemoRun) => Promise<T>): Promise
     const logs: string[] = [];
     const log = pino({ level: "debug" }, { write: (line: string) => void logs.push(line) });
     const generator = replayGenerator();
+    // The crawl is over when the first prompt is asked; the specs' own writes come after.
+    let crawlWrites: string[] | undefined;
     const summary = await runExplore({
       config,
       repo: { ...fixture, root, cwd: copy },
       log,
-      maxSpecs: Object.keys(EXPECTED).length,
-      generator,
+      maxSpecs: opts.maxSpecs ?? Object.keys(EXPECTED).length,
+      maxClicks: opts.maxClicks ?? MAX_CLICKS,
+      generator: {
+        continueChat(history, message) {
+          crawlWrites ??= [...app.writes];
+          return generator.continueChat(history, message);
+        },
+      },
       env,
       abort: { aborted: () => false, signal: () => undefined, guard: () => {}, release: () => {} },
     });
     const journalText = await readFile(summary.journal, "utf8");
     const body = exploreBody(await readJournal(summary.journal));
-    return await inspect({ summary, copy, baseUrl: app.url, storageStatePath, body, journalText, logs, calls: generator.calls, env });
+    return await inspect({ summary, copy, baseUrl: app.url, storageStatePath, body, journalText, logs, calls: generator.calls, crawlWrites: crawlWrites ?? [...app.writes], env });
   } finally {
     await app.close();
     await rm(root, { recursive: true, force: true });

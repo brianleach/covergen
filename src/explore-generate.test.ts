@@ -11,7 +11,7 @@ vi.mock("./openai-compatible.js", async (orig) => ({
 import { createClaudeCodeGenerator } from "./claude-code.js";
 import { bundledIdiomPack, exploreIdiomPackPath } from "./config.js";
 import { buildFlows, exploreEnv } from "./explore.js";
-import type { PageSnapshot } from "./explore.js";
+import type { ClickRoute, PageSnapshot } from "./explore.js";
 import { checkFlowShape, dedupeFlowCandidates, flowSpecPath, generateFlowCandidate, specDirOf } from "./explore-generate.js";
 import { buildFlowPromptBlocks, loadExploreIdiomPack, pickStyleSpec, showFlowPrompt } from "./explore-prompt.js";
 import { exploreRuleIds, exploreRulesText } from "./explore-rules.js";
@@ -130,6 +130,64 @@ describe("flow prompt blocks", () => {
     expect(blocks.volatile).toContain("This route is writable");
     expect(blocks.volatile).toContain('button "Save changes" (mutating)');
     expect(blocks.semiStable).toContain("no end to end spec yet");
+  });
+
+  describe("for a page a click reached", () => {
+    const base = "http://127.0.0.1:1";
+    const TAB = { role: "tab", name: "Reports" };
+    const elements = [{ role: "button", name: "Weekly", mutating: false }];
+    const volatile = (path: string, via: ClickRoute | undefined, on = elements) => {
+      const flows = buildFlows([{ url: `${base}${path}`, title: "", links: [], elements: on, ...(via ? { via } : {}) }], base, indexSpecs([], base), []);
+      return buildFlowPromptBlocks({ flow: flows[0]!, flows, explore, idiomPack: "" }).volatile;
+    };
+    const MAIN = "Once there, make the main action one on an element listed below, and assert its effect. The clicks that lead here are not the main action.";
+
+    it("give the click path right after the target line, and nothing for a flow a link reached", () => {
+      const lines = volatile("/reports", { from: "/", clicks: [TAB], direct: false }).split("\n");
+      expect(lines.slice(0, 3)).toEqual([
+        "Target flow: /reports.",
+        'No link leads here and it cannot be opened by its address. Start with page.goto("/"), click tab "Reports", then expect the page to have the URL "/reports" before anything else.',
+        MAIN,
+      ]);
+      expect(volatile("/reports", undefined)).toBe(
+        [
+          "Target flow: /reports.",
+          "This route is read-only: do not press any mutating element.",
+          "",
+          "Elements to exercise (role and accessible name):",
+          '- button "Weekly"',
+          "",
+          "No existing spec addresses an element on this route.",
+          "",
+          "Return one fenced code block and nothing else.",
+        ].join("\n"),
+      );
+    });
+
+    it("name two clicks in order", () => {
+      const clicks = [{ role: "button", name: "Menu" }, { role: "menuitem", name: "Exports" }];
+      expect(volatile("/exports", { from: "/", clicks, direct: false })).toContain(
+        'Start with page.goto("/"), click button "Menu", then click menuitem "Exports", then expect the page to have the URL "/exports" before anything else.\n',
+      );
+    });
+
+    it("offer the clicks as the alternative when the address opens", () => {
+      const text = volatile("/reports", { from: "/", clicks: [TAB], direct: true });
+      expect(text).toContain('No link leads here. It can be opened by its address, page.goto("/reports"), or by clicks: start with page.goto("/"), click tab "Reports", then expect');
+      expect(text).toContain(MAIN);
+      expect(text).not.toContain("cannot be opened");
+    });
+
+    it("ask for no action on the page when it has no target", () => {
+      expect(volatile("/reports", { from: "/", clicks: [TAB], direct: false }, [])).not.toContain(MAIN);
+    });
+
+    it("say what :id stands for, on either end of the path", () => {
+      const note = 'Here ":id" stands for one record\'s id: read it from the page, never write ":id" itself.';
+      expect(volatile("/items/7/log", { from: "/items", clicks: [TAB], direct: false })).toContain(note);
+      expect(volatile("/log", { from: "/items/:id", clicks: [TAB], direct: false })).toContain(note);
+      expect(volatile("/log", { from: "/items", clicks: [TAB], direct: false })).not.toContain(note);
+    });
   });
 
   it("pick the smallest spec visiting the route, else the smallest overall", () => {

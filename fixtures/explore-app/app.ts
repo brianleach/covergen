@@ -1,7 +1,8 @@
 /**
  * A small notes app behind a cookie login wall, for the explore demo. No
  * dependencies, invented data, loopback only. The session is one synthetic
- * cookie value, so a storage state that carries it is all a crawl needs.
+ * cookie value, so a storage state that carries it is all a crawl needs. The
+ * server does not know `/activity`: only the Account menu's script opens it.
  */
 
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -20,9 +21,37 @@ interface Note {
 const esc = (s: string): string =>
   s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 
+/**
+ * The Account menu, built when its button is clicked, and the activity page its
+ * one item opens. Built then rather than hidden in the page, since the HTML
+ * parser lists hidden items and would add a target to every page.
+ */
+const ACCOUNT_SCRIPT = `
+  const account = document.querySelector("header button");
+  const activity = () => {
+    history.pushState({}, "", "/activity");
+    document.title = "Activity";
+    document.querySelector("[role=menu]").remove();
+    document.querySelector("main").innerHTML = '<h1>Activity</h1><button type="button" aria-pressed="false">Edits only</button>' +
+      '<ul><li data-kind="edit">Edited Groceries</li><li data-kind="view">Opened Reading list</li></ul>';
+    const filter = document.querySelector("main button");
+    filter.addEventListener("click", () => {
+      const on = filter.getAttribute("aria-pressed") !== "true";
+      filter.setAttribute("aria-pressed", String(on));
+      document.querySelector("[data-kind=view]").hidden = on;
+    });
+  };
+  account.addEventListener("click", () => {
+    if (document.querySelector("[role=menu]")) return;
+    account.insertAdjacentHTML("afterend", '<div role="menu"><button type="button" role="menuitem">Activity</button></div>');
+    document.querySelector("[role=menuitem]").addEventListener("click", activity);
+  });
+`;
+
 function page(title: string, body: string, account = true): string {
   const header = account ? `<header><button type="button" aria-haspopup="menu">Account</button></header>` : "";
-  return `<!doctype html><html><head><title>${esc(title)}</title></head><body>${header}<main>${body}</main></body></html>`;
+  const script = account ? `<script>${ACCOUNT_SCRIPT}</script>` : "";
+  return `<!doctype html><html><head><title>${esc(title)}</title></head><body>${header}<main>${body}</main>${script}</body></html>`;
 }
 
 async function form(req: IncomingMessage): Promise<URLSearchParams> {
@@ -31,7 +60,9 @@ async function form(req: IncomingMessage): Promise<URLSearchParams> {
   return new URLSearchParams(raw);
 }
 
-export async function startApp(): Promise<{ url: string; close: () => Promise<void> }> {
+export async function startApp(): Promise<{ url: string; writes: string[]; close: () => Promise<void> }> {
+  /** Every request that was not a GET or a HEAD, method and path. */
+  const writes: string[] = [];
   const notes: Note[] = [
     { id: 1, title: "Groceries", body: "Milk, bread, apples.", archived: false },
     { id: 2, title: "Reading list", body: "Two novels and a field guide.", archived: false },
@@ -42,6 +73,7 @@ export async function startApp(): Promise<{ url: string; close: () => Promise<vo
   const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const url = new URL(req.url ?? "/", "http://localhost");
     const path = url.pathname;
+    if (req.method !== "GET" && req.method !== "HEAD") writes.push(`${req.method} ${path}`);
     const send = (status: number, html: string, type = "text/html"): void => {
       res.writeHead(status, { "content-type": `${type}; charset=utf-8` });
       res.end(html);
@@ -118,6 +150,7 @@ export async function startApp(): Promise<{ url: string; close: () => Promise<vo
   const { port } = server.address() as AddressInfo;
   return {
     url: `http://127.0.0.1:${port}/`,
+    writes,
     close: () =>
       new Promise<void>((done) => {
         server.closeAllConnections();
