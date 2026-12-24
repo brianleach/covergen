@@ -1,9 +1,12 @@
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { beforeEach, describe, expect, it } from "vitest";
+import { dirname, join, resolve } from "node:path";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { RepoConfig, RunOptions } from "../types.js";
-import type { ExecOptions, ExecResult } from "./exec.js";
+import { extractCode } from "../generate.js";
+import { parseLcov } from "../lcov.js";
+import { codeLines } from "./code-lines.js";
+import { runCommand, type ExecOptions, type ExecResult } from "./exec.js";
 import { atLeast, createNodeTestRunner, literalTestPath, nodeTestSettings, parseNodeVersion } from "./node-test.js";
 
 const LCOV = [
@@ -199,6 +202,32 @@ describe("node-test lcov lines", () => {
     expect(await lcovOf(makeRepo(), specRun, { lcov, node: "v22.4.1" })).toBe(cut);
   });
 
+  // What Node 26 writes for a class under a function: every line of `feeFor` counted
+  // as run, on the strength of an initializer it places on line 1.
+  it("puts the lines of an uncalled function above a class back to 0, and only those", async () => {
+    source("src/ledger.ts", "// doc\nexport function feeFor(a) {\n  return a;\n}\nexport class Ledger {\n  add(a) {\n    return a;\n  }\n}\n");
+    const record = (feeFor: number, counts = `FNDA:${feeFor},feeFor\nFNDA:1,<static_initializer>\nFNDA:2,add\n`): string =>
+      `TN:\nSF:src/ledger.ts\nFN:2,feeFor\nFN:1,<static_initializer>\nFN:6,add\n${counts}DA:1,1\nDA:2,1\nDA:3,1\nDA:4,1\nDA:5,1\nDA:6,1\nDA:7,2\nend_of_record\n`;
+    const hits = (lcov: string): string[] => [...lcov.matchAll(/^DA:(.*)$/gm)].map((m) => m[1]!);
+    expect(hits(await lcovOf(makeRepo(), {}, { lcov: record(0) }))).toEqual(["2,1", "3,0", "5,1", "6,1", "7,2"]);
+    expect(hits(await lcovOf(makeRepo(), {}, { lcov: record(1) }))).toEqual(["2,1", "3,1", "5,1", "6,1", "7,2"]);
+    // One count short, so which function each belongs to is a guess.
+    expect(hits(await lcovOf(makeRepo(), {}, { lcov: record(0, "FNDA:0,feeFor\nFNDA:2,add\n") }))).toEqual(["2,1", "3,1", "5,1", "6,1", "7,2"]);
+  });
+
+  // Node 26 writes this for a class whose constructor declares a property.
+  it("still corrects a record that names a function on line undefined", async () => {
+    source("src/ledger.ts", "function feeFor(a) {\n  return a;\n}\n");
+    const lcov = "TN:\nSF:src/ledger.ts\nFN:undefined,<instance_members_initializer>\nFN:1,feeFor\nFNDA:1,<instance_members_initializer>\nFNDA:0,feeFor\nDA:1,1\nDA:2,1\nend_of_record\n";
+    expect(await lcovOf(makeRepo(), {}, { lcov })).toContain("DA:1,1\nDA:2,0\n");
+  });
+
+  it("pairs functions and counts by order, since names repeat", async () => {
+    source("src/twice.ts", "a = { run() {\n  one();\n} };\nb = {\n  run() {\n    two();\n  },\n};\n");
+    const lcov = "TN:\nSF:src/twice.ts\nFN:1,run\nFN:5,run\nFNDA:1,run\nFNDA:0,run\nDA:2,1\nDA:6,1\nend_of_record\n";
+    expect(await lcovOf(makeRepo(), {}, { lcov })).toContain("DA:2,1\nDA:6,0\n");
+  });
+
   it("leaves a record as Node wrote it when the source cannot be read", async () => {
     source("src/there.ts", "// doc\n");
     const gone = "TN:\nSF:src/gone.ts\nDA:1,1\nLH:1\nLF:1\nend_of_record\n";
@@ -242,4 +271,50 @@ describe("node-test lcov lines", () => {
     const repo = makeRepo({ nodeTest: { command: ["tsx", "--test"], testGlob: "**/*.test.ts", coverageInclude: ["lib/**/*.ts"] } });
     expect(files(await lcovOf(repo, { wholeProject: true }, { lcov: "" }))).toEqual(["lib/alone.ts"]);
   });
+});
+
+/** What the installed Node reports for `src/ledger.ts` in the untested-node fixture. */
+describe("node-test lcov lines on real Node", () => {
+  const CHECKOUT = resolve(import.meta.dirname, "..", "..");
+  const FIXTURE = join(CHECKOUT, "fixtures", "untested-node");
+  let dir: string;
+
+  beforeAll(() => {
+    dir = mkdtempSync(join(tmpdir(), "covergen-uncalled-"));
+    cpSync(FIXTURE, dir, { recursive: true });
+    symlinkSync(join(CHECKOUT, "node_modules"), join(dir, "node_modules"), "dir");
+  });
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  /** Hits per code line of the ledger under `spec`, as Node wrote them and as the runner returns them. */
+  async function ledgerHits(spec: string): Promise<{ raw: [number, number][]; read: [number, number][] }> {
+    writeFileSync(join(dir, "src", "ledger.test.ts"), spec);
+    let raw = "";
+    const runner = createNodeTestRunner(async (cmd, opts) => {
+      const res = await runCommand(cmd, opts);
+      const lcov = cmd.find((a) => a.startsWith("--test-reporter-destination=/"))?.slice(28);
+      if (lcov) raw = readFileSync(lcov, "utf8");
+      return res;
+    });
+    const repo = { ...makeRepo(), root: dir, cwd: dir };
+    const res = await runner.run(repo, { files: ["src/ledger.test.ts"], coverage: true, timeoutMs: 60_000, env: { COVERGEN_SOURCE: "src/ledger.ts" } });
+    expect(res.ok, `${res.stderr}\n${res.stdout}`).toBe(true);
+    const code = codeLines(readFileSync(join(dir, "src", "ledger.ts"), "utf8"));
+    const hits = (text: string) => [...parseLcov(text, { cwd: dir }).get("src/ledger.ts")!.lines].filter(([line]) => code.has(line));
+    return { raw: hits(raw), read: hits(readFileSync(res.lcovPath!, "utf8")) };
+  }
+
+  const LEDGER_ONLY = extractCode(readFileSync(join(FIXTURE, "replies", "ledger.md"), "utf8"));
+
+  it("credits no line of a function the test never called", async () => {
+    const { read } = await ledgerHits(LEDGER_ONLY);
+    expect(read.filter(([, hits]) => hits === 0).map(([line]) => line)).toEqual([4, 5, 7]);
+  }, 60_000);
+
+  it("changes no line when every function was called", async () => {
+    const both = `${LEDGER_ONLY.replace("{ Ledger }", "{ feeFor, Ledger }")}\n\nit("charges a flat fee", () => assert.equal(feeFor(1), 10));\n`;
+    const { raw, read } = await ledgerHits(both);
+    expect(raw.length).toBeGreaterThan(0);
+    expect(read).toEqual(raw);
+  }, 60_000);
 });

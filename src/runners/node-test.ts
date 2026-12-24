@@ -8,11 +8,13 @@
  * instead, the same way the bun runner narrows it, so both paths report the same
  * files.
  *
- * Two more things happen to the lcov before anything reads it. Node has an entry for
- * every line of a file, comments and types included, so each record is cut down to
- * the lines that hold code (`code-lines.ts`). And Node only reports modules a test
- * loaded, so a whole-project run adds the source files it left out, at 0%. Those are
- * read as text and never imported: loading one could start a server or write data.
+ * Three more things happen to the lcov before anything reads it. A class makes newer
+ * Node versions report functions nobody called as run, so their lines go back to 0.
+ * Node has an entry for every line of a file, comments and types included, so each
+ * record is cut down to the lines that hold code (both in `code-lines.ts`). And Node
+ * only reports modules a test loaded, so a whole-project run adds the source files it
+ * left out, at 0%. Those are read as text and never imported: loading one could start
+ * a server or write data.
  */
 
 import { readFileSync, writeFileSync } from "node:fs";
@@ -22,7 +24,7 @@ import { globToRegExp, listSources } from "../git.js";
 import { normalizePath } from "../lcov.js";
 import type { NodeTestOptions, PreflightOptions, RepoConfig, RunOptions, RunResult, Runner, TestCase } from "../types.js";
 import { casesIn, escapeRegExp, jsCases } from "./cases.js";
-import { codeLines } from "./code-lines.js";
+import { codeLines, uncalledLines, type LcovFunction } from "./code-lines.js";
 import { coverageOutDir, resolveLcov, runCommand, withPrefix, type ExecFn } from "./exec.js";
 import { escapeGlob } from "./glob.js";
 
@@ -93,29 +95,49 @@ function coverageFilter(repo: RepoConfig, include: string[], testGlob: string, s
   return (p) => inc.some((re) => re.test(p)) && !exc.some((re) => re.test(p));
 }
 
-/** The code lines of one cwd-relative source, or undefined when it cannot be read. */
-function codeLinesOf(cwd: string, relPath: string): Set<number> | undefined {
+/** The text of one cwd-relative source, or undefined when it cannot be read. */
+function sourceOf(cwd: string, relPath: string): string | undefined {
   try {
-    return codeLines(readFileSync(join(cwd, relPath), "utf8"));
+    return readFileSync(join(cwd, relPath), "utf8");
   } catch {
     return undefined;
   }
 }
 
 /**
- * Drop every `DA` entry for a line that holds no code, and the `LF` and `LH` totals,
- * which would no longer match. A record whose source cannot be read stays as Node
- * wrote it.
+ * The functions of one lcov record. Names repeat, so the two lists are paired by
+ * order, and none are returned when they differ in length. Node writes the line as
+ * `undefined` for a class initializer it cannot place: that one still holds its place
+ * in the order, with a line no function has.
  */
-function keepCodeLines(lcovPath: string, cwd: string): void {
-  let code: Set<number> | undefined;
-  const kept = readFileSync(lcovPath, "utf8").split("\n").filter((line) => {
-    if (line.startsWith("SF:")) code = codeLinesOf(cwd, normalizePath(line.slice(3), { cwd }));
-    if (!code) return true;
-    if (line.startsWith("DA:")) return code.has(Number.parseInt(line.slice(3), 10));
-    return !/^L[FH]:/.test(line);
+function functionsOf(record: string): LcovFunction[] {
+  const heads = [...record.matchAll(/^FN:(\w+),(.*)$/gm)];
+  const counts = [...record.matchAll(/^FNDA:(\d+),/gm)];
+  if (heads.length !== counts.length) return [];
+  return heads.map((head, i) => ({ line: Number(head[1]), name: head[2]!, calls: Number(counts[i]![1]) }));
+}
+
+/**
+ * Set the lines inside functions nobody called to 0, then drop every `DA` entry for a
+ * line that holds no code, and the `LF` and `LH` totals, which would no longer match.
+ * A record whose source cannot be read stays as Node wrote it.
+ */
+function correctLines(lcovPath: string, cwd: string): void {
+  const records = readFileSync(lcovPath, "utf8").split(/(?<=^end_of_record\r?\n)/m).map((record) => {
+    const path = /^SF:(.*)$/m.exec(record)?.[1];
+    const source = path === undefined ? undefined : sourceOf(cwd, normalizePath(path, { cwd }));
+    if (source === undefined) return record;
+    const code = codeLines(source);
+    const uncalled = uncalledLines(source, functionsOf(record));
+    return record.split("\n").flatMap((line) => {
+      if (/^L[FH]:/.test(line)) return [];
+      if (!line.startsWith("DA:")) return [line];
+      const at = Number.parseInt(line.slice(3), 10);
+      if (!code.has(at)) return [];
+      return [uncalled.has(at) ? `DA:${at},0` : line];
+    }).join("\n");
   });
-  writeFileSync(lcovPath, kept.join("\n"));
+  writeFileSync(lcovPath, records.join(""));
 }
 
 const SCRIPT = /\.[cm]?[jt]sx?$/;
@@ -129,8 +151,8 @@ async function addUnloadedFiles(lcovPath: string, repo: RepoConfig, include: str
   const records: string[] = [];
   for (const path of await listSources({ ...repo, sources: include })) {
     if (reported.has(path) || isTest.test(path) || !SCRIPT.test(path) || DECLARATIONS.test(path)) continue;
-    const code = codeLinesOf(repo.cwd, path);
-    if (code) records.push(["TN:", `SF:${path}`, ...[...code].map((line) => `DA:${line},0`), "end_of_record\n"].join("\n"));
+    const source = sourceOf(repo.cwd, path);
+    if (source !== undefined) records.push(["TN:", `SF:${path}`, ...[...codeLines(source)].map((line) => `DA:${line},0`), "end_of_record\n"].join("\n"));
   }
   writeFileSync(lcovPath, text + records.join(""));
 }
@@ -268,7 +290,7 @@ export function createNodeTestRunner(exec: ExecFn = runCommand): Runner {
         if (resolved.note) stderr += resolved.note;
         if (lcovPath && !flags) filterLcov(lcovPath, repo.cwd, coverageFilter(repo, include, testGlob, source));
         if (lcovPath) {
-          keepCodeLines(lcovPath, repo.cwd);
+          correctLines(lcovPath, repo.cwd);
           if (opts.wholeProject) await addUnloadedFiles(lcovPath, repo, include, testGlob);
         }
       }
