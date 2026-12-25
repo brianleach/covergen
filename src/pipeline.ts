@@ -855,7 +855,7 @@ export async function runPipeline(args: PipelineArgs): Promise<RunSummary> {
 
         // Everything the gate is about to change, so a signal can put it back
         // synchronously: the spec it splices into and the source it mutates for
-        // the spot-check. Cleared once the candidate is decided and persisted.
+        // the spot-check.
         const absSpec = resolve(repo.cwd, candidate.specPath);
         watch.guard([
           { path: absSpec, original: existsSync(absSpec) ? await readFile(absSpec) : undefined },
@@ -865,7 +865,8 @@ export async function runPipeline(args: PipelineArgs): Promise<RunSummary> {
         let result = await gate(candidate);
         let finalCandidate = candidate;
 
-        if (result.status !== "accepted" && result.status !== "rule_violation" && config.gate.max_repair_rounds > 0) {
+        // After a signal the candidate is dropped below, so a repair would be paid for and thrown away.
+        if (!watch.aborted() && result.status !== "accepted" && result.status !== "rule_violation" && config.gate.max_repair_rounds > 0) {
           const repaired = await repairLoop({
             candidate,
             gateResult: result,
@@ -875,6 +876,18 @@ export async function runPipeline(args: PipelineArgs): Promise<RunSummary> {
           });
           finalCandidate = repaired.candidate;
           result = repaired.result;
+        }
+
+        // The gate restored what it touched. A signal from here on must not take
+        // back the test that is about to be written.
+        watch.guard([]);
+        // The signal took the spec away while the gate was still running, and a
+        // run without its spec fails, which reads as a planted bug caught. No
+        // verdict from here can be trusted, so the candidate is neither kept nor
+        // recorded as rejected.
+        if (watch.aborted()) {
+          log.info({ spec: finalCandidate.specPath, hash: finalCandidate.hash.slice(0, 12), signal: watch.signal() }, "signal during the gate, candidate dropped");
+          break;
         }
 
         finalCandidate.status = result.status;
@@ -943,7 +956,6 @@ export async function runPipeline(args: PipelineArgs): Promise<RunSummary> {
           });
         }
 
-        watch.guard([]);
         await noteJournal();
 
         log.info(
