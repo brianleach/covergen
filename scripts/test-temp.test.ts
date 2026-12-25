@@ -1,13 +1,18 @@
-import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
-it("a test run leaves nothing in the temp folder, also when a test fails", { timeout: 120_000 }, () => {
+it.each([
+  ["when a test fails", undefined, "the runner alone", 1],
+  ["after Ctrl-C", "SIGINT", "its whole group", 130],
+  ["after SIGINT", "SIGINT", "the runner alone", 130],
+  ["after SIGTERM", "SIGTERM", "the runner alone", 143],
+] as const)("a test run leaves nothing in the temp folder %s", { timeout: 120_000 }, async (_when, signal, who, code) => {
   const project = mkdtempSync(join(tmpdir(), "covergen-test-temp-"));
   const temp = join(project, "temp");
   const made = join(project, "made");
@@ -20,20 +25,28 @@ it("a test run leaves nothing in the temp folder, also when a test fails", { tim
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it } from "vitest";
-it("leaves a folder and fails", () => {
+it("leaves a folder and fails", async () => {
   const dir = mkdtempSync(join(tmpdir(), "left-"));
   writeFileSync(join(dir, "file"), "x");
   writeFileSync(${JSON.stringify(made)}, dir);
-  throw new Error("on purpose");
+  ${signal ? "await new Promise(() => setInterval(() => undefined, 1000));" : 'throw new Error("on purpose");'}
 });
 `,
   );
-  const run = spawnSync(process.execPath, [join(ROOT, "node_modules/vitest/vitest.mjs"), "run", "--root", project, "--config", join(ROOT, "vitest.config.ts")], {
+  const run = spawn(process.execPath, [join(ROOT, "node_modules/vitest/vitest.mjs"), "run", "--root", project, "--config", join(ROOT, "vitest.config.ts")], {
     env: { ...process.env, TMPDIR: temp },
-    encoding: "utf8",
+    detached: true,
   });
-  expect(run.stdout).toContain("on purpose");
-  expect(run.status).toBe(1);
+  let output = "";
+  run.stdout.on("data", (d: Buffer) => (output += d.toString()));
+  const closed = new Promise((r) => run.on("close", r));
+  if (signal) {
+    await vi.waitFor(() => expect(existsSync(made)).toBe(true), 60_000);
+    process.kill(who === "its whole group" ? -(run.pid as number) : (run.pid as number), signal);
+  }
+  expect(await closed).toBe(code);
+  if (!signal) expect(output).toContain("on purpose");
   expect(readFileSync(made, "utf8").startsWith(temp)).toBe(true);
-  expect(readdirSync(temp)).toEqual([]);
+  // A signal ends Vitest before it removes its own small folder, named by a random id.
+  expect(readdirSync(temp).filter((name) => !signal || name.startsWith("covergen-tests-"))).toEqual([]);
 });

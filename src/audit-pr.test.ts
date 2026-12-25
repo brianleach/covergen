@@ -44,6 +44,7 @@ function fakeExec(calls: string[][]): CmdExec {
     if (args[0] === "symbolic-ref") return { stdout: "refs/remotes/origin/main\n", stderr: "", exitCode: 0 };
     if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: `${on}\n`, stderr: "", exitCode: 0 };
     if (args[0] === "rev-parse") return { stdout: `${"a".repeat(40)}\n`, stderr: "", exitCode: 0 };
+    if (args[0] === "commit") return { stdout: "[branch aaaaaaa] title\n", stderr: "", exitCode: 0 };
     return { stdout: "", stderr: "", exitCode: 0 };
   };
 }

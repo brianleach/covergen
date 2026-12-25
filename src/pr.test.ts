@@ -565,7 +565,7 @@ describe("runCmd", () => {
 
 /**
  * A PR that does not open leaves the checkout as it was found: same branch, same
- * index, same files, no local branch that is not on the remote.
+ * index, same files. The new local branch is kept and named.
  */
 describe("a PR that does not open", () => {
   /** Two specs to commit, one of them a deletion, beside an edit of the person's own that is half staged. */
@@ -594,6 +594,8 @@ describe("a PR that does not open", () => {
     return { tmp, work, bodyLog, ghLog, look, branches };
   }
 
+  const KEPT = " The local branch covergen/20260909-u1 is kept. Once you need nothing on it, remove it with: git branch -D covergen/20260909-u1.";
+  const HOLDS_TESTS = KEPT.replace("kept.", "kept and holds the tests.");
   const FILES = ["src/a.test.ts", "src/old.test.ts"];
   const open = (work: string, over: Partial<Parameters<typeof openDraftPrs>[0]> = {}) =>
     openDraftPrs({ repo: repoAt(work), files: FILES, title: "t", body: "# body\n", maxLines: 0, now: new Date(2026, 8, 9), suffixes: ["u1", "u2"], ...over });
@@ -633,10 +635,10 @@ describe("a PR that does not open", () => {
       const err = await open(work, { abort, baseSha, exec }).catch((e: unknown) => e);
       expect(err).toBeInstanceOf(PrNotOpened);
       expect((err as Error).message).toBe(
-        pushed ? "stopped by SIGINT. Branch covergen/20260909-u1 is pushed, and no pull request was opened." : "stopped by SIGINT. Nothing was pushed, and no pull request was opened.",
+        `stopped by SIGINT. ${pushed ? "Branch covergen/20260909-u1 is pushed" : "Nothing was pushed"}, and no pull request was opened.${step === "git fetch" ? "" : KEPT}`,
       );
       expect(await look()).toEqual(before);
-      expect(await branches()).toEqual([pushed, pushed]);
+      expect(await branches()).toEqual([step !== "git fetch", pushed]);
       expect(ran.filter((line) => line.startsWith(next))).toEqual([]);
     });
   }
@@ -670,9 +672,9 @@ describe("a PR that does not open", () => {
       stop();
       setTimeout(stop, 300);
     });
-    await expect(open(work, { abort, exec: twice })).rejects.toThrow(/The push was cut short, so branch covergen\/20260909-u1 may be on the remote, and no pull request was opened\.$/);
+    await expect(open(work, { abort, exec: twice })).rejects.toThrow(/The push was cut short, so branch covergen\/20260909-u1 may be on the remote, and no pull request was opened\. The local/);
     expect(await look()).toEqual(before);
-    expect(await branches()).toEqual([false, false]);
+    expect(await branches()).toEqual([true, false]);
   }, 20_000);
 
   it("puts everything back in a checkout that was on no branch", async () => {
@@ -711,11 +713,12 @@ describe("a PR that does not open", () => {
     const hook = join(tmp, "remote.git", "hooks", "pre-receive");
     await git(join(tmp, "remote.git"), "config", "core.hooksPath", join(tmp, "remote.git", "hooks"));
     await writeFile(hook, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
-    await expect(open(work)).rejects.toThrow(/git push origin .* failed .*\. Nothing was pushed, and no pull request was opened\.$/s);
+    await expect(open(work)).rejects.toThrow(/git push origin .* failed .*\. Nothing was pushed, and no pull request was opened\. The local branch/s);
     expect(await look()).toEqual(before);
-    expect(await branches()).toEqual([false, false]);
+    expect(await branches()).toEqual([true, false]);
     await rm(hook);
-    expect(await open(work)).toEqual(["https://github.com/example/repo/pull/1"]);
+    // The kept branch is no obstacle: a real run draws a new name each time.
+    expect(await open(work, { suffixes: undefined })).toEqual(["https://github.com/example/repo/pull/1"]);
   });
 
   /** Hooks of this checkout alone, whatever the machine has configured. */
@@ -763,9 +766,7 @@ describe("a PR that does not open", () => {
         expect(await git(work, "status", "--porcelain")).toBe(`A  new.txt\nMM notes.txt\n${end === "opened" ? "" : " D src/old.test.ts\n"}?? src/a.test.ts\n`);
         expect(await git(work, "rev-parse", "--abbrev-ref", "HEAD")).toBe("main\n");
         expect(said).toContain(LEFT);
-        // Not every spec is back, so what was committed stays reachable.
-        const tip = (await git(work, "rev-parse", "covergen/20260909-u1")).trim();
-        expect(said.includes(`The local branch covergen/20260909-u1 is kept at ${tip.slice(0, 12)}`)).toBe(end === "push failed");
+        expect(said.includes(KEPT)).toBe(end !== "opened");
       }, 30_000);
 
       it(`${end}: keeps an edit of a spec that was staged`, async () => {
@@ -782,25 +783,26 @@ describe("a PR that does not open", () => {
       }, 30_000);
     }
 
-    const KEPT = /The local branch covergen\/20260909-u1 is kept at (\w{12}), since it may hold the only copy of something\.$/;
-
     it("push failed: keeps the branch and stays put when the person switched to another", async () => {
       const { work, said } = await meanwhile(async (w) => void (await git(w, "checkout", "-q", "main")), "push failed");
       expect(await git(work, "rev-parse", "--abbrev-ref", "HEAD")).toBe("main\n");
       expect(await git(work, "status", "--porcelain")).toBe("MM notes.txt\n");
       expect(said).toContain("The checkout was switched to main meanwhile and is left as it is.");
-      expect(await git(work, "show", `${KEPT.exec(said)?.[1]}:src/a.test.ts`)).toContain("// caf");
+      expect(said).toContain(HOLDS_TESTS);
+      expect(await git(work, "show", "covergen/20260909-u1:src/a.test.ts")).toContain("// caf");
     }, 30_000);
 
     it("push failed: keeps the branch when the person committed on it", async () => {
       const { work, said } = await meanwhile(async (w) => (await staged(w), void (await git(w, "commit", "-q", "-m", "mine", "--", "new.txt"))), "push failed");
-      expect(await git(work, "show", `${KEPT.exec(said)?.[1]}:new.txt`)).toBe("new\n");
+      expect(said).toContain(KEPT);
+      expect(await git(work, "show", "covergen/20260909-u1:new.txt")).toBe("new\n");
       expect(await git(work, "rev-parse", "--abbrev-ref", "HEAD")).toBe("main\n");
     }, 30_000);
 
     it("push failed: keeps the branch when the person amended covergen's commit", async () => {
-      const { said } = await meanwhile(async (w) => (await staged(w), void (await git(w, "commit", "-q", "--amend", "-m", "mine"))), "push failed");
-      expect(said).toMatch(KEPT);
+      const { work, said } = await meanwhile(async (w) => (await staged(w), void (await git(w, "commit", "-q", "--amend", "-m", "mine"))), "push failed");
+      expect(said).toContain(KEPT);
+      expect(await git(work, "log", "-1", "--format=%s", "covergen/20260909-u1")).toBe("mine\n");
     }, 30_000);
 
     it("push failed: says nothing of the branch when the person renamed it", async () => {
@@ -814,6 +816,7 @@ describe("a PR that does not open", () => {
     for (const [end, step] of [
       ["a signal before the commit", "git checkout -b"],
       ["a signal after the commit", "git commit"],
+      ["no signal, and pushes nothing", "nothing"],
     ] as const) {
       it(`keeps the branch that holds it after ${end}`, async () => {
         const { tmp, work } = await checkout();
@@ -828,26 +831,14 @@ describe("a PR that does not open", () => {
         await git(work, "commit", "-q", "-m", "mine", "--", "new.txt");
         await writeFile(go, "");
         const { message } = (await opening) as Error;
-        const kept = /branch covergen\/20260909-u1 is kept at (\w{12})/.exec(message)?.[1];
-        expect(await git(work, "show", `${kept}:new.txt`)).toBe("new\n");
+        expect(message).toContain(KEPT);
+        if (step === "nothing") expect(message).toContain("covergen/20260909-u1 also holds a commit that is not covergen's, so it was not pushed. Nothing was pushed");
+        expect(await git(work, "ls-remote", "--heads", "origin", "covergen/*")).toBe("");
+        expect(await git(work, "show", "covergen/20260909-u1:new.txt")).toBe("new\n");
         expect(await git(work, "rev-parse", "--abbrev-ref", "HEAD")).toBe("main\n");
         expect(await readFile(join(work, "src", "a.test.ts"), "latin1")).toBe("// caf\xe9\r\n");
       }, 30_000);
     }
-  });
-
-  it("keeps the branch when a commit lands on it just before it would be deleted", async () => {
-    const { work } = await checkout();
-    const { abort, stop } = person();
-    const exec: CmdExec = async (command, args, cwd, cut) => {
-      if (args[0] === "update-ref") {
-        const late = await git(work, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit-tree", "-m", "late", "-p", args[3] as string, `${args[3]}^{tree}`);
-        await git(work, "update-ref", args[2] as string, late.trim());
-      }
-      return during("git commit", stop)(command, args, cwd, cut);
-    };
-    await expect(open(work, { abort, exec })).rejects.toThrow(/is kept at/);
-    expect(await git(work, "log", "-1", "--format=%s", "covergen/20260909-u1")).toBe("late\n");
   });
 
   it("keeps the commit on the branch when HEAD could not leave it", async () => {
@@ -855,7 +846,7 @@ describe("a PR that does not open", () => {
     const { abort, stop } = person();
     const exec: CmdExec = async (command, args, cwd, cut) =>
       args.join(" ") === "checkout -q --detach" ? { stdout: "", stderr: "disk full", exitCode: 1 } : during("git commit", stop)(command, args, cwd, cut);
-    await expect(open(work, { abort, exec })).rejects.toThrow(/disk full\. It is on covergen\/20260909-u1\. To get back, run: git checkout main\. The local branch/);
+    await expect(open(work, { abort, exec })).rejects.toThrow(/disk full\. It is on covergen\/20260909-u1\. To get back, run: git checkout main\. .* is kept and holds the tests\./);
     expect(await git(work, "log", "-1", "--format=%s", "covergen/20260909-u1")).toBe("t\n");
   });
 
@@ -863,9 +854,174 @@ describe("a PR that does not open", () => {
     const { work, look, branches } = await checkout();
     const before = await look();
     const { abort, stop } = person();
-    await expect(open(work, { abort, baseSha: "0".repeat(40), exec: during("git commit", stop) })).rejects.toThrow(/no pull request was opened\.$/);
+    await expect(open(work, { abort, baseSha: "0".repeat(40), exec: during("git commit", stop) })).rejects.toThrow(KEPT);
     expect(await look()).toEqual(before);
-    expect(await branches()).toEqual([false, false]);
+    expect(await branches()).toEqual([true, false]);
+  });
+
+  describe("while a person's own commit has its editor open and holds the index", () => {
+    /** A real `git commit` of notes.txt that waits in its editor, holding .git/index.lock, until `finish`. */
+    async function editing(tmp: string, work: string) {
+      const saved = join(tmp, "saved");
+      const editor = join(tmp, "editor.sh");
+      await writeFile(editor, `#!/bin/sh\nwhile [ ! -f ${saved} ]; do sleep 0.05; done\necho mine > "$1"\n`, { mode: 0o755 });
+      const done = runCmd("env", [`GIT_EDITOR=${editor}`, "git", "commit", "-q", "notes.txt"], work);
+      await vi.waitFor(() => expect(existsSync(join(work, ".git", "index.lock"))).toBe(true), 20_000);
+      return async () => (await writeFile(saved, ""), expect(await done).toMatchObject({ exitCode: 0 }));
+    }
+
+    for (const [when, step] of [
+      ["before covergen starts", "git rev-parse"],
+      ["once the branch is cut", "git checkout -b"],
+    ] as const) {
+      it(`leaves HEAD, branch and files as they were when it began ${when}`, async () => {
+        const { tmp, work, look, branches } = await checkout();
+        const main = await git(work, "rev-parse", "main");
+        let before: Awaited<ReturnType<typeof look>> | undefined;
+        let finish = async (): Promise<unknown> => undefined;
+        const exec: CmdExec = async (command, args, cwd, cut) => {
+          const hit = !before && [command, ...args].join(" ").startsWith(step);
+          const after = hit && step === "git checkout -b" ? await runCmd(command, args, cwd, cut) : undefined;
+          if (hit) {
+            finish = await editing(tmp, work);
+            before = { ...(await look()), on: "main\n" };
+          }
+          return after ?? runCmd(command, args, cwd, cut);
+        };
+        const err = (await open(work, { exec }).catch((e: unknown) => e)) as Error;
+        expect(err.message).toContain("index.lock");
+        expect(err.message).toContain(`Nothing was pushed, and no pull request was opened.${KEPT}`);
+        expect(await look()).toEqual(before);
+        expect(await branches()).toEqual([true, false]);
+        expect(await git(work, "rev-parse", "main", "covergen/20260909-u1")).toBe(main + main);
+        // Their commit lands where they began it, and a second try works with the old branch there.
+        await finish();
+        expect(await git(work, "log", "-2", "--format=%s", "main")).toBe("mine\nmore\n");
+        expect(await open(work, { suffixes: undefined })).toEqual(["https://github.com/example/repo/pull/1"]);
+      });
+    }
+
+    it("goes back to the commit when the checkout was on no branch", async () => {
+      const { tmp, work, look } = await checkout();
+      await git(work, "checkout", "--detach");
+      const finish = await editing(tmp, work);
+      const before = await look();
+      await expect(open(work)).rejects.toThrow("index.lock");
+      expect(await look()).toEqual(before);
+      await finish();
+    });
+
+    it("stays on the branch when covergen had committed, where their commit then lands", async () => {
+      const { tmp, work } = await checkout();
+      let finish = async (): Promise<unknown> => undefined;
+      const exec: CmdExec = async (command, args, cwd, cut) => {
+        if (args[0] !== "push") return runCmd(command, args, cwd, cut);
+        finish = await editing(tmp, work);
+        return { stdout: "", stderr: "no network", exitCode: 1 };
+      };
+      const err = (await open(work, { exec }).catch((e: unknown) => e)) as Error;
+      expect(err.message).toMatch(/could not be put back: .*index\.lock.* It is on covergen\/20260909-u1\. To get back, run: git checkout main\./s);
+      expect(err.message).toContain(HOLDS_TESTS);
+      await finish();
+      expect(await git(work, "log", "-3", "--format=%s", "covergen/20260909-u1")).toBe("mine\nt\nmore\n");
+      await git(work, "checkout", "main");
+    });
+  });
+
+  it("goes back by a real checkout when the branch it started on moved meanwhile", async () => {
+    const { work } = await checkout();
+    const exec: CmdExec = async (command, args, cwd, cut) => {
+      if (args[0] !== "add") return runCmd(command, args, cwd, cut);
+      const later = await git(work, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit-tree", "-m", "later", "-p", "main", "main~1^{tree}");
+      await git(work, "update-ref", "refs/heads/main", later.trim());
+      return { stdout: "", stderr: "refused", exitCode: 1 };
+    };
+    await git(work, "checkout", "HEAD", "--", ".");
+    await expect(open(work, { files: ["src/a.test.ts"], exec })).rejects.toThrow(KEPT);
+    expect(await git(work, "rev-parse", "--abbrev-ref", "HEAD")).toBe("main\n");
+    // The files follow the branch, so what it changed does not show as the person's own work.
+    expect(await git(work, "status", "--porcelain")).toBe("?? src/a.test.ts\n");
+  });
+
+  it("names the branch when the person switched away while it was being cut", async () => {
+    const { work } = await checkout();
+    const exec: CmdExec = async (command, args, cwd, cut) => {
+      const res = await runCmd(command, args, cwd, cut);
+      if (args[0] === "checkout" && args[1] === "-b") await git(work, "checkout", "-q", "main");
+      return res;
+    };
+    await expect(open(work, { exec })).rejects.toThrow(`Nothing was pushed, and no pull request was opened.${KEPT}`);
+  });
+
+  it.each(["on another branch", "on the covergen branch"])("pushes its own commit alone when a person commits %s before the push", async (where) => {
+    const { work } = await checkout();
+    printed();
+    const exec: CmdExec = async (command, args, cwd, cut) => {
+      if (args[0] === "push") {
+        if (where === "on another branch") await git(work, "checkout", "-q", "-b", "mine");
+        await git(work, "commit", "-q", "-m", "mine", "--", "notes.txt");
+      }
+      return runCmd(command, args, cwd, cut);
+    };
+    expect(await open(work, { exec })).toHaveLength(1);
+    expect(await git(work, "log", "-2", "--format=%s", "origin/covergen/20260909-u1")).toBe("t\nmore\n");
+    expect(await git(work, "log", "-1", "--format=%s", where === "on another branch" ? "mine" : "covergen/20260909-u1")).toBe("mine\n");
+  });
+
+  it.each([
+    ["on the branch", "checkout -q --detach"],
+    ["off it, before the step back", "reset -q --soft"],
+    ["off it, after the step back", "nothing"],
+  ])("prints a way back that works when git refuses because of a changed file: %s", async (_where, failing) => {
+    const { work, look } = await checkout();
+    // main is one commit ahead of the base, and that commit changed notes.txt.
+    const lines = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+    await writeFile(join(work, "notes.txt"), `${lines.join("\n")}\n`);
+    await git(work, "commit", "-q", "-m", "long", "--", "notes.txt");
+    const baseSha = (await git(work, "rev-parse", "HEAD")).trim();
+    await writeFile(join(work, "notes.txt"), `${["main", ...lines].join("\n")}\n`);
+    await git(work, "commit", "-q", "-m", "ahead", "--", "notes.txt");
+    const { spec } = await look();
+    const exec: CmdExec = async (command, args, cwd, cut) => {
+      if (args.join(" ").startsWith(failing)) return { stdout: "", stderr: "disk full", exitCode: 1 };
+      if (args[0] !== "push") return runCmd(command, args, cwd, cut);
+      await writeFile(join(work, "notes.txt"), `${[...lines, "mine"].join("\n")}\n`);
+      await git(work, "add", "--", "notes.txt");
+      return { stdout: "", stderr: "no network", exitCode: 1 };
+    };
+    const { message } = (await open(work, { baseSha, exec }).catch((e: unknown) => e)) as Error;
+    const said = /To get back, run: git (checkout main)\. If git refuses because of a file you changed, run git (stash) before it and git (stash pop) after it\./.exec(message);
+    const [back, before, after] = (said?.slice(1) ?? []).map((command) => command.split(" ")) as [string[], string[], string[]];
+    await expect(git(work, ...back)).rejects.toThrow(/would be overwritten/);
+    for (const command of [before, back, after]) await git(work, ...command);
+    expect(await git(work, "rev-parse", "--abbrev-ref", "HEAD")).toBe("main\n");
+    expect(await readFile(join(work, "notes.txt"), "utf8")).toBe(`${["main", ...lines, "mine"].join("\n")}\n`);
+    // The branch the message names holds the specs, and they come along once HEAD had stepped back.
+    expect(message).toContain(HOLDS_TESTS);
+    if (failing === "nothing") expect(await readFile(join(work, "src", "a.test.ts"), "latin1")).toBe(spec);
+  });
+
+  it.each([
+    ["the PR did not open", "update-index"],
+    ["the PR opened", "reset"],
+  ])("leaves a spec staged while the one before it is put back after %s", async (_when, step) => {
+    const { work } = await checkout();
+    const lines = printed();
+    const exec: CmdExec = async (command, args, cwd, cut) => {
+      if (args[0] === "--literal-pathspecs" && args[1] === step && args.at(-1) === FILES[0]) {
+        await writeFile(join(work, "src", "old.test.ts"), "// mine\n");
+        await git(work, "add", "--", "src/old.test.ts");
+        // On disk it is as covergen left it, so only the index tells.
+        await rm(join(work, "src", "old.test.ts"));
+      }
+      if (command === "gh" && step === "update-index") return { stdout: "", stderr: "no network", exitCode: 1 };
+      // Something has to keep git from switching back by itself once the PR is open.
+      if (args.join(" ") === "checkout main") return { stdout: "", stderr: "refused", exitCode: 1 };
+      return runCmd(command, args, cwd, cut);
+    };
+    const said = await open(work, { exec }).then(() => lines.join(""), (e: Error) => e.message);
+    expect(await git(work, "show", ":src/old.test.ts")).toBe("// mine\n");
+    expect(said).toContain("left as it is now: src/old.test.ts");
   });
 
   it("names no version when the person staged another after the hook", async () => {
@@ -877,7 +1033,7 @@ describe("a PR that does not open", () => {
       await git(work, "add", "--", "src/a.test.ts");
       return { stdout: "", stderr: "no network", exitCode: 1 };
     };
-    await expect(open(work, { exec })).rejects.toThrow(/left as it is now: src\/a\.test\.ts\.$/);
+    await expect(open(work, { exec })).rejects.toThrow(/left as it is now: src\/a\.test\.ts\. The local/);
     expect(await git(work, "show", ":src/a.test.ts")).toBe("// mine\n");
   });
 
@@ -929,7 +1085,7 @@ describe("a PR that does not open", () => {
       await git(work, "rm", "-q", "--cached", "--", "src/a.test.ts");
       return { stdout: "", stderr: "no network", exitCode: 1 };
     };
-    await expect(open(work, { exec })).rejects.toThrow(/left as it is now: src\/a\.test\.ts\.$/);
+    await expect(open(work, { exec })).rejects.toThrow(/left as it is now: src\/a\.test\.ts\. The local/);
     expect(existsSync(join(work, "src", "a.test.ts"))).toBe(true);
   });
 
@@ -998,9 +1154,9 @@ describe("a PR that does not open", () => {
       await hook(work, "post-checkout", "exit 1");
       const before = await look();
       const { abort, stop } = person();
-      await expect(open(work, { abort, exec: during("git commit", stop) })).rejects.toThrow(/no pull request was opened\.$/);
+      await expect(open(work, { abort, exec: during("git commit", stop) })).rejects.toThrow(KEPT);
       expect(await look()).toEqual(before);
-      expect(await branches()).toEqual([false, false]);
+      expect(await branches()).toEqual([true, false]);
     });
   });
 
@@ -1010,7 +1166,7 @@ describe("a PR that does not open", () => {
     const exec: CmdExec = async (command, args, cwd, cut) =>
       args[0] === "checkout" && args.at(-1) === "main" ? { stdout: "", stderr: "disk full", exitCode: 1 } : runCmd(command, args, cwd, cut);
     expect(await open(work, { exec })).toEqual(["https://github.com/example/repo/pull/1"]);
-    expect(lines.join("")).toMatch(/pull\/1 is open\. The checkout could not be put back: git checkout -q main failed .*disk full\. HEAD is detached\. To get back, run: git checkout main\.\n$/);
+    expect(lines.join("")).toMatch(/pull\/1 is open\. The checkout could not be put back: git checkout -q main failed .*disk full\. HEAD is detached\. To get back, run: git checkout main\. If git refuses .* git stash pop after it\.\n$/);
   });
 
   it.each([
@@ -1032,7 +1188,7 @@ describe("a PR that does not open", () => {
     const err = (await open(work).catch((e: unknown) => e)) as Error;
     expect(await look()).toEqual(before);
     // A person's edit during the hook looks the same, so the replaced version can be had back.
-    const object = /Rewritten during the commit and put back, that version is in git show (\w+) \(src\/a\.test\.ts\)\.$/.exec(err.message)?.[1] ?? "";
+    const object = /Rewritten during the commit and put back, that version is in git show (\w+) \(src\/a\.test\.ts\)\. The local/.exec(err.message)?.[1] ?? "";
     expect(await git(work, "show", object)).toBe("changed\n");
   });
 
@@ -1051,7 +1207,7 @@ describe("a PR that does not open", () => {
       const { abort, stop } = person();
       await expect(open(work, { abort, exec: during("git commit", stop) })).rejects.toThrow(/no pull request was opened\. Rewritten during the commit/);
       expect(await look()).toEqual(before);
-      expect(await branches()).toEqual([false, false]);
+      expect(await branches()).toEqual([true, false]);
     });
 
     it("keeps an edit made after the hook, and does not call it put back", async () => {
@@ -1062,7 +1218,7 @@ describe("a PR that does not open", () => {
         return { stdout: "", stderr: "no network", exitCode: 1 };
       };
       const err = (await open(work, { exec }).catch((e: unknown) => e)) as Error;
-      expect(err.message).toMatch(/left as it is now: src\/a\.test\.ts\.$/);
+      expect(err.message).toMatch(/left as it is now: src\/a\.test\.ts\. The local/);
       expect(await readFile(join(work, "src", "a.test.ts"), "utf8")).toBe("// mine\n");
     });
 
@@ -1080,7 +1236,7 @@ describe("a PR that does not open", () => {
     const { work, look, branches } = await checkout();
     const before = await look();
     const exec: CmdExec = async (command, args, cwd, cut) => (command === "gh" ? { stdout: "", stderr: "no network", exitCode: 1 } : runCmd(command, args, cwd, cut));
-    await expect(open(work, { exec })).rejects.toThrow(/no network\. Branch covergen\/20260909-u1 is pushed, but gh reported no pull request for it, so look for one before you open another\.$/);
+    await expect(open(work, { exec })).rejects.toThrow(/no network\. Branch covergen\/20260909-u1 is pushed, but gh reported no pull request for it, so look for one before you open another\. The local/);
     expect(await look()).toEqual(before);
     expect(await branches()).toEqual([true, true]);
   });
@@ -1090,7 +1246,7 @@ describe("a PR that does not open", () => {
     const { abort, stop } = person();
     const exec: CmdExec = async (command, args, cwd, cut) =>
       args.join(" ") === "checkout -q main" ? { stdout: "", stderr: "disk full", exitCode: 1 } : during("git commit", stop)(command, args, cwd, cut);
-    await expect(open(work, { abort, exec })).rejects.toThrow(/The checkout could not be put back: git checkout -q main failed .*disk full\. HEAD is detached\. To get back, run: git checkout main\. The local branch covergen\/20260909-u1 is kept at \w{12}/s);
+    await expect(open(work, { abort, exec })).rejects.toThrow(/The checkout could not be put back: git checkout -q main failed .*disk full\. HEAD is detached\. To get back, run: git checkout main\. .* is kept and holds the tests\./s);
   });
 
   describe("when told to finish on a signal", () => {
@@ -1111,7 +1267,7 @@ describe("a PR that does not open", () => {
       stop();
       await expect(open(work, { abort, finishOnSignal: true, exec: during("git checkout -b", stop) })).rejects.toThrow("stopped by SIGINT. Nothing was pushed");
       expect(await look()).toEqual(before);
-      expect(await branches()).toEqual([false, false]);
+      expect(await branches()).toEqual([true, false]);
     });
   });
 

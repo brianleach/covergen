@@ -549,6 +549,9 @@ describe("openPrFromJournal", () => {
       if (command === "gh") return { stdout: "https://github.com/example/repo/pull/7\n", stderr: "", exitCode: 0 };
       if (args[0] === "symbolic-ref") return { stdout: "refs/remotes/origin/main\n", stderr: "", exitCode: 0 };
       if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: `${on}\n`, stderr: "", exitCode: 0 };
+      // One commit for every question, so the branch holds covergen's commit on the base it was cut from.
+      if (args[0] === "rev-parse") return { stdout: "1234567\n", stderr: "", exitCode: 0 };
+      if (args[0] === "commit") return { stdout: "[branch 1234567] title\n", stderr: "", exitCode: 0 };
       return { stdout: "", stderr: "", exitCode: 0 };
     };
   }

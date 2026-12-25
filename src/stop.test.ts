@@ -300,7 +300,8 @@ async function openingStopped(command: keyof typeof OPENERS, step: Step, who: "c
 }
 
 const CHANGED = " M src/price.test.ts\n";
-const NOT_PUSHED = { on: "main", status: CHANGED, branches: 0, pushed: 0, opened: 0, output: expect.stringContaining("Nothing was pushed, and no pull request was opened.") as string };
+// The branch is kept, so the printed `pr --from` line is run with it there.
+const NOT_PUSHED = { on: "main", status: CHANGED, branches: 1, pushed: 0, opened: 0, output: expect.stringContaining("Nothing was pushed, and no pull request was opened.") as string };
 const PUSHED = { on: "main", status: CHANGED, branches: 1, pushed: 1, opened: 0, output: expect.stringMatching(/Branch covergen\/\S+ is pushed, and no pull request was opened\./) as string };
 const OPENED = { on: "main", status: "", branches: 1, pushed: 1, opened: 1, output: expect.stringContaining("https://example.test/pr/1") as string };
 const FINISHED = { end: { code: 0, signal: null }, output: "https://example.test/pr/1\n", status: "" };
@@ -330,7 +331,7 @@ describe.concurrent("a signal while a pull request is opened", () => {
 
   it.each(["pr --from", "sweep --pr"] as const)("%s: a second signal ends a push that hangs, and the checkout still goes back", { timeout: 180_000 }, async (command) => {
     const left = await openingStopped(command, "push", "its whole group", "again");
-    expect(left).toMatchObject({ end: { code: 130 }, on: "main", status: CHANGED, branches: 0, pushed: 0, opened: 0, finished: FINISHED });
+    expect(left).toMatchObject({ end: { code: 130 }, on: "main", status: CHANGED, branches: 1, pushed: 0, opened: 0, finished: FINISHED });
     expect(left.output).toMatch(/The push was cut short, so branch covergen\/\S+ may be on the remote, and no pull request was opened\./);
   });
 });
