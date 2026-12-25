@@ -35,6 +35,9 @@ async function checkout(): Promise<RepoConfig> {
 const result = (over: Partial<RunResult> = {}): RunResult => ({ ok: true, exitCode: 0, stdout: "", stderr: "", durationMs: 10, ...over });
 const FAILED: Partial<RunResult> = { ok: false, exitCode: 1, stderr: "AssertionError" };
 
+/** How many lines the fake reports for every source. */
+const LINES = 7;
+
 interface Call extends RunOptions {
   /** The parking source as this run found it. */
   source: string;
@@ -51,8 +54,7 @@ function suite(repo: RepoConfig, covers: Record<string, number[]>, answer: (call
         const dir = join(repo.cwd, "coverage");
         await mkdir(dir, { recursive: true });
         const records = Object.entries(covers).map(([path, lines]) => {
-          const total = readFileSync(join(repo.cwd, path), "utf8").split("\n").length - 1;
-          const data = Array.from({ length: total }, (_, i) => `DA:${i + 1},${lines.includes(i + 1) ? 1 : 0}`);
+          const data = Array.from({ length: LINES }, (_, i) => `DA:${i + 1},${lines.includes(i + 1) ? 1 : 0}`);
           return [`SF:${path}`, ...data, "end_of_record"].join("\n");
         });
         await writeFile(join(dir, "lcov.info"), `${records.join("\n")}\n`, "utf8");
@@ -117,7 +119,7 @@ describe("runGaps", () => {
 
   it("plants nothing in a covered file that is not one of the repo's sources", async () => {
     const repo = await checkout();
-    const { runner } = suite(repo, { [OWN]: [13, 17], [PARKING]: [4] }, () => ({}));
+    const { runner } = suite(repo, { [OWN]: [1], [PARKING]: [4] }, () => ({}));
     const report = await gaps(repo, runner);
     expect(ids(report)).toEqual([`${PARKING}#m4-numeric`]);
     expect(report.files).toBe(1);
@@ -129,6 +131,29 @@ describe("runGaps", () => {
     const report = await gaps(repo, runner);
     expect(ids(report)).toEqual([`${PARKING}#m4-numeric`]);
     expect(report.coverage).toMatchObject({ covered: 1, total: 7 });
+  });
+
+  it("leaves out a source with no covered line, and one the report names that is not on disk", async () => {
+    const repo = await checkout();
+    const { runner } = suite(repo, { [PARKING]: [4], "src/receipt.ts": [], "src/gone.ts": [1] }, () => ({}));
+    const report = await gaps(repo, runner);
+    expect(ids(report)).toEqual([`${PARKING}#m4-numeric`]);
+    // The one on disk and the missing one: receipt.ts has nothing to plant on.
+    expect(report.files).toBe(2);
+  });
+
+  it("runs nothing for a source whose covered lines offer no bug", async () => {
+    const repo = await checkout();
+    const { runner, calls } = suite(repo, { [PARKING]: [2] }, () => ({}));
+    expect(await gaps(repo, runner)).toMatchObject({ files: 1, planted: 0 });
+    expect(calls.map((c) => c.files)).toEqual([[]]);
+  });
+
+  it("goes straight to the whole suite for a source with no spec of its own", async () => {
+    const repo = { ...(await checkout()), specPath: () => "src/none.test.ts" };
+    const { runner, calls } = suite(repo, { [PARKING]: [4] }, () => ({}));
+    expect((await gaps(repo, runner)).planted).toBe(1);
+    expect(calls.every(whole)).toBe(true);
   });
 
   it("counts a bug that did not compile on its own, neither caught nor missed", async () => {
@@ -177,9 +202,10 @@ describe("runGaps", () => {
     const repo = await checkout();
     const handlers = new Map<NodeJS.Signals, (signal: NodeJS.Signals) => void>();
     const source: SignalSource = { on: (s, h) => handlers.set(s, h), off: (s) => handlers.delete(s) };
-    let during = "";
+    let during: string | undefined;
     const { runner, calls } = suite(repo, { [PARKING]: [5] }, (c) => {
-      if (!planted(c)) return {};
+      // Once: a second signal is re-raised at the real process.
+      if (!planted(c) || during !== undefined) return {};
       handlers.get("SIGINT")?.("SIGINT");
       during = readFileSync(join(repo.cwd, PARKING), "utf8");
       return {};

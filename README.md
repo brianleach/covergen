@@ -200,7 +200,7 @@ pushed, so a push that fails leaves a journal `pr --from` can finish.
 |---|---|
 | `--repo <name>` | Required. A repo name from covergen.yaml |
 | `--limit <n>` | Audit at most this many spec files, cheapest-value first. `0` (the default) audits every one. With `--gaps`: plant bugs in at most this many source files, highest-value first |
-| `--report <path>` | Write the JSON report to this path. The markdown always goes to `<repo>/.covergen/audit.md` |
+| `--report <path>` | Write the JSON report to this path. The markdown always goes to `<repo>/.covergen/audit.md`, or `gaps.md` there with `--gaps` |
 | `--deep` | Plant bugs against every case, not only the ones the static pass flagged |
 | `--gaps` | List the planted bugs on covered lines that no test in the suite catches, instead of judging cases (see below). Reports only: refused with `--fix`, `--resume`, `--pr` or `--deep` |
 | `--pr` | The go-ahead to open a draft PR. Alone: cut the cases that catch nothing and cover nothing unique, and open a PR proposing it. With `--fix`: open the PR for the rewrites and removals the run made |
