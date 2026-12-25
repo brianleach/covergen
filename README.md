@@ -1267,8 +1267,10 @@ Once a pull request is being opened, git and `gh` run in their own process group
 Ctrl-C in the terminal does not cut them halfway. The step in hand is finished, and a
 second signal ends it if it is a fetch, a commit, a push or `gh`. When no pull request
 opened, after a signal or a failure, the checkout is back on the branch it was on with the
-same index and files, the new branch is gone unless it was pushed, and one line says what
-exists. The next `sweep --pr` skips that repo as dirty and names the journal and the
+same index and files, and one line says what exists. The new local branch is deleted only
+when it holds nothing but covergen's own commit and every spec is back. Otherwise it is
+kept, and the line names it. If you switched branches meanwhile, the checkout stays where
+you put it. The next `sweep --pr` skips that repo as dirty and names the journal and the
 `pr --from` line that opens the pull request.
 
 A spec you edit or stage while the pull request is being opened is left as you made it,

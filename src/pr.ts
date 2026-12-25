@@ -11,8 +11,9 @@
  *  - the checkout is put back on the branch it started on, so the next night
  *    finds it clean and on the branch a human left it on.
  *  - a PR that does not open, on a failure or a signal, leaves the checkout as it
- *    was found: same branch, same index, same files, and no local branch unless it
- *    is on the remote. `pr --from` can then open it later.
+ *    was found: same branch, same index, same files. `pr --from` can then open it
+ *    later. The local branch goes only when it holds nothing but covergen's own commit
+ *    and every spec is back. In doubt it stays, and the message names it.
  *  - whatever a person edits or stages meanwhile stays theirs. A file goes back only
  *    when it still holds what the commit left there.
  *  - the branch is cut from `baseSha`, the commit the sweep ran against, so the
@@ -243,6 +244,8 @@ export async function openDraftPr(args: OpenDraftPrArgs): Promise<string> {
   let left: Look | undefined;
   /** Files only announced with `git add -N`, which the index lists like empty ones. */
   let announced: string[] = [];
+  /** The index entries as covergen staged them, before any commit hook ran. */
+  let added: Look["index"] | undefined;
 
   /** Nobody touched it since the commit step. Asked right before every write, so an edit has no gap to fall into. */
   const isOurs = (then: Look, i: number): boolean => holds(resolve(repo.cwd, files[i] as string), then.disk[i]?.original);
@@ -256,20 +259,25 @@ export async function openDraftPr(args: OpenDraftPrArgs): Promise<string> {
    * A commit hook rewrote these, or a person did while it ran, and nothing tells the
    * two apart. So the version about to be replaced is kept as an object git can show.
    */
-  const save = async (was: Look, then: Look): Promise<string[]> => {
-    const saved: string[] = [];
+  const save = async (was: Look, then: Look, staged: string[]): Promise<string[]> => {
+    const saved = new Set<string>();
     for (const [i, f] of files.entries()) {
+      const name = (object: string): unknown => saved.add(`git show ${object} (${f})`);
       const original = then.disk[i]?.original;
-      if (original === undefined || was.disk[i]?.original?.equals(original) || !isOurs(then, i)) continue;
-      saved.push(`git show ${(await must(exec, "git", ["hash-object", "-w", "--no-filters", "--", f], repo.cwd)).trim()} (${f})`);
+      if (original !== undefined && !was.disk[i]?.original?.equals(original) && isOurs(then, i)) {
+        name((await must(exec, "git", ["hash-object", "-w", "--no-filters", "--", f], repo.cwd)).trim());
+      }
+      // The index can hold a third version: staged during the commit, then edited again.
+      const entry = then.index.get(f);
+      if (entry && added && entry !== added.get(f) && staged.includes(f)) name(entry.split(" ")[1] as string);
     }
-    return saved;
+    return [...saved];
   };
 
-  /** The files as they were before the commit step. Returns the note on the ones that need one. */
-  const restore = async (was: Look, then: Look): Promise<string> => {
+  /** The files as they were before the commit step. Returns the note on the ones that need one, and whether all are back. */
+  const restore = async (was: Look, then: Look): Promise<{ note: string; all: boolean }> => {
     const staged = await stillStaged(then);
-    const saved = await save(was, then);
+    const saved = await save(was, then, staged);
     const prefix = await inRepo("rev-parse", "--show-prefix");
     for (const f of staged) {
       const entry = was.index.get(f);
@@ -284,13 +292,13 @@ export async function openDraftPr(args: OpenDraftPrArgs): Promise<string> {
       return !staged.includes(f);
     });
     for (const f of announced) if (staged.includes(f)) await inRepo("add", "-N", "--", f);
-    return filesNote(touched, saved);
+    return { note: filesNote(touched, saved), all: touched.length === 0 };
   };
 
   /** The files as the branch has them, once a PR holds the new ones. Returns the same note. */
   const handOver = async (was: Look, then: Look): Promise<string> => {
     const staged = await stillStaged(then);
-    const saved = await save(was, then);
+    const saved = await save(was, then, staged);
     if (staged.length > 0) await inRepo("reset", "-q", "--", ...staged);
     const { index } = await look();
     const touched: string[] = [];
@@ -302,8 +310,9 @@ export async function openDraftPr(args: OpenDraftPrArgs): Promise<string> {
     return filesNote(touched, saved);
   };
 
-  /** The commit the branch was cut at, once there is a branch. */
+  /** The commit the branch was cut at, once there is a branch, and the start of the id of covergen's own commit on it. */
   let cutAt: string | undefined;
+  let own: string | undefined;
   let push: "none" | "tried" | "done" = "none";
   let asked = false;
 
@@ -312,18 +321,54 @@ export async function openDraftPr(args: OpenDraftPrArgs): Promise<string> {
    * place, so the checkout back carries them along like any uncommitted change.
    */
   const goBack = async (from: string): Promise<void> => {
-    await exec("git", ["checkout", "-q", "--detach"], root);
-    await exec("git", ["reset", "-q", "--soft", from], root);
+    const detach = ["checkout", "-q", "--detach"];
+    const off = await exec("git", detach, root);
+    // Still on the branch, the reset would take the commit off it.
+    if ((await ask("rev-parse", "--abbrev-ref", "HEAD")) !== "HEAD") throw failure("git", detach, root, off);
+    await must(exec, "git", ["reset", "-q", "--soft", from], root);
     const back = ["checkout", "-q", ...startedOn];
     const res = await exec("git", back, root);
     if (!(await isOn(head))) throw failure("git", back, root, res);
   };
+  /** What to say when the checkout is not back: why, where it is, and how to get back. */
+  const stuckNote = async (stuck: unknown): Promise<string> => {
+    const on = await ask("rev-parse", "--abbrev-ref", "HEAD");
+    return (
+      ` The checkout could not be put back: ${stuck instanceof Error ? stuck.message : String(stuck)}. ` +
+      `${on === "HEAD" ? "HEAD is detached" : `It is on ${on}`}. To get back, run: git checkout ${startedOn.join(" ")}.`
+    );
+  };
+  /** A person who switched meanwhile is where they want to be, and what is there is not covergen's to move. */
+  const movedNote = async (): Promise<string | undefined> => {
+    const on = await ask("rev-parse", "--abbrev-ref", "HEAD");
+    return on === branch ? undefined : ` The checkout was switched to ${on} meanwhile and is left as it is.`;
+  };
+
+  /** Delete the branch when nothing on it can be missed. Returns the note when it stays. */
+  const dropBranch = async (from: string, allBack: boolean): Promise<string> => {
+    const ref = `refs/heads/${branch}`;
+    const tip = await ask("rev-parse", "--verify", "--quiet", ref);
+    if (tip === "") return "";
+    const onlyOurs = own !== undefined && tip.startsWith(own) && (await ask("rev-parse", `${tip}^`)) === from;
+    // Given the tip that was looked at, git refuses when a commit was added since.
+    if ((tip === from || (onlyOurs && allBack)) && (await exec("git", ["update-ref", "-d", ref, tip], root)).exitCode === 0) return "";
+    return ` The local branch ${branch} is kept at ${tip.slice(0, 12)}, since it may hold the only copy of something.`;
+  };
   const undo = async (): Promise<string> => {
     if (cutAt === undefined) return "";
-    await goBack(cutAt);
-    const note = before && left ? await restore(before, left) : "";
-    if (push !== "done") await exec("git", ["branch", "-q", "-D", branch], root);
-    return note;
+    const moved = await movedNote();
+    let note = moved ?? "";
+    let all = moved === undefined;
+    try {
+      if (all) {
+        await goBack(cutAt);
+        if (before && left) ({ note, all } = await restore(before, left));
+      }
+    } catch (stuck) {
+      all = false;
+      note = await stuckNote(stuck);
+    }
+    return note + (push === "done" ? "" : await dropBranch(cutAt, all));
   };
 
   try {
@@ -352,6 +397,8 @@ export async function openDraftPr(args: OpenDraftPrArgs): Promise<string> {
     }
     await writeFile(messageFile, `${title}\n\n${body}`, "utf8");
     check();
+    // Read before the switch: a person can commit while a post-checkout hook runs.
+    let from = await ask("rev-parse", "--verify", "--quiet", `${start}^{commit}`);
     const cutBranch = await exec("git", ["checkout", "-b", branch, start], root);
     if (!(await isOn(branch))) {
       // Never lose proven work to a checkout. Branching from HEAD keeps the
@@ -361,11 +408,12 @@ export async function openDraftPr(args: OpenDraftPrArgs): Promise<string> {
           `(${(cutBranch.stderr || cutBranch.stdout).trim().split("\n").slice(-1)[0] ?? `exit ${cutBranch.exitCode}`}). ` +
           `The tests here each passed the gate. Check what this branch is based on before merging.`,
       );
+      from = await ask("rev-parse", "HEAD");
       const here = ["checkout", "-b", branch];
       const res = await exec("git", here, root);
       if (!(await isOn(branch))) throw failure("git", here, root, res);
     }
-    cutAt = await ask("rev-parse", "HEAD");
+    cutAt = from;
     await writeFile(bodyFile, [body, ...notes].join("\n\n"), "utf8");
     check();
     // Named paths only. A sweep runs unattended in someone's checkout and must
@@ -374,8 +422,11 @@ export async function openDraftPr(args: OpenDraftPrArgs): Promise<string> {
     announced = (await inRepo("diff", "--name-only", "--relative", "--diff-filter=A", "-z", ...paths)).stdout.split("\0").filter(Boolean);
     try {
       await must(exec, "git", ["add", ...paths], repo.cwd);
+      added = (await look()).index;
       // Named again: a plain commit takes what the person had staged along, and the checkout back then fails.
-      await must(exec, "git", ["commit", "-F", messageFile, ...paths], repo.cwd, cut);
+      const said = await must(exec, "git", ["commit", "-F", messageFile, ...paths], repo.cwd, cut);
+      // From git's own summary, "[branch 1234abc] title". HEAD can be a person's commit by now.
+      own = /^\[\S+ ([0-9a-f]+)\] /m.exec(said)?.[1];
     } finally {
       left = await look();
     }
@@ -399,9 +450,11 @@ export async function openDraftPr(args: OpenDraftPrArgs): Promise<string> {
     if (!(await isOn(head))) {
       // A spec that no longer holds what was committed blocks the way: a person edited it, or a
       // commit hook did. Said, never thrown: a failure must not lose the PR URL the caller is waiting for.
-      const note = await goBack(cutAt)
-        .then(() => handOver(before as Look, left as Look))
-        .catch((stuck: unknown) => ` The checkout could not be put back: ${stuck instanceof Error ? stuck.message : String(stuck)}`);
+      const note =
+        (await movedNote()) ??
+        (await goBack(from)
+          .then(() => handOver(before as Look, left as Look))
+          .catch(stuckNote));
       if (note) process.stderr.write(`${url} is open.${note}\n`);
     }
     return url;
@@ -416,13 +469,7 @@ export async function openDraftPr(args: OpenDraftPrArgs): Promise<string> {
     ].join(", ");
     const reason = err instanceof Error ? err.message : String(err);
     const login = NO_LOGIN.test(reason) ? LOGIN_FIRST : "";
-    let note: string;
-    try {
-      note = await undo();
-    } catch (stuck) {
-      throw new PrNotOpened(reason, `${state}. The checkout could not be put back: ${stuck instanceof Error ? stuck.message : String(stuck)}${login}`);
-    }
-    throw new PrNotOpened(reason, `${state}.${note}${login}`);
+    throw new PrNotOpened(reason, `${state}.${await undo()}${login}`);
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }
