@@ -15,7 +15,7 @@ import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 
@@ -364,6 +364,27 @@ describe.concurrent("a person at work while a pull request is opened", () => {
     "staged and edited again": ["MM notes.txt\n", "echo first > notes.txt; git add notes.txt; printf 'one\\nmine\\n' > notes.txt"],
   } as const;
 
+  type Opener = Awaited<ReturnType<typeof opener>>;
+  /** The command that lands what someone else merges during the run. */
+  const merging = (w: Opener, change = (): void => undefined): string => {
+    change();
+    w.git("add", "-A");
+    w.git("commit", "-q", "--no-verify", "--allow-empty", "-m", "theirs");
+    w.git("push", "-q", "--no-verify", "origin", "main:refs/heads/theirs");
+    w.git("reset", "-q", "--hard", "HEAD~1");
+    return `git --git-dir=${w.remote} update-ref refs/heads/main refs/heads/theirs`;
+  };
+  /** Everything that left the checkout: the body, what gh was asked, and the branch with its commit message. */
+  const published = (w: Opener): string =>
+    [
+      readFileSync(join(w.root, "body"), "utf8"),
+      readFileSync(join(w.root, "gh"), "utf8").replace(/--body-file \S+/g, ""),
+      w.git(`--git-dir=${w.remote}`, "for-each-ref", "--format=%(refname) %(contents)", "refs/heads/covergen"),
+    ].join("\n");
+  const notRun = (w: Opener, why: string): string =>
+    `Not re-verified on the moved base: the specs were not re-run there, because ${why}. These tests passed on ${w.git("rev-parse", "--short=7", "main")}. ` +
+    "They were not run on the current main, so run them there before merging.";
+
   it.each(Object.keys(EDITS) as (keyof typeof EDITS)[])("sweep --pr keeps a file that was %s when the default branch moved, and does not re-run the tests there", { timeout: 180_000 }, async (how) => {
     const [status, edit] = EDITS[how];
     const w = await opener("sweep --pr");
@@ -372,11 +393,7 @@ describe.concurrent("a person at work while a pull request is opened", () => {
       w.git("add", "notes.txt");
       w.git("commit", "-q", "--no-verify", "-m", "notes");
       w.git("push", "-q", "--no-verify", "origin", "main");
-      // What someone else merges during the run.
-      w.git("commit", "-q", "--no-verify", "--allow-empty", "-m", "theirs");
-      w.git("push", "-q", "--no-verify", "origin", "main:refs/heads/theirs");
-      w.git("reset", "-q", "--hard", "HEAD~1");
-      const merged = `git --git-dir=${w.remote} update-ref refs/heads/main refs/heads/theirs`;
+      const merged = merging(w);
       const seen = await w.run(OPENERS["sweep --pr"].args, { DO_AT: "git fetch", DO: `${merged}; ${edit}` });
       expect(seen).toMatchObject({ end: { code: 0 }, output: expect.stringContaining("https://example.test/pr/1") as string });
       expect(readFileSync(join(w.repo, "notes.txt"), "utf8")).toBe(MINE);
@@ -384,7 +401,32 @@ describe.concurrent("a person at work while a pull request is opened", () => {
       expect(w.git("rev-parse", "--abbrev-ref", "HEAD")).toBe("main");
       const why = "the specs were not re-run there, because notes.txt is changed or staged in the checkout";
       expect(seen.output).toMatch(new RegExp(`tests not checked on the new base \\w{7}: ${why}\n`));
-      expect(readFileSync(join(w.root, "body"), "utf8")).toContain(`Not re-verified on the moved base: ${why}.`);
+      expect(published(w)).toContain(notRun(w, "another file in the checkout had uncommitted changes"));
+      for (const name of ["notes.txt", w.root]) expect(published(w)).not.toContain(name);
+    } finally {
+      w.close();
+    }
+  });
+
+  it.each([
+    ["a file where the new base has a folder", "private/x.txt", "private", "private"],
+    ["a folder where the new base has a file", "private", "private/mine.txt", "private/"],
+  ])("sweep --pr keeps %s, which git ignores", { timeout: 180_000 }, async (_what, theirs, mine, named) => {
+    const w = await opener("sweep --pr");
+    try {
+      const put = (path: string, text: string): void => {
+        mkdirSync(dirname(join(w.repo, path)), { recursive: true });
+        writeFileSync(join(w.repo, path), text);
+      };
+      const merged = merging(w, () => put(theirs, "theirs\n"));
+      writeFileSync(join(w.repo, ".git/info/exclude"), "private\n");
+      put(mine, "mine\n");
+      const seen = await w.run(OPENERS["sweep --pr"].args, { DO_AT: "git fetch", DO: merged });
+      expect(seen).toMatchObject({ end: { code: 0 }, output: expect.stringContaining("https://example.test/pr/1") as string });
+      expect(readFileSync(join(w.repo, mine), "utf8")).toBe("mine\n");
+      expect(seen.output).toContain(`the specs were not re-run there, because ${named} is untracked in the checkout, where the new base adds a file\n`);
+      expect(published(w)).toContain(notRun(w, "an untracked file in the checkout is where the new base adds one"));
+      for (const name of ["private", w.root]) expect(published(w)).not.toContain(name);
     } finally {
       w.close();
     }

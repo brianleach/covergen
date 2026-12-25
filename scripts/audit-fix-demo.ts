@@ -230,7 +230,7 @@ export async function runDemo<T>(inspect: (run: DemoRun) => Promise<T>): Promise
     const suite = await getRunner(repo.runner).run(repo, { files: [], coverage: false, timeoutMs: config.gate.timeout_ms });
 
     const journal = await readJournal(fix.journal);
-    const body = auditFixBody(journal);
+    const body = auditFixBody(journal, new Set());
     const prCalls: RecordedCall[] = [];
     const exec = fakeExec(prCalls);
     const prUrls = await openPrFromJournal({ config, repo, journal, log, openPr: (a) => openDraftPrs({ ...a, exec }) });

@@ -35,8 +35,8 @@ import {
 import { ceilingHit, limitNote, totalTokens, type RunLimits } from "./limits.js";
 import type { Logger } from "./logger.js";
 import { orderTargetsByGap, orderTargetsByValue, RunFailed, runPipeline } from "./pipeline.js";
-import { dirtyPaths, openDraftPrs, PrNotOpened, specSizes } from "./pr.js";
-import type { Reverify } from "./reverify.js";
+import { dirtyPaths, openDraftPrs, PrNotOpened, specSizes, uncommittedOf } from "./pr.js";
+import type { Outcome, Reverify } from "./reverify.js";
 import { getRunner } from "./runners/index.js";
 import { movementLine } from "./scope.js";
 import type { RepoConfig, RunCoverage, RunSummary } from "./types.js";
@@ -374,7 +374,7 @@ async function sweepRepos(args: SweepAllArgs, watch: AbortWatch): Promise<SweepR
       }
 
       const runner = getRunner(repo.runner);
-      const results: Reverify[] = [];
+      const results: Outcome[] = [];
       const urls = await notingOpened(summary.journal, () =>
         openPr({
           repo,
@@ -547,11 +547,14 @@ async function openAuditPrFromJournal(args: PrFromJournalArgs, openPr: typeof op
         lines: removals.filter((e) => e.spec === path).reduce((sum, e) => sum + (e.endLine - e.startLine + 1), 0),
       },
   );
+  // The changed specs are in the PR. Of the others, only what is committed may be named there.
+  const others = [...(journal.rewritten ?? []), ...(journal.kept ?? []), ...(journal.repair ?? [])].map((e) => e.spec).filter((spec) => !files.includes(spec));
+  const uncommitted = await uncommittedOf(repo.cwd, [...new Set(others)]);
   const urls = await openPr({
     repo,
     files,
     title: journalTitle(journal),
-    body: auditFixBody(journal),
+    body: auditFixBody(journal, uncommitted),
     maxLines: args.prMaxLines ?? config.sweep.pr_max_lines,
     sizes,
     baseSha: journal.baseSha,

@@ -101,8 +101,9 @@ export async function refreshBase(args: RefreshBaseArgs): Promise<BaseRefresh> {
   }
 
   // Not a hard reset: an edit made since the check above makes this refuse instead of wiping it.
-  const quiet = ["-c", "core.hooksPath=/dev/null", "-c", "merge.autoStash=false"];
-  const forward = await exec("git", [...quiet, "merge", "-q", "--ff-only", "--no-overwrite-ignore", base.ref], root);
+  // Flags, not config, for the rest: `branch.<name>.mergeOptions` outranks config.
+  const quiet = ["-c", "core.hooksPath=/dev/null"];
+  const forward = await exec("git", [...quiet, "merge", "-q", "--ff-only", "--no-squash", "--no-autostash", "--no-overwrite-ignore", base.ref], root);
   if (forward.exitCode !== 0) {
     return stay(`git merge --ff-only ${base.ref} failed: ${firstLine(forward.stderr || forward.stdout)}`, base.name);
   }

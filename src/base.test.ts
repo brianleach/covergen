@@ -1,6 +1,6 @@
 import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { refreshBase } from "./base.js";
 import { runCmd, type CmdExec } from "./pr.js";
@@ -115,6 +115,50 @@ describe("refreshBase", () => {
     expect(out).toMatchObject({ refreshed: false, reason: expect.stringContaining("git merge --ff-only origin/main failed") });
     expect(await readFile(join(work, path), "utf8")).toBe("mine\n");
     expect(await sha(work)).toBe(before);
+  });
+
+  it.each([
+    ["a file in the place of a new folder", "private/x.txt", "private"],
+    ["a folder in the place of a new file", "private", "private/mine.txt"],
+  ])("keeps %s, ignored by git", async (_what, theirs, mine) => {
+    const { tmp, work, remote } = await fixture();
+    await moveOrigin(tmp, remote, "late");
+    const other = join(tmp, "other-late");
+    for (const [root, path, text] of [[other, theirs, "theirs\n"], [work, mine, "mine\n"]] as const) {
+      await mkdir(dirname(join(root, path)), { recursive: true });
+      await writeFile(join(root, path), text);
+    }
+    await git(other, "add", "-A");
+    await git(other, "commit", "-q", "-m", "private");
+    await git(other, "push", "-q", "origin", "main");
+    await writeFile(join(work, ".git", "info", "exclude"), "private\n");
+    const before = await sha(work);
+
+    expect(await refreshBase({ root: work })).toMatchObject({ refreshed: false, reason: expect.stringContaining("git merge --ff-only origin/main failed") });
+    expect(await readFile(join(work, mine), "utf8")).toBe("mine\n");
+    expect(await sha(work)).toBe(before);
+  });
+
+  it("moves the branch when its merge options say to squash", async () => {
+    const { tmp, work, remote } = await fixture();
+    const moved = await moveOrigin(tmp, remote, "squash");
+    await git(work, "config", "branch.main.mergeOptions", "--squash");
+    expect(await refreshBase({ root: work })).toMatchObject({ refreshed: true, after: moved });
+    expect(await sha(work)).toBe(moved);
+    expect(await git(work, "status", "--porcelain")).toBe("");
+  });
+
+  it("stashes no edit when the branch's merge options say to", async () => {
+    const { tmp, work, remote } = await fixture();
+    await moveOrigin(tmp, remote, "stash");
+    await git(work, "config", "branch.main.mergeOptions", "--autostash");
+    const exec: CmdExec = async (command, args, cwd) => {
+      if (args[0] === "rev-list") await writeFile(join(work, "src", "a.ts"), "mine\n");
+      return runCmd(command, args, cwd);
+    };
+    expect(await refreshBase({ root: work, exec })).toMatchObject({ refreshed: false });
+    expect(await readFile(join(work, "src", "a.ts"), "utf8")).toBe("mine\n");
+    expect(await git(work, "stash", "list")).toBe("");
   });
 
   it("does nothing when the switch is off, and nothing when the checkout is already current", async () => {

@@ -1,10 +1,10 @@
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { chmod, mkdir, mkdtemp, readFile, readlink, rm, symlink, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { watchForAbort } from "./abort.js";
-import { assertBranch, branchName, defaultBranch, dirtyPaths, openDraftPr, openDraftPrs, PrNotOpened, runCmd, type CmdExec } from "./pr.js";
+import { assertBranch, branchName, defaultBranch, dirtyPaths, openDraftPr, openDraftPrs, PrNotOpened, runCmd, withoutLocalPaths, type CmdExec } from "./pr.js";
 import { NotBack, reverifyOnBase, type Reverify } from "./reverify.js";
 import type { RepoConfig, RunResult } from "./types.js";
 
@@ -308,7 +308,7 @@ describe("openDraftPr and a base that moved under it", () => {
     expect((await git(work, "rev-parse", `origin/${branch}^`)).trim()).toBe(head);
     const committed = await git(work, "show", "--name-only", "--format=", `origin/${branch}`);
     expect(committed.trim()).toBe("src/a.test.ts");
-    expect(gh.body()).toContain("Branched from HEAD rather than");
+    expect(gh.body()).toContain(`Branched from HEAD rather than ${moved}: \`git checkout -b\` refused that commit. The tests here`);
     // The local edit that caused it is still exactly where the run left it.
     expect(await readFile(join(work, "src", "a.ts"), "utf8")).toBe("export const a = 99;\n");
   });
@@ -462,6 +462,15 @@ describe("openDraftPr re-verifying on a moved base", () => {
     expect(committed.trim().split("\n").sort()).toEqual(["src/a.test.ts", "src/b.test.ts"]);
   });
 
+  it("quotes a failure without the paths of this machine", async () => {
+    const { tmp, work } = await fixture();
+    await moveOrigin(tmp, "src/theirs.ts");
+    await writeFile(join(work, "src", "a.test.ts"), "// generated\n", "utf8");
+    const { seen } = await open(work, ["src/a.test.ts"], async () => ({ ...passed, ok: false, exitCode: 1, stderr: `Error: cannot read ${work}/notes.txt` }));
+    expect(seen.body).toContain("- `src/a.test.ts`: Error: cannot read [path]");
+    expect(seen.body).not.toContain("notes.txt");
+  });
+
   it("counts a spec whose change conflicts with the moved base as failed and still runs the rest", async () => {
     const { tmp, work } = await fixture();
     const proved = (await git(work, "rev-parse", "HEAD")).trim();
@@ -487,8 +496,23 @@ describe("openDraftPr re-verifying on a moved base", () => {
 
     expect(runSpec).not.toHaveBeenCalled();
     expect(results[0]?.skipped).toContain("over sweep.reverify_max_commits (0)");
-    expect(seen.body).toContain("Not re-verified on the moved base");
+    const swept = (await git(work, "rev-parse", "--short=7", "HEAD")).trim();
+    expect(seen.body).toContain(
+      "Not re-verified on the moved base: the base moved 1 commits, over sweep.reverify_max_commits (0). " +
+        `These tests passed on ${swept}. They were not run on the current main, so run them there before merging.`,
+    );
     expect(seen.title).toBe("covergen: tests accepted in fixture");
+  });
+
+  it("names the default branch the repo has", async () => {
+    const { tmp, work } = await fixture();
+    const other = await moveOrigin(tmp, "src/theirs.ts");
+    await git(join(tmp, "remote.git"), "update-ref", "refs/heads/trunk", other);
+    await git(work, "fetch", "-q", "origin");
+    await git(work, "remote", "set-head", "origin", "trunk");
+    await writeFile(join(work, "src", "a.test.ts"), "// generated\n", "utf8");
+    const { seen } = await open(work, ["src/a.test.ts"], async () => passed, 0);
+    expect(seen.body).toContain("They were not run on the current trunk, so run them there before merging.");
   });
 
   it("skips the re-run when the run is past its wall-clock ceiling", async () => {
@@ -509,12 +533,14 @@ describe("openDraftPr re-verifying on a moved base", () => {
     await moveOrigin(tmp, "src/theirs.ts");
     await writeFile(join(work, "src", "a.test.ts"), "// generated\n", "utf8");
 
-    const { url, seen } = await open(work, ["src/a.test.ts"], async () => {
+    const { url, seen, results } = await open(work, ["src/a.test.ts"], async () => {
       throw new Error("runner died");
     });
 
     expect(url).toBe("https://github.com/example/repo/pull/7");
-    expect(seen.body).toContain("the re-run stopped: runner died");
+    expect(results[0]?.skipped).toBe("the re-run stopped: runner died");
+    expect(seen.body).toContain("Not re-verified on the moved base: the re-run stopped on an error. These tests passed on");
+    expect(seen.body).not.toContain("runner died");
     expect(await git(work, "show", "origin/covergen/20260909-rv:src/a.test.ts")).toBe("// generated\n");
     await expectSwept(work, proved);
   });
@@ -590,7 +616,11 @@ describe("openDraftPr re-verifying on a moved base", () => {
         expect(await readFile(join(work, "notes.txt"), "utf8")).toBe(MINE);
         expect(await git(work, "status", "--porcelain")).toBe(status);
         expect(results).toMatchObject([{ failed: [], skipped: SKIPPED }]);
-        expect(seen.body).toContain(`Not re-verified on the moved base: ${SKIPPED}.`);
+        expect(seen.body).toContain(
+          "Not re-verified on the moved base: the specs were not re-run there, because another file in the checkout had uncommitted changes. " +
+            `These tests passed on ${proved.slice(0, 7)}. They were not run on the current main, so run them there before merging.`,
+        );
+        expect(seen.body).not.toContain("notes.txt");
         expect(seen.title).toBe("t");
         if (step === "fetch") expect(ran.filter((line) => line.includes("--detach"))).toEqual([]);
         expect(await git(work, "stash", "list")).toBe("");
@@ -651,8 +681,91 @@ describe("openDraftPr re-verifying on a moved base", () => {
       await writeFile(join(work, "local.env"), "mine\n");
       const { results, runSpec } = await meanwhile(work, "fetch", async () => undefined);
       expect(runSpec).not.toHaveBeenCalled();
-      expect(results[0]?.skipped).toBe("the specs were not re-run there, because the new base adds local.env, which is in the checkout untracked");
+      expect(results[0]?.skipped).toBe("the specs were not re-run there, because local.env is untracked in the checkout, where the new base adds a file");
       expect(await readFile(join(work, "local.env"), "utf8")).toBe("mine\n");
+    });
+
+    /** Commits `swept` as the commit a run starts from, and what `theirs` does to it as the new base. */
+    async function moves(swept: Record<string, string>, theirs: (other: string) => Promise<unknown>) {
+      const { tmp, work } = await atWork();
+      const other = join(tmp, "other");
+      for (const [path, text] of Object.entries(swept)) await put(other, path, text);
+      const commit = async (): Promise<void> => {
+        await git(other, "add", "-A");
+        await git(other, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "theirs");
+        await git(other, "push", "-q", "origin", "main");
+      };
+      await commit();
+      await git(work, "pull", "-q", "--ff-only", "origin", "main");
+      await theirs(other);
+      await commit();
+      return work;
+    }
+    async function put(root: string, path: string, text: string): Promise<void> {
+      await mkdir(dirname(join(root, path)), { recursive: true });
+      await writeFile(join(root, path), text);
+    }
+    const drop = (root: string, path: string) => rm(join(root, path), { recursive: true });
+
+    it.each([
+      ["a file where the new base has a folder", {}, (o: string) => put(o, "private/deep/x.txt", "x\n"), "private", "private is"],
+      ["a folder where the new base has a file", {}, (o: string) => put(o, "private", "x\n"), "private/deep/mine.txt", "private/ is"],
+      ["a file in a tracked folder the new base makes a file", { "kept/t.txt": "t\n" }, async (o: string) => (await drop(o, "kept"), put(o, "kept", "x\n")), "kept/private", "kept/private is"],
+    ] as const)("does not re-run over %s, ignored or not", async (_what, swept, theirs, mine, named) => {
+      for (const exclude of ["private\n", ""]) {
+        const work = await moves(swept, theirs);
+        await writeFile(join(work, ".git", "info", "exclude"), exclude);
+        await put(work, mine, "mine\n");
+        const { results, runSpec, seen } = await meanwhile(work, "fetch", async () => undefined);
+        expect(results[0]?.skipped).toBe(`the specs were not re-run there, because ${named} untracked in the checkout, where the new base adds a file`);
+        expect(runSpec).not.toHaveBeenCalled();
+        expect(seen.body).toContain("because an untracked file in the checkout is where the new base adds one. These tests passed on");
+        expect(seen.body).not.toContain("private");
+        expect(await readFile(join(work, mine), "utf8")).toBe("mine\n");
+      }
+    });
+
+    it("does not re-run over an ignored link where the new base has a folder", async () => {
+      const work = await moves({}, (o) => put(o, "private/x.txt", "x\n"));
+      await writeFile(join(work, ".git", "info", "exclude"), "private\n");
+      await symlink("src", join(work, "private"));
+      const { results } = await meanwhile(work, "fetch", async () => undefined);
+      expect(results[0]?.skipped).toContain("because private is untracked");
+      expect(await readlink(join(work, "private"))).toBe("src");
+    });
+
+    it.each([
+      ["a tracked file becomes a folder", "kept", "kept/x.txt"],
+      ["a tracked folder becomes a file", "kept/x.txt", "kept"],
+    ])("re-runs when %s", async (_what, before, after) => {
+      const work = await moves({ [before]: "t\n" }, async (o) => (await drop(o, "kept"), put(o, after, "x\n")));
+      const { results, runSpec } = await meanwhile(work, "fetch", async () => undefined);
+      expect(results).toMatchObject([{ failed: [] }]);
+      expect(results[0]?.skipped).toBeUndefined();
+      expect(runSpec).toHaveBeenCalled();
+      expect(await readFile(join(work, before), "utf8")).toBe("t\n");
+    });
+
+    it("names a commit made as git refused the way back", async () => {
+      const { work } = await atWork(`${["theirs", ...LINES].join("\n")}\n`);
+      const mine = `${["theirs", ...LINES, "mine"].join("\n")}\n`;
+      // The spec run edits notes.txt, so git refuses. The commit comes between the look at HEAD and that refusal.
+      let edited = false;
+      const gh = watcher();
+      const exec: CmdExec = async (command, args, cwd) => {
+        const res = await gh.exec(command, args, cwd);
+        if (edited && args.includes("--detach") && res.exitCode !== 0) {
+          await writeFile(join(work, "new.txt"), "new\n");
+          await git(work, "add", "--", "new.txt");
+          await git(work, "commit", "-q", "-m", "mine", "--", "new.txt");
+        }
+        return res;
+      };
+      const runSpec = async () => ((edited = true), await writeFile(join(work, "notes.txt"), mine), passed);
+      await git(work, "fetch", "-q", "origin");
+      const err = (await reverifyOnBase({ root: work, cwd: work, files: ["src/a.test.ts"], baseRef: "origin/main", exec, runSpec }).catch((e: unknown) => e)) as NotBack;
+      expect(await git(work, "log", "-1", "--format=%s")).toBe("mine\n");
+      expect(err.message).toContain(`HEAD is detached there, so keep what you committed with: git branch <name> ${(await git(work, "rev-parse", "HEAD")).slice(0, 12)}`);
     });
 
     it("moves no branch of the person's when the default branch was rewritten", async () => {
@@ -965,6 +1078,17 @@ describe("a PR that does not open", () => {
       expect(steps).toHaveLength(1);
       await runCmd("sh", ["-c", steps[0] as string], work);
       expect(await readFile(join(work, "src", "a.test.ts"), "latin1")).toBe("// caf\xe9\r\n");
+    }, 30_000);
+
+    it.each([true, false])("push failed: says how to keep a commit the person made on no branch, if there is one: %s", async (commits) => {
+      const { work, said } = await meanwhile(async (w) => {
+        await git(w, "checkout", "-q", "--detach");
+        await staged(w);
+        if (commits) await git(w, "commit", "-q", "-m", "mine", "--", "new.txt");
+      }, "push failed");
+      const at = (await git(work, "rev-parse", "HEAD")).slice(0, 12);
+      const left = ` The checkout was switched to ${at} meanwhile and is left as it is.`;
+      expect(said).toContain(`${left}${commits ? ` HEAD is detached there, so keep what you committed with: git branch <name> ${at}.` : ""} The local branch`);
     }, 30_000);
 
     it("push failed: keeps the branch when the person committed on it", async () => {
@@ -1445,6 +1569,57 @@ describe("a PR that does not open", () => {
     const exec: CmdExec = async (command, args, cwd, cut) =>
       args.join(" ") === "checkout -q main" ? { stdout: "", stderr: "disk full", exitCode: 1 } : during("git commit", stop)(command, args, cwd, cut);
     await expect(open(work, { abort, exec })).rejects.toThrow(/The checkout could not be put back: git checkout -q main failed .*disk full\. HEAD is detached\. To get back, run: git checkout main\. .* is kept and holds the tests\./s);
+  });
+
+  it("says how to keep a commit the person made while the checkout could not be put back", async () => {
+    const { work } = await checkout();
+    const { abort, stop } = person();
+    const exec: CmdExec = async (command, args, cwd, cut) => {
+      if (args.join(" ") !== "checkout -q main") return during("git commit", stop)(command, args, cwd, cut);
+      await writeFile(join(work, "new.txt"), "new\n");
+      await git(work, "add", "--", "new.txt");
+      await git(work, "commit", "-q", "-m", "mine", "--", "new.txt");
+      return { stdout: "", stderr: "disk full", exitCode: 1 };
+    };
+    const { message } = (await open(work, { abort, exec }).catch((e: unknown) => e)) as Error;
+    expect(message).toContain(
+      `disk full. HEAD is detached there, so keep what you committed with: git branch <name> ${(await git(work, "rev-parse", "HEAD")).slice(0, 12)}. To get back, run: git checkout main.`,
+    );
+  });
+
+  describe("what is published", () => {
+    it("holds no path of this machine, in the body, the commit and the sibling edit", async () => {
+      const { work, bodyLog } = await checkout();
+      const body = `# body\n\n- failed: Cannot find module '${work}/my notes.ts' from ${work}/src/a.ts:3:1\n`;
+      await open(work, { body, maxLines: 5, sizes: FILES.map((path) => ({ path, lines: 5 })) });
+      const said = "- failed: Cannot find module '[path]' from [path]:3:1\n";
+      const bodies = await readFile(bodyLog, "utf8");
+      expect(bodies.split(said)).toHaveLength(4);
+      const commits = await git(work, "log", "--format=%B", "origin/covergen/20260909-u1", "origin/covergen/20260909-u2");
+      expect(commits.split(said)).toHaveLength(3);
+      for (const text of [bodies, commits]) expect(text).not.toContain(work);
+    });
+
+    it("holds none of git's own words when the base cannot be checked out, which the terminal has", async () => {
+      const { work, bodyLog } = await checkout();
+      const lines = printed();
+      const exec: CmdExec = async (command, args, cwd, cut) =>
+        args[1] === "-b" && args.length === 4 ? { stdout: "", stderr: "error: would be overwritten:\n\tnotes.txt", exitCode: 1 } : runCmd(command, args, cwd, cut);
+      expect(await open(work, { exec })).toHaveLength(1);
+      expect(await readFile(bodyLog, "utf8")).toContain("Branched from HEAD rather than origin/main");
+      expect(await readFile(bodyLog, "utf8")).not.toContain("notes.txt");
+      expect(lines.join("")).toContain("is open. Its branch was cut from HEAD, because git refused origin/main: error: would be overwritten:\n\tnotes.txt.");
+    });
+
+    it.each([
+      ["at /work/app/src/a.ts:3:1", "at [path]:3:1"],
+      ["(file:///work/app/src/a.ts)", "([path])"],
+      [`in ${homedir()}/notes and ${tmpdir()}`, "in [path] and [path]"],
+      ['"/work/app/my notes.txt" is', '"[path]" is'],
+      ["/work/apple, src/work/app/a.ts and /api/items", "/work/apple, src/work/app/a.ts and /api/items"],
+    ])("turns %s into %s", (text, out) => {
+      expect(withoutLocalPaths(text, "/work/app")).toBe(out);
+    });
   });
 
   describe("when told to finish on a signal", () => {

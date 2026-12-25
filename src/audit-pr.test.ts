@@ -16,7 +16,7 @@ import { auditCommand, EXIT_OK, type AuditOpts } from "./cli.js";
 import { loadConfig, stateDirFor } from "./config.js";
 import { auditFixBody, journalPath, journalTitle, newJournal, readJournal, specFileHash, writeJournal, type RunJournal } from "./journal.js";
 import { createLogger } from "./logger.js";
-import { openDraftPrs, PrNotOpened, type CmdExec } from "./pr.js";
+import { openDraftPrs, PrNotOpened, runCmd, type CmdExec } from "./pr.js";
 import { runRemoval } from "./removal.js";
 import { openPrFromJournal } from "./sweep.js";
 import type { RepoConfig, Runner } from "./types.js";
@@ -106,7 +106,7 @@ async function fixedRun(repo: RepoConfig): Promise<RunJournal> {
 describe("auditFixBody", () => {
   it("carries the before and after evidence per case, the removals, the cases left alone and the honest model line", async () => {
     const repo = await checkout();
-    const body = auditFixBody(await fixedRun(repo));
+    const body = auditFixBody(await fixedRun(repo), new Set());
 
     expect(body).toContain("# covergen audit: 1 test rewritten and 1 removed in audit-vitest");
     expect(body).toContain("1 case rewritten, 1 removed, 2 left as they were. The removals give back 1.5 seconds of every full run. 12,345 tokens spent.");
@@ -134,13 +134,13 @@ describe("auditFixBody", () => {
     const repo = await checkout();
     const journal = await fixedRun(repo);
     const piped = { ...journal, rewritten: [{ ...(journal.rewritten?.[0] as NonNullable<RunJournal["rewritten"]>[number]), case: "a | b" }] };
-    expect(auditFixBody(piped)).toContain("| a \\| b |");
+    expect(auditFixBody(piped, new Set())).toContain("| a \\| b |");
   });
 
   it("omits an empty Rewritten section and says no model was involved when only removals stand", async () => {
     const repo = await checkout();
     const journal = { ...(await fixedRun(repo)), rewritten: [], kept: [] };
-    const body = auditFixBody(journal);
+    const body = auditFixBody(journal, new Set());
     expect(body).not.toContain("## Rewritten");
     expect(body).not.toContain("## Not changed");
     expect(body).toContain("No model was involved in it");
@@ -187,6 +187,32 @@ describe("pr --from on an audit journal", () => {
       [[GONE], "covergen audit: 1 test removed in audit-vitest"],
       [[SPEC], "covergen audit: 1 test rewritten in audit-vitest"],
     ]);
+  });
+
+  it("names a case it left alone only when that spec is committed as it is", async () => {
+    const repo = await checkout();
+    const git = async (...args: string[]) => expect(await runCmd("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], repo.cwd)).toMatchObject({ exitCode: 0 });
+    const names = ["committed", "edited", "staged", "untracked", "ignored"];
+    for (const n of ["committed", "edited"]) await writeFile(join(repo.cwd, "src", `${n}.test.ts`), "one\n");
+    await git("init", "-q", "-b", "main");
+    await git("add", "-A");
+    await git("commit", "-q", "--no-verify", "-m", "start");
+    await writeFile(join(repo.cwd, ".git", "info", "exclude"), "ignored.test.ts\n");
+    for (const n of names.slice(1)) await writeFile(join(repo.cwd, "src", `${n}.test.ts`), "two\n");
+    await git("add", "--", "src/staged.test.ts");
+    const journal = await fixedRun(repo);
+    const repair = names.map((n) => ({ spec: `src/${n}.test.ts`, case: `case ${n}`, line: 1, uniqueLines: 1 }));
+    const kept = names.map((n) => ({ spec: `src/${n}.test.ts`, case: `kept ${n}`, line: 1, caught: 1, rechecked: 2, reason: "r" }));
+    const openPr = vi.fn(async (_args: Parameters<typeof openDraftPrs>[0]) => ["u"]);
+    await openPrFromJournal({ config, repo, journal: { ...journal, repair, kept }, log, openPr });
+    const body = openPr.mock.calls[0]?.[0].body ?? "";
+    expect(body).toContain("- src/committed.test.ts:1 case committed: ");
+    expect(body).toContain("- src/committed.test.ts:1 kept committed: ");
+    // Its own spec is changed too, and in the PR.
+    expect(body).toContain("- src/rates.test.ts:32 exports the rate helpers: frozen");
+    expect(body).toContain("8 cases in spec files with uncommitted changes are not named here.");
+    for (const n of names.slice(1)) expect(body).not.toContain(n + ".test.ts");
+    expect(body).toContain("11 left as they were");
   });
 
   it("refuses a spec changed since the run wrote it, and opens nothing", async () => {

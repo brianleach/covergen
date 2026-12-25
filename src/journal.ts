@@ -401,6 +401,16 @@ export function journalTitle(journal: RunJournal): string {
 }
 
 /**
+ * How the run ended, for a PR. The reason covergen gives for its own stop is shown. The
+ * words of an error are not: they can name files that are not covergen's.
+ */
+function ending(journal: RunJournal): string {
+  const { status, reason } = journal;
+  if (!reason) return `${status}.`;
+  return status === "finished" || /^(stopped by )?SIG[A-Z]+$/.test(reason) ? `${status}: ${reason}` : `${status} on an error, which that journal holds.`;
+}
+
+/**
  * The PR body for a run finished by hand. Everything in it is what the run
  * recorded as it went, so no gate is re-run and no model is called to build it.
  */
@@ -409,7 +419,7 @@ export function journalBody(journal: RunJournal): string {
   const out = [
     `# ${journalTitle(journal)}`,
     "",
-    `Opened from the run journal \`${journal.id}\`, a run that ended ${journal.status}${journal.reason ? `: ${journal.reason}` : "."}`,
+    `Opened from the run journal \`${journal.id}\`, a run that ended ${ending(journal)}`,
     "",
     `${n} ${n === 1 ? "test" : "tests"} in the checkout, each accepted by the gate before the run ended, for ` +
       `${journal.tokens.toLocaleString("en-US")} tokens.`,
@@ -444,7 +454,7 @@ export function exploreBody(journal: RunJournal): string {
   const out = [
     `# ${journalTitle(journal)}`,
     "",
-    `End to end specs covergen explore generated for flows no existing spec covered, each kept only after the gate ran it against the target. From the run journal \`${journal.id}\`, a run that ended ${journal.status}${journal.reason ? `: ${journal.reason}` : "."}`,
+    `End to end specs covergen explore generated for flows no existing spec covered, each kept only after the gate ran it against the target. From the run journal \`${journal.id}\`, a run that ended ${ending(journal)}`,
     "",
     `${n} ${n === 1 ? "spec" : "specs"} written, for ${journal.tokens.toLocaleString("en-US")} tokens.`,
     "",
@@ -485,14 +495,19 @@ const firstLine = (text: string): string => text.split("\n")[0] ?? "";
  * The PR body for an audit run, from its journal alone: before and after
  * evidence for every rewrite, the proof for every removal, and every case the
  * run looked at and left as it was. Nothing is re-run and no model is called.
+ * A case left in one of the `uncommitted` specs is counted but not named: that text is
+ * in a person's checkout alone.
  */
-export function auditFixBody(journal: RunJournal): string {
+export function auditFixBody(journal: RunJournal, uncommitted: ReadonlySet<string>): string {
   const rewrites = acceptedRewrites(journal);
   const removals = provenRemovals(journal);
-  const unchanged = (journal.rewritten ?? []).filter((e) => e.status !== "accepted");
-  const kept = journal.kept ?? [];
-  const repair = journal.repair ?? [];
-  const left = unchanged.length + kept.length + repair.length;
+  const asItWas = (journal.rewritten ?? []).filter((e) => e.status !== "accepted");
+  const left = asItWas.length + (journal.kept ?? []).length + (journal.repair ?? []).length;
+  const named = <T extends { spec: string }>(entries: T[]): T[] => entries.filter((e) => !uncommitted.has(e.spec));
+  const unchanged = named(asItWas);
+  const kept = named(journal.kept ?? []);
+  const repair = named(journal.repair ?? []);
+  const unnamed = left - unchanged.length - kept.length - repair.length;
   const savedMs = removals.reduce((sum, e) => sum + e.durationMs, 0);
   const out = [
     `# ${journalTitle(journal)}`,
@@ -502,7 +517,7 @@ export function auditFixBody(journal: RunJournal): string {
     "",
   ];
   if (journal.lead) out.push(journal.lead, "");
-  out.push(`From the run journal \`${journal.id}\`, a run that ended ${journal.status}${journal.reason ? `: ${journal.reason}` : "."}`, "");
+  out.push(`From the run journal \`${journal.id}\`, a run that ended ${ending(journal)}`, "");
 
   if (rewrites.length > 0) {
     out.push(
@@ -568,6 +583,7 @@ export function auditFixBody(journal: RunJournal): string {
       for (const r of repair) out.push(`- ${r.spec}:${r.line} ${r.case}: ${plural(r.uniqueLines, "line")} nothing else covers${r.reason ? `. ${r.reason}` : ""}`);
       out.push("");
     }
+    if (unnamed > 0) out.push(`${plural(unnamed, "case")} in spec files with uncommitted changes ${unnamed === 1 ? "is" : "are"} not named here.`, "");
   }
 
   out.push("## How it was checked", "");

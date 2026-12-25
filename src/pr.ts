@@ -21,14 +21,14 @@
  *    that cannot be cut there is cut from HEAD rather than dropped.
  */
 
-import { rmSync } from "node:fs";
+import { existsSync, realpathSync, rmSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join, normalize, resolve } from "node:path";
 import { holds, putBack, snapshot, Stopped, type AbortWatch, type Guarded } from "./abort.js";
 import { countLines, packSpecFiles, partBody, partTitle, type SpecFile } from "./chunk.js";
 import { gitLine, runOwnGroup, type GitExecResult } from "./git.js";
-import { NotBack, STASH_HINT, reverifyNote, reverifyOnBase, type Reverify, type ReverifyOptions } from "./reverify.js";
+import { keepHint, NotBack, STASH_HINT, reverifyNote, reverifyOnBase, type Outcome, type ReverifyOptions } from "./reverify.js";
 import type { RepoConfig } from "./types.js";
 
 export const BRANCH_PREFIX = "covergen/";
@@ -101,6 +101,16 @@ export async function dirtyPaths(root: string, ignore: string[] = [], exec: CmdE
     .map((line) => line.slice(3).trim())
     .filter((path) => path.length > 0)
     .filter((path) => !ignore.some((prefix) => path === prefix || path.startsWith(`${prefix}/`)));
+}
+
+/** Which of these paths, relative to `cwd`, HEAD does not hold as they are here: edited, staged, untracked or ignored. All of them outside a git checkout. */
+export async function uncommittedOf(cwd: string, paths: string[]): Promise<Set<string>> {
+  if (paths.length === 0) return new Set();
+  const list = async (...command: string[]): Promise<Set<string>> =>
+    new Set((await runCmd("git", ["--literal-pathspecs", ...command, "-z", "--", ...paths], cwd)).stdout.split("\0"));
+  const tracked = await list("ls-files");
+  const changed = await list("diff", "HEAD", "--name-only", "--relative");
+  return new Set(paths.filter((p) => !tracked.has(p) || changed.has(p)));
 }
 
 const pathsOf = (part: SpecFile[] | undefined): string[] => (part ?? []).map((f) => f.path);
@@ -183,23 +193,37 @@ async function reverify(
   opts: ReverifyOptions,
   where: Omit<Parameters<typeof reverifyOnBase>[0], "runSpec">,
   moved: number,
-): Promise<Reverify> {
+): Promise<Outcome> {
   const base = (await where.exec("git", ["rev-parse", where.baseRef], where.root)).stdout.trim();
-  const skip = (skipped: string): Reverify => ({ base, failed: [], skipped });
+  const skip = (skipped: string, published = skipped): Outcome => ({ base, failed: [], skipped, published });
   if (moved > opts.maxCommits) return skip(`the base moved ${moved} commits, over sweep.reverify_max_commits (${opts.maxCommits})`);
   if (opts.pastDeadline()) return skip("the run is past its wall-clock ceiling");
   try {
     return await reverifyOnBase({ ...where, runSpec: opts.runSpec });
   } catch (err) {
     if (err instanceof NotBack) throw err;
-    return skip(`the re-run stopped: ${err instanceof Error ? err.message : String(err)}`);
+    return skip(`the re-run stopped: ${err instanceof Error ? err.message : String(err)}`, "the re-run stopped on an error");
   }
+}
+
+/**
+ * `text` without the absolute paths a test runner prints. They name the person's
+ * machine and files that are not covergen's, so nothing that is published holds one.
+ */
+export function withoutLocalPaths(text: string, root: string): string {
+  const known = [root, homedir(), tmpdir()].filter((p) => p.length > 1);
+  const places = [...new Set([...known, ...known.filter((p) => existsSync(p)).map((p) => realpathSync(p))])].map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const start = `(?:file://)?(?:${places.join("|")})`;
+  return text
+    .replace(new RegExp(`(['"\`])${start}(?:/(?:(?!\\1)[^\\n])*)?\\1`, "g"), "$1[path]$1")
+    .replace(new RegExp(`(?<![\\w.])${start}(?:/[^\\s'"\`)\\]|:,]*|(?![\\w.-]))`, "g"), "[path]");
 }
 
 /** Branch, commit, push and open the draft PR. Returns the PR URL `gh` printed. */
 export async function openDraftPr(args: OpenDraftPrArgs): Promise<string> {
-  const { repo, body } = args;
+  const { repo } = args;
   const files = args.files.map((f) => normalize(f));
+  const body = withoutLocalPaths(args.body, repo.root);
   let title = args.title;
   const exec = args.exec ?? runCmd;
   const { opening } = args;
@@ -352,16 +376,18 @@ export async function openDraftPr(args: OpenDraftPrArgs): Promise<string> {
   /** What to say when the checkout is not back: why, where it is, and how to get back. */
   const stuckNote = async (stuck: unknown): Promise<string> => {
     const on = await ask("rev-parse", "--abbrev-ref", "HEAD");
+    const keep = on === "HEAD" ? await keepHint(exec, root) : ` It is on ${on}`;
     return (
-      ` The checkout could not be put back: ${stuck instanceof Error ? stuck.message : String(stuck)}. ` +
-      `${on === "HEAD" ? "HEAD is detached" : `It is on ${on}`}. To get back, run: git checkout ${startedOn.join(" ")}. ` +
-      STASH_HINT
+      ` The checkout could not be put back: ${stuck instanceof Error ? stuck.message : String(stuck)}.${keep || " HEAD is detached"}. ` +
+      `To get back, run: git checkout ${startedOn.join(" ")}. ${STASH_HINT}`
     );
   };
   /** A person who switched meanwhile is where they want to be, and what is there is not covergen's to move. */
   const movedNote = async (): Promise<string | undefined> => {
     const on = await ask("rev-parse", "--abbrev-ref", "HEAD");
-    return on === branch ? undefined : ` The checkout was switched to ${on} meanwhile and is left as it is.`;
+    if (on === branch) return undefined;
+    const keep = on === "HEAD" ? await keepHint(exec, root) : "";
+    return ` The checkout was switched to ${on === "HEAD" ? (await ask("rev-parse", "HEAD")).slice(0, 12) : on} meanwhile and is left as it is.${keep && `${keep}.`}`;
   };
 
   /** The branch is never deleted: what is on it can be the only copy of something. */
@@ -374,6 +400,8 @@ export async function openDraftPr(args: OpenDraftPrArgs): Promise<string> {
     const extra = await ask("log", "--format=%h (%s)", `${own}..refs/heads/${branch}`);
     return extra ? ` You committed ${extra.split("\n").join(", ")} on the local branch ${branch} meanwhile. That is not in the pull request.` : "";
   };
+  /** What the person at the terminal reads once the pull request is open. */
+  const said: string[] = [];
   /** Commands that bring the committed files back into the checkout. */
   let steps: string[] = [];
   const bringBack = (...first: string[]): void => {
@@ -414,7 +442,7 @@ export async function openDraftPr(args: OpenDraftPrArgs): Promise<string> {
           const options = { ...args.reverify, runSpec: async (spec: string) => (check(), runSpec(spec)) };
           const outcome = await reverify(options, { root, cwd: repo.cwd, files, baseRef: base.ref, exec }, moved);
           args.reverify.results.push(outcome);
-          notes.push(reverifyNote(outcome));
+          notes.push(withoutLocalPaths(reverifyNote(outcome, args.baseSha, base.name), root));
           if (outcome.failed.length > 0) title = `${NEEDS_REBASE}${title}`;
         }
       }
@@ -428,10 +456,11 @@ export async function openDraftPr(args: OpenDraftPrArgs): Promise<string> {
       // Never lose proven work to a checkout. Branching from HEAD keeps the
       // working tree as it is, so the accepted specs reach a PR either way.
       notes.push(
-        `Branched from HEAD rather than ${start}: \`git checkout -b\` refused that commit ` +
-          `(${(cutBranch.stderr || cutBranch.stdout).trim().split("\n").slice(-1)[0] ?? `exit ${cutBranch.exitCode}`}). ` +
+        `Branched from HEAD rather than ${start}: \`git checkout -b\` refused that commit. ` +
           `The tests here each passed the gate. Check what this branch is based on before merging.`,
       );
+      // Git's own words can name a person's files, so they are not in the note.
+      said.push(` Its branch was cut from HEAD, because git refused ${start}: ${(cutBranch.stderr || cutBranch.stdout).trim() || `exit ${cutBranch.exitCode}`}.`);
       from = await ask("rev-parse", "HEAD");
       const here = ["checkout", "-b", branch];
       const res = await exec("git", here, root);
@@ -448,9 +477,9 @@ export async function openDraftPr(args: OpenDraftPrArgs): Promise<string> {
       await must(exec, "git", ["add", ...paths], repo.cwd);
       added = (await look()).index;
       // Named again: a plain commit takes what the person had staged along, and the checkout back then fails.
-      const said = await must(exec, "git", ["commit", "-F", messageFile, ...paths], repo.cwd, cut);
+      const summary = await must(exec, "git", ["commit", "-F", messageFile, ...paths], repo.cwd, cut);
       // From git's own summary, "[branch 1234abc] title". HEAD can be a person's commit by now.
-      const id = /^\[.+? ([0-9a-f]+)\] /m.exec(said)?.[1];
+      const id = /^\[.+? ([0-9a-f]+)\] /m.exec(summary)?.[1];
       own = id && (await ask("rev-parse", "--verify", "--quiet", `${id}^{commit}`));
     } finally {
       left = await look();
@@ -473,7 +502,6 @@ export async function openDraftPr(args: OpenDraftPrArgs): Promise<string> {
     );
     const url = created.trim().split("\n").filter(Boolean).pop() ?? "";
     if (!url.startsWith("http")) throw new Error(`gh pr create printed no PR URL: ${created.trim().slice(0, 200)}`);
-    const said: string[] = [];
     await exec("git", ["checkout", ...startedOn], root);
     if (!(await isOn(head))) {
       // A spec that no longer holds what was committed blocks the way: a person edited it, or a
@@ -536,7 +564,7 @@ export async function updatePrBody(args: UpdatePrBodyArgs): Promise<void> {
   const scratch = await mkdtemp(join(tmpdir(), "covergen-pr-"));
   const bodyFile = join(scratch, "body.md");
   try {
-    await writeFile(bodyFile, args.body, "utf8");
+    await writeFile(bodyFile, withoutLocalPaths(args.body, args.repo.root), "utf8");
     await must(exec, "gh", ["pr", "edit", args.url, "--body-file", bodyFile], args.repo.root, args.cut);
   } finally {
     await rm(scratch, { recursive: true, force: true });

@@ -1217,21 +1217,30 @@ commit either way. There are three outcomes:
 - The re-run is skipped: the base moved by more than `sweep.reverify_max_commits`
   commits, or the run is past its `sweep.max_minutes` ceiling, or a tracked file
   other than the specs is changed or staged in the checkout, or the new base adds a
-  file that is there untracked. The body and the run's output say which, and the PR
-  opens as usual.
+  file where an untracked one is, or the re-run stopped on an error. The PR opens as
+  usual. Its body gives the reason, and says that the tests passed on the swept commit
+  and still have to be run on the current default branch before you merge.
+
+The run's output names the files that were in the way, or the error. The PR does not. Of
+your uncommitted files it names only the source a test was written for, and it holds no
+error text of git's and no full path under the repository, your home folder or the
+temporary folder. It does quote lines your test runner printed about a covergen test. Full
+paths are taken out of those, and a file they name in another way stays.
 
 Your own work in the other files of that checkout stays. Every move is a plain
-checkout, which git refuses when it would lose an edit, and an edit made while a spec runs
-also counts as a reason to skip. When git refuses the way back, or you committed or switched branches during the
-re-run, the checkout stays where it is, no PR opens, and the output prints the commands
-that bring the specs back before the `pr --from` line. Ignored files are the exception git
-itself makes: a checkout can replace one that a commit tracks. The re-run checks for that
-once, before it starts.
+checkout, which git refuses when it would lose an edit, and an edit made while a spec
+runs also counts as a reason to skip. When git refuses the way back, or you committed or
+switched branches during the re-run, the checkout stays where it is, no PR opens, and the
+output prints the commands that bring the specs back before the `pr --from` line. A commit
+you made on no branch is named there too, with the command that keeps it. Ignored files
+are the exception git itself makes: a checkout can replace one with a file or a folder that
+a commit tracks. The re-run checks for that once, before it starts: at each path the new
+base adds, at every folder above it, and inside a folder of that name.
 
 The report carries these per repo: `repos[].baseSha` is the commit the run was
 proved on, `repos[].baseRefresh` is what happened to the checkout before it,
 and `repos[].reverify` is `{ base, failed: [{ spec, line }] }` for the re-run,
-with a `skipped` reason when there was none.
+with a `skipped` reason when there was none, which can name your files.
 
 ### Not generating for a file twice
 

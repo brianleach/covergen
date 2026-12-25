@@ -9,6 +9,7 @@ import { exploreRuleIds } from "./explore-rules.js";
 import { indexSpecs } from "./explore-specs.js";
 import {
   driftedAuditSources,
+  auditFixBody,
   exploreBody,
   journalBody,
   journalFlowMap,
@@ -90,6 +91,20 @@ describe("explore journal fields", () => {
     expect(read.kind).toBeUndefined();
     expect(journalTitle(read)).toBe("covergen: 1 test accepted in r1");
     expect(journalBody(read)).toContain("| `src/a.test.ts` | `src/a.ts` |  | 3 |");
+  });
+
+  it.each(["unit", "explore", "audit"] as const)("shows why covergen stopped in the PR of a run of kind %s, and never the words of an error", (kind) => {
+    const body = (status: RunJournal["status"], reason?: string): string => {
+      const journal: RunJournal = { ...newJournal("r1", "j"), kind, status, ...(reason && { reason }) };
+      return kind === "audit" ? auditFixBody(journal, new Set()) : kind === "explore" ? exploreBody(journal) : journalBody(journal);
+    };
+    expect(body("aborted")).toContain("a run that ended aborted.");
+    expect(body("aborted", "SIGINT")).toContain("a run that ended aborted: SIGINT");
+    expect(body("aborted", "stopped by SIGTERM")).toContain("a run that ended aborted: stopped by SIGTERM");
+    expect(body("finished", "--max-fixes 2 reached")).toContain("a run that ended finished: --max-fixes 2 reached");
+    const failed = body("aborted", "git add failed: notes.txt is in the way");
+    expect(failed).toContain("a run that ended aborted on an error, which that journal holds.");
+    expect(failed).not.toContain("notes.txt");
   });
 
   it("reads a removal journal written before the re-check fields, unchanged, and round-trips the new ones", async () => {
