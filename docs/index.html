@@ -79,7 +79,7 @@ th{font:600 .74rem/1.3 var(--mono);text-transform:uppercase;letter-spacing:.06em
       <a href="https://github.com/brianleach/covergen/blob/main/docs/DECISIONS.md">Decisions</a>
       <a href="https://github.com/brianleach/covergen/blob/main/docs/SUPPORT.md">Support matrix</a>
     </nav>
-    <p class="status">MIT licensed. Public since Sep 14, 2026. This page describes main as of Dec 9, 2026.</p>
+    <p class="status">MIT licensed. Public since Sep 14, 2026. This page describes covergen 0.2.0, as of Dec 25, 2026.</p>
   </div>
   <figure class="ledger">
     <h2>ONE RUN, FIVE CANDIDATES, SIX CHECKS</h2>
@@ -138,7 +138,6 @@ th{font:600 .74rem/1.3 var(--mono);text-transform:uppercase;letter-spacing:.06em
 .mode dl{margin:0}
 .mode dt{font:600 .7rem/1.3 var(--mono);text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin-top:10px}
 .mode dd{margin:2px 0 10px;font-size:.93rem;line-height:1.5}
-.tag{font:600 .66rem/1 var(--mono);text-transform:uppercase;letter-spacing:.05em;background:var(--accent);color:var(--on-accent);padding:3px 5px;border-radius:2px;vertical-align:middle;white-space:nowrap}
 </style>
 <section>
   <h2>One gate, three directions</h2>
@@ -155,7 +154,7 @@ th{font:600 .74rem/1.3 var(--mono);text-transform:uppercase;letter-spacing:.06em
       </dl>
     </article>
     <article class="mode">
-      <h3>Audit <span class="tag">main</span></h3>
+      <h3>Audit</h3>
       <pre>covergen audit --repo api</pre>
       <dl>
         <dt>Points at</dt><dd>Every test case already in the suite. No model is called.</dd>
@@ -165,7 +164,7 @@ th{font:600 .74rem/1.3 var(--mono);text-transform:uppercase;letter-spacing:.06em
       </dl>
     </article>
     <article class="mode">
-      <h3>Explore <span class="tag">main</span></h3>
+      <h3>Explore</h3>
       <pre>covergen explore --repo web</pre>
       <dl>
         <dt>Points at</dt><dd>User flows on a live site that no Playwright spec covers.</dd>
@@ -267,7 +266,7 @@ th{font:600 .74rem/1.3 var(--mono);text-transform:uppercase;letter-spacing:.06em
     <tbody>
       <tr><td><code>claude-code</code></td><td><code>claude -p</code> on the machine's own Claude Code login</td><td>Claude subscription. Tokens reported, no dollar figure</td><td>The default. One candidate in flight at a time, with a per-sweep token guard</td></tr>
       <tr><td><code>api</code></td><td>The Anthropic Messages API</td><td>Per token, on your key</td><td>The backup. A preflight failure never switches billing for you</td></tr>
-      <tr><td><code>openai-compatible</code> <span class="tag">main</span></td><td>A local chat endpoint, built against Ollama's</td><td>$0.00</td><td>Same prompt as the Claude backends. No prompt cache</td></tr>
+      <tr><td><code>openai-compatible</code></td><td>A local chat endpoint, built against Ollama's</td><td>$0.00</td><td>Same prompt as the Claude backends. No prompt cache</td></tr>
     </tbody>
   </table>
   </div>
@@ -285,7 +284,7 @@ th{font:600 .74rem/1.3 var(--mono);text-transform:uppercase;letter-spacing:.06em
       <tr><td><code>vitest</code></td><td>TypeScript, ESM</td><td>works</td><td>Monorepos supported. Component targets need a DOM environment installed</td></tr>
       <tr><td><code>jest</code></td><td>JavaScript, CommonJS</td><td>works</td><td>Proven on plain CommonJS. A repo with a transform pipeline is untried</td></tr>
       <tr><td><code>bun</code></td><td>TypeScript, ESM</td><td>works</td><td>No whole-project baseline: a source file no test loads is missing from the map, not reported at zero</td></tr>
-      <tr><td><code>node-test</code> <span class="tag">main</span></td><td>TypeScript on node:test via tsx</td><td>works</td><td>Needs Node 22. Percentages count code lines only: comments, blank lines, imports and types are left out</td></tr>
+      <tr><td><code>node-test</code></td><td>TypeScript on node:test via tsx</td><td>works</td><td>Needs Node 22. Percentages count code lines only: comments, blank lines, imports and types are left out</td></tr>
       <tr><td><code>pytest</code></td><td>Python</td><td>works</td><td>Coverage cannot be narrowed to one file, so a gate run measures the whole package</td></tr>
       <tr><td><code>go</code></td><td>Go</td><td>works</td><td>Statement coverage projected onto lines. Tests are selected by package. The gate runs under <code>-race</code></td></tr>
       <tr><td><code>cargo</code></td><td>Rust</td><td>works</td><td>Tests are selected by crate, and <code>#[cfg(test)]</code> lines are stripped from the lcov to keep the gate honest</td></tr>
@@ -318,9 +317,9 @@ th{font:600 .74rem/1.3 var(--mono);text-transform:uppercase;letter-spacing:.06em
 
 <section>
   <h2>Install</h2>
-  <pre>npm i -g covergen          # 0.1.0, published Sep 14, 2026. Node 22 or newer
+  <pre>npm i -g covergen          # Node 22 or newer. Audit, explore and compare need 0.2.0
 covergen preflight --repo &lt;name&gt;</pre>
-  <p>The npm release carries the unit gate, <code>run</code>, <code>sweep</code>, draft PRs and seven runners. Everything tagged <span class="tag">main</span> on this page landed after it and runs from a checkout for now:</p>
+  <p>Everything on this page is part of covergen 0.2.0. To try it on its own source, or to run the demos, work from a checkout:</p>
   <pre>git clone https://github.com/brianleach/covergen &amp;&amp; cd covergen
 npm install
 npm run dev -- preflight --repo covergen --config covergen.covergen.example.yaml

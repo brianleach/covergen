@@ -76,3 +76,35 @@ hand at any time with `npm run leak-check`.
   bodies. Use a colon, a comma or a second sentence.
 - Never commit `.env`, `covergen.yaml`, or anything containing a key. Both are
   gitignored; keep it that way. Name environment variables, never their values.
+
+## Releasing
+
+A maintainer cuts a release when `main` has something users of the npm package
+would want: a new command, runner or flag, or a fix to what the gate accepts. As a
+rule of thumb, do it within two weeks of such a change, and right away for a wrong
+verdict or a file left changed in someone's checkout.
+
+On a branch:
+
+1. Add an entry to `CHANGELOG.md`, grouped by what a user can now do. Read the diffs
+   of `src/cli.ts`, `src/config.ts` and `src/types.ts` since the last release, and
+   list every changed flag, config key, default, exit code and output format under
+   "Breaking or changed".
+2. Run `npm version X.Y.Z --no-git-tag-version`. Before 1.0, a new feature or a
+   breaking change raises the middle number and a fix raises the last one.
+3. Update `docs/index.html`: the version, the "as of" date and the install notes.
+4. Run the gates above, build last, then `npm pack`. Read the file list, install the
+   tarball in an empty folder outside the repository, and run `covergen --version`, a
+   `preflight` and a `baseline` there.
+5. Run the leak check over the files, the commit messages and the pull request text:
+   `LEAK_BASE=origin/main LEAK_TEXT="$(cat pr.md)" npm run leak-check`. It has to
+   end with `leak-check: clean`. A line that says it is skipping is not a pass.
+6. Open the pull request.
+
+After it is merged:
+
+1. Check out the merged commit on `main`, confirm CI is green, and repeat the tarball
+   check.
+2. Run `npm publish` from that commit.
+3. Tag the same commit `vX.Y.Z`, push the tag, and create a GitHub release with the
+   changelog entry as its text.
