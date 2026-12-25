@@ -1,9 +1,9 @@
 /**
  * Real signals, sent to the real command on a throwaway repo: whenever the
  * command had a bug planted, the files are afterwards what they were, byte for
- * byte and with the same mode. The source is Latin-1 with CRLF line ends, so a
- * file put back from decoded text, or half written, shows. A local server
- * replays the model's answers.
+ * byte and with the same mode. Both files are Latin-1 with CRLF line ends, so one
+ * put back from decoded text, with its line ends changed or half written, shows. A
+ * local server replays the model's answers.
  */
 
 import { execFileSync, spawn } from "node:child_process";
@@ -164,6 +164,7 @@ const PATTERNS: [string, Signals][] = [
 const COMMANDS: [args: string[], journals: string[], afterModelCall: boolean][] = [
   [["run", "--repo", "app", "--file", "src/price.ts"], ["aborted"], true],
   [["sweep", "--all"], ["aborted"], true],
+  [["sweep", "--repo", "app"], ["aborted"], true],
   [["compare", "--repo", "app", "--file", "src/price.ts", "--generators", "openai-compatible,openai-compatible"], [], true],
   [["audit", "--repo", "app"], [], false],
   [["audit", "--repo", "app", "--pr"], [], false],

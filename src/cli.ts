@@ -465,7 +465,7 @@ export function buildProgram(): Command {
       }
 
       const repo = findRepo(config, opts.repo as string);
-      // One watch for both: ordering the targets runs the whole suite too.
+      // One watch for both, or a signal that lands as the ordering ends is lost.
       const { targets, summary } = await watched(undefined, async (abort) => {
         const targets = await sweepTargets({ ...common, config, repo, log, abort });
         if (targets.length === 0) return { targets, summary: undefined };
@@ -672,30 +672,27 @@ export function buildProgram(): Command {
       if (seed !== undefined && !Number.isInteger(seed)) throw new Error(`--seed must be an integer, got ${opts.seed}`);
       const runConfig = { ...config, openai_compatible: { ...config.openai_compatible, seed } };
       const stateDir = stateDirFor(config, repo);
-      const rows = await watched(undefined, (abort) =>
-        runComparison({
-          generators: generators as GeneratorBackend[],
-          treeState: () => gitTreeState(repo.root, relative(repo.root, stateDir) || "."),
-          runOne: async (backend, wrapGenerator) => {
-            const summary = await runPipeline({
-              config: runConfig,
-              repo,
-              targets: opts.file,
-              dryRun: true,
-              fast: opts.fast,
-              log,
-              apiKey,
-              backend,
-              wrapGenerator,
-              saveState: false,
-              abort,
-            });
-            // Half a run compares with nothing, so a signal ends the command with no report.
-            abort.check();
-            return summary;
-          },
-        }),
-      );
+      const rows = await runComparison({
+        generators: generators as GeneratorBackend[],
+        treeState: () => gitTreeState(repo.root, relative(repo.root, stateDir) || "."),
+        runOne: async (backend, wrapGenerator) => {
+          const summary = await runPipeline({
+            config: runConfig,
+            repo,
+            targets: opts.file,
+            dryRun: true,
+            fast: opts.fast,
+            log,
+            apiKey,
+            backend,
+            wrapGenerator,
+            saveState: false,
+          });
+          // Half a run compares with nothing, so a signal ends the command with no report.
+          if (summary.aborted) throw new Stopped(summary.aborted);
+          return summary;
+        },
+      });
       const report = compareReport({ repo: repo.name, targets: opts.file, seed }, rows);
       const out = resolve(opts.out ?? join(stateDir, "compare.md"));
       await mkdir(dirname(out), { recursive: true });

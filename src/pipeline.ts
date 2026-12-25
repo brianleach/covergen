@@ -808,7 +808,7 @@ async function runTargets(args: PipelineArgs, watch: AbortWatch): Promise<RunSum
             try {
               return await generator.generate(blocks, segment, specPath, asWholeFile);
             } catch (err) {
-              if (!(err instanceof Stopped)) log.warn({ target, segment: segment.startLine, err: String(err) }, "generation failed");
+              log.warn({ target, segment: segment.startLine, err: String(err) }, "generation failed");
               return undefined;
             }
           },
@@ -996,7 +996,6 @@ async function runTargets(args: PipelineArgs, watch: AbortWatch): Promise<RunSum
     // What is left is proving they still pass together, which an aborted run skips:
     // the specs are staying on disk either way and the process is on its way out.
     try {
-      watch.check();
       await verifyAcceptedOutput(
         repo,
         runner,

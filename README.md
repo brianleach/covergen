@@ -1256,12 +1256,12 @@ After one signal:
   removal it had not finished proving is put back.
 
 The process exits `130` once the work in hand is done, which can take a while. Plain
-`audit`, with `--deep` or `--pr` too, writes no report and exits `130` on SIGINT, `143`
-on SIGTERM and `129` on SIGHUP.
+`audit`, with `--deep` or `--pr` too, writes no report unless the audit was already
+done, and exits `130` on SIGINT, `143` on SIGTERM and `129` on SIGHUP.
 
 A second signal ends the process at once. It leaves no planted bug and no unproven test
-either, but the journal can still say `running` and a test runner that was started can
-go on for a while by itself.
+either, but the journal can be missing or still say `running`, and a test runner that
+was started can go on for a while by itself.
 
 A hard kill (`kill -9`, the out-of-memory killer, a power cut) cannot be caught, so any
 command that plants bugs can leave one behind. To recover, look at `git status` and

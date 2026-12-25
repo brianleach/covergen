@@ -1,5 +1,5 @@
 import { chmodSync, existsSync, statSync } from "node:fs";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -193,6 +193,16 @@ describe("plant", () => {
     await writeFile(path, "someone's edit\n");
     bug.undo();
     expect(await readFile(path, "utf8")).toBe("someone's edit\n");
+  });
+
+  it("does not go on guarding a file it could not write", async () => {
+    const { path, host, watch } = await planted();
+    const spec = join(path, "..", "specs", "foo_spec.rb");
+    expect(() => plant(watch, snapshot(spec), "candidate\n")).toThrow(/ENOENT/);
+    await mkdir(join(path, "..", "specs"));
+    await writeFile(spec, "someone's file\n");
+    host.raise("SIGINT");
+    expect(await readFile(spec, "utf8")).toBe("someone's file\n");
   });
 
   it("stops guarding a file once its change is undone or kept", async () => {

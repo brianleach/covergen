@@ -229,6 +229,21 @@ describe("runRemoval", () => {
     expect(await readFile(join(repo.cwd, SPEC), "utf8")).toBe(before);
   });
 
+  it("puts the cut back when the runner itself fails after it", async () => {
+    const repo = await checkout();
+    const before = await readFile(join(repo.cwd, SPEC));
+    const { runner } = scripted(repo.cwd, { suite: [ALL] });
+    const broken: Runner = {
+      ...runner,
+      run: async (r, opts) => {
+        if (!(await readFile(join(repo.cwd, SPEC))).equals(before)) throw new Error("the runner fell over");
+        return runner.run(r, opts);
+      },
+    };
+    await expect(runRemoval({ config, repo, log, report: report(), minSavingsMs: 0, runner: broken, exec: noExec, openPr: refuse })).rejects.toThrow("the runner fell over");
+    expect(await readFile(join(repo.cwd, SPEC))).toEqual(before);
+  });
+
   describe("on a signal", () => {
     /** The signal lands once `when` is true of a run, before that run's result comes back. */
     async function signalled(when: (opts: RunOptions, spec: string) => boolean, suite: Script["suite"] = [ALL, ALL], late = false) {

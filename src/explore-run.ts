@@ -17,8 +17,8 @@
  * scrubbed before it is recorded.
  */
 
-import { existsSync } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
+import { existsSync, writeFileSync } from "node:fs";
+import { mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { stoppableGenerators, Stopped, watchForAbort, type AbortWatch } from "./abort.js";
 import { stateDirFor, type Config } from "./config.js";
@@ -272,7 +272,7 @@ export async function runExplore(args: ExploreRunArgs): Promise<ExploreSummary> 
     await mkdir(dirname(abs), { recursive: true });
     try {
       // wx: a file that appeared at this path since the gate ran is never overwritten.
-      await writeFile(abs, candidate.code, { encoding: "utf8", flag: "wx" });
+      writeFileSync(abs, candidate.code, { flag: "wx" });
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "EEXIST") return { route: flow.route, status: SPEC_EXISTS };
       throw err;

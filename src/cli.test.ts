@@ -137,6 +137,9 @@ describe("isEntryPoint", () => {
       expect(runPipeline).toHaveBeenCalledWith(
         expect.objectContaining({ repo, targets: ["a.ts", "b.ts"], dryRun: true, fast: false, apiKey: "sk-from-dotenv" }),
       );
+      const { abort } = sweepTargets.mock.lastCall?.[0] as { abort: unknown };
+      expect(abort).toBeDefined();
+      expect(runPipeline.mock.lastCall?.[0].abort).toBe(abort);
       expect(writeReport).toHaveBeenLastCalledWith(
         "one.json",
         expect.objectContaining({
