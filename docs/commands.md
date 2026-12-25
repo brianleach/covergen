@@ -8,6 +8,7 @@ Global options, valid before any subcommand:
 |---|---|
 | `--config <path>` | Path to covergen.yaml. Default `./covergen.yaml` |
 | `--log-level <level>` | `trace`, `debug`, `info`, `warn`, `error`, `fatal` or `silent` |
+| `--version` | Print the installed covergen version |
 
 ```
 covergen run       --repo <name> --file <rel...> [--dry-run] [--fast] [--refresh-baseline]

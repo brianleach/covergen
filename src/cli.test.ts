@@ -1,9 +1,19 @@
 import { describe, expect, test } from "vitest";
-import { mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { isEntryPoint } from "./cli.js";
+import { buildProgram, isEntryPoint } from "./cli.js";
+
+test("--version prints the package.json version", () => {
+  const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
+  let out = "";
+  const program = buildProgram()
+    .exitOverride()
+    .configureOutput({ writeOut: (text) => (out += text) });
+  expect(() => program.parse(["node", "covergen", "--version"])).toThrow(pkg.version);
+  expect(out).toBe(`${pkg.version}\n`);
+});
 
 describe("isEntryPoint", () => {
   test("matches the module's own path", () => {
