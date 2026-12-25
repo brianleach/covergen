@@ -640,6 +640,24 @@ describe("a PR that does not open", () => {
     });
   }
 
+  for (const step of ["git fetch", "git commit", "gh pr create"]) {
+    it(`ends a ${step} that hangs on a second signal, and puts everything back`, async () => {
+      const { work, look } = await checkout();
+      const before = await look();
+      const { abort, stop } = person();
+      const started = Date.now();
+      const exec: CmdExec = (command, args, cwd, cut) => {
+        if (![command, ...args].join(" ").startsWith(step)) return runCmd(command, args, cwd, cut);
+        stop();
+        setTimeout(stop, 100);
+        return runCmd("sleep", ["5"], cwd, cut);
+      };
+      await expect(open(work, { abort, baseSha: before.head.trim(), exec })).rejects.toBeInstanceOf(PrNotOpened);
+      expect(Date.now() - started).toBeLessThan(4_000);
+      expect(await look()).toEqual(before);
+    });
+  }
+
   it("ends a push that hangs on a second signal, and says the branch may be there", async () => {
     const { work, look, branches } = await checkout();
     const before = await look();

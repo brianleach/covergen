@@ -237,6 +237,7 @@ case "$name $*" in
       kill -INT "$STOP_WHO$PPID"
       sleep 30
     fi
+    if [ -n "$STOP_FAIL" ]; then exit 7; fi
   fi ;;
 esac
 if [ "$name" = git ]; then exec "$REAL_GIT" "$@"; fi
@@ -251,7 +252,7 @@ const OPENERS = {
   "sweep --pr": { args: ["sweep", "--repo", "app", "--pr"], cases: [] },
 } as const;
 
-async function openingStopped(command: keyof typeof OPENERS, step: Step, who: "covergen alone" | "its whole group", again = false) {
+async function openingStopped(command: keyof typeof OPENERS, step: Step, who: "covergen alone" | "its whole group", then: "" | "again" | "fail" = "") {
   const { args, cases } = OPENERS[command];
   const w = await workspace([...cases]);
   const git = (...a: string[]): string => w.git(...a).toString().trim();
@@ -277,7 +278,7 @@ async function openingStopped(command: keyof typeof OPENERS, step: Step, who: "c
     return seen;
   };
   try {
-    const seen = await run(args, { STOP_AT: STEPS[step], STOP_WHO: who === "covergen alone" ? "" : "-", STOP_AGAIN: again ? "1" : "" });
+    const seen = await run(args, { STOP_AT: STEPS[step], STOP_WHO: who === "covergen alone" ? "" : "-", STOP_AGAIN: then === "again" ? "1" : "", STOP_FAIL: then === "fail" ? "1" : "" });
     if (!existsSync(join(w.root, "fired"))) throw new Error(`the command never got to ${step}:\n${seen.output}`);
     const left = {
       end: seen.end,
@@ -320,8 +321,15 @@ describe.concurrent("a signal while a pull request is opened", () => {
     }
   }
 
+  for (const command of Object.keys(OPENERS) as (keyof typeof OPENERS)[]) {
+    it.each(["push", "gh"] as const)(`${command}: exits by the signal when %s fails after it, with everything put back`, { timeout: 180_000 }, async (step) => {
+      const left = await openingStopped(command, step, "its whole group", "fail");
+      expect(left).toMatchObject({ ...(step === "push" ? NOT_PUSHED : { ...PUSHED, output: expect.stringMatching(/is pushed, but gh reported no pull request for it/) as string }), end: { code: 130 }, finished: FINISHED });
+    });
+  }
+
   it.each(["pr --from", "sweep --pr"] as const)("%s: a second signal ends a push that hangs, and the checkout still goes back", { timeout: 180_000 }, async (command) => {
-    const left = await openingStopped(command, "push", "its whole group", true);
+    const left = await openingStopped(command, "push", "its whole group", "again");
     expect(left).toMatchObject({ end: { code: 130 }, on: "main", status: CHANGED, branches: 0, pushed: 0, opened: 0, finished: FINISHED });
     expect(left.output).toMatch(/The push was cut short, so branch covergen\/\S+ may be on the remote, and no pull request was opened\./);
   });

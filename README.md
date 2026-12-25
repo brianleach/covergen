@@ -1268,12 +1268,14 @@ Ctrl-C in the terminal does not cut them halfway. The step in hand is finished, 
 second signal ends it if it is a fetch, a commit, a push or `gh`. When no pull request
 opened, after a signal or a failure, the checkout is back on the branch it was on with the
 same index and files, the new branch is gone unless it was pushed, and one line says what
-exists. Because of the process group, git and `gh` cannot ask for a password in the
-terminal: log in first.
+exists.
+
+Every git and `gh` command covergen starts runs that way, the fetch before a sweep too, so
+they cannot ask for a password in the terminal: log in first.
 
 At any other time a second signal ends the process at once. It leaves no planted bug and
 no unproven test either, but the journal can be missing or still say `running`, and a
-test runner that was started can go on for a while by itself.
+test runner or a git command that was started can go on for a while by itself.
 
 A hard kill (`kill -9`, the out-of-memory killer, a power cut) cannot be caught, so any
 command that plants bugs can leave one behind. To recover, look at `git status` and
