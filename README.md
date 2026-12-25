@@ -68,8 +68,8 @@ default. An Anthropic API key or a local model works too: see
 
 ## Quick start
 
-From the repo you want covered, get the example config and point its entries at
-your checkouts:
+Get the example config and point its entries at your checkouts. Each `root` is a
+path relative to the config file:
 
 ```bash
 curl -o covergen.yaml https://raw.githubusercontent.com/brianleach/covergen/main/covergen.example.yaml
