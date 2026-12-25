@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { watchForAbort } from "./abort.js";
 import { assertBranch, branchName, defaultBranch, dirtyPaths, openDraftPr, openDraftPrs, PrNotOpened, runCmd, type CmdExec } from "./pr.js";
-import { reverifyOnBase, type Reverify } from "./reverify.js";
+import { NotBack, reverifyOnBase, type Reverify } from "./reverify.js";
 import type { RepoConfig, RunResult } from "./types.js";
 
 const originalPath = process.env.PATH;
@@ -519,6 +519,178 @@ describe("openDraftPr re-verifying on a moved base", () => {
     await expectSwept(work, proved);
   });
 
+  describe("while a person works in the checkout", () => {
+    /** notes.txt is tracked, `theirs` is what the moved base makes of it, if anything. The spec is what the run accepted. */
+    async function atWork(theirs?: string, onBase = "src/theirs.ts") {
+      const { tmp, work } = await fixture();
+      await writeFile(join(work, "notes.txt"), `${LINES.join("\n")}\n`);
+      await git(work, "add", "--", "notes.txt");
+      await git(work, "commit", "-q", "-m", "notes");
+      await git(work, "push", "-q", "origin", "main");
+      const proved = (await git(work, "rev-parse", "HEAD")).trim();
+      const other = join(tmp, "other");
+      await git(tmp, "clone", "-q", join(tmp, "remote.git"), other);
+      await writeFile(join(other, onBase), "// someone else\n");
+      if (theirs) await writeFile(join(other, "notes.txt"), theirs);
+      await git(other, "add", "-A");
+      await git(other, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "theirs");
+      await git(other, "push", "-q", "origin", "main");
+      await writeFile(join(work, "src", "a.test.ts"), "// generated\n");
+      return { tmp, work, proved };
+    }
+    const LINES = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+    const MINE = `${[...LINES, "mine"].join("\n")}\n`;
+    const edits: Record<string, [string, (work: string) => Promise<unknown>]> = {
+      edited: [" M notes.txt\n", (work) => writeFile(join(work, "notes.txt"), MINE)],
+      staged: ["M  notes.txt\n", async (work) => (await writeFile(join(work, "notes.txt"), MINE), git(work, "add", "--", "notes.txt"))],
+      "staged and edited again": ["MM notes.txt\n", async (work) => (await writeFile(join(work, "notes.txt"), "first\n"), await git(work, "add", "--", "notes.txt"), writeFile(join(work, "notes.txt"), MINE))],
+    };
+    const SKIPPED = "the specs were not re-run there, because notes.txt is changed or staged in the checkout";
+
+    /** Opens the PR with `act` done right before the first git command that holds `step`, or while a spec runs. */
+    async function meanwhile(work: string, step: string, act: () => Promise<unknown>, files = ["src/a.test.ts"]) {
+      const gh = watcher();
+      const results: Reverify[] = [];
+      let done = false;
+      const once = async (hit: boolean): Promise<void> => {
+        if (!hit || done) return;
+        done = true;
+        await act();
+      };
+      const runSpec = vi.fn(async () => (await once(step === "a spec"), passed));
+      const ran: string[] = [];
+      const exec: CmdExec = async (command, args, cwd) => (ran.push(args.join(" ")), await once(args.join(" ").includes(step)), gh.exec(command, args, cwd));
+      const opened = await openDraftPr({
+        repo: repoAt(work),
+        files,
+        title: "t",
+        body: "# body\n",
+        now: new Date(2026, 8, 9),
+        suffix: "rv",
+        baseSha: (await git(work, "rev-parse", "HEAD")).trim(),
+        exec,
+        reverify: { runSpec, maxCommits: 200, pastDeadline: () => false, results },
+      }).catch((e: unknown) => e as PrNotOpened);
+      expect(done).toBe(true);
+      return { opened, seen: gh.seen, results, runSpec, ran };
+    }
+
+    for (const [how, [status, edit]] of Object.entries(edits)) {
+      it.each([
+        ["before the re-run", "fetch"],
+        ["once the first check has passed", "commit -q --no-verify -m covergen: accepted specs"],
+        ["right before the rebase", "rebase -q"],
+        ["while a spec runs", "a spec"],
+      ])(`keeps a file ${how} %s, and says the specs were not re-run`, async (_when, step) => {
+        const { work, proved } = await atWork();
+        // A stash would take the edit out of the checkout for a while.
+        await git(work, "config", "rebase.autoStash", "true");
+        const { opened, seen, results, ran } = await meanwhile(work, step, () => edit(work));
+        expect(opened).toBe("https://github.com/example/repo/pull/7");
+        expect(await readFile(join(work, "notes.txt"), "utf8")).toBe(MINE);
+        expect(await git(work, "status", "--porcelain")).toBe(status);
+        expect(results).toMatchObject([{ failed: [], skipped: SKIPPED }]);
+        expect(seen.body).toContain(`Not re-verified on the moved base: ${SKIPPED}.`);
+        expect(seen.title).toBe("t");
+        if (step === "fetch") expect(ran.filter((line) => line.includes("--detach"))).toEqual([]);
+        expect(await git(work, "stash", "list")).toBe("");
+        await expectSwept(work, proved);
+      });
+    }
+
+    it("keeps an edit made while a spec conflicts with the new base", async () => {
+      const { work, proved } = await atWork(undefined, "src/a.test.ts");
+      const { opened } = await meanwhile(work, "rebase --quit", () => edits.edited?.[1](work) as Promise<unknown>);
+      expect(opened).toBe("https://github.com/example/repo/pull/7");
+      expect(await readFile(join(work, "notes.txt"), "utf8")).toBe(MINE);
+      await expectSwept(work, proved);
+    });
+
+    it("stays on the new base when going back would lose the edit, and prints commands that work", async () => {
+      const { work, proved } = await atWork(`${["theirs", ...LINES].join("\n")}\n`);
+      const mine = `${["theirs", ...LINES, "mine"].join("\n")}\n`;
+      const { opened } = await meanwhile(work, "a spec", () => writeFile(join(work, "notes.txt"), mine));
+      const err = opened as PrNotOpened;
+      expect(err.message).toMatch(/could not go back after the tests were re-run on the new base: .*notes\.txt.* git stash pop --index after it\. HEAD is detached at \w{12}\. Nothing was pushed/s);
+      expect(await readFile(join(work, "notes.txt"), "utf8")).toBe(mine);
+      const [back, tests] = err.steps as [string, string];
+      expect((await runCmd("sh", ["-c", back], work)).stderr).toContain("would be overwritten");
+      await git(work, "stash");
+      for (const line of [back, "git stash pop --index", tests]) expect(await runCmd("sh", ["-c", line], work)).toMatchObject({ exitCode: 0 });
+      expect(await readFile(join(work, "notes.txt"), "utf8")).toBe(MINE);
+      expect(await readFile(join(work, "src", "a.test.ts"), "utf8")).toBe("// generated\n");
+      expect(await git(work, "status", "--porcelain")).toBe(" M notes.txt\n?? src/a.test.ts\n");
+      await expectSwept(work, proved);
+    });
+
+    it("leaves a commit the person made during the re-run where it is, and names it", async () => {
+      const { work } = await atWork();
+      const { opened } = await meanwhile(work, "a spec", async () => {
+        await writeFile(join(work, "notes.txt"), MINE);
+        await git(work, "commit", "-q", "-m", "mine", "--", "notes.txt");
+      });
+      const err = opened as PrNotOpened;
+      const at = (await git(work, "rev-parse", "HEAD")).trim();
+      expect(await git(work, "log", "-1", "--format=%s")).toBe("mine\n");
+      expect(err.message).toContain(`keep what you committed with: git branch <name> ${at.slice(0, 12)}. Nothing was pushed`);
+      for (const line of err.steps) expect(await runCmd("sh", ["-c", line], work)).toMatchObject({ exitCode: 0 });
+      expect(await git(work, "status", "--porcelain")).toBe("?? src/a.test.ts\n");
+    });
+
+    it("leaves a branch the person switched to during the re-run", async () => {
+      const { work } = await atWork();
+      const { opened } = await meanwhile(work, "a spec", () => git(work, "checkout", "-q", "-b", "mine"));
+      expect((opened as PrNotOpened).message).toMatch(/you moved the checkout to \w{12} while the tests were re-run on the new base, so it was left there\. Nothing/);
+      expect(await git(work, "rev-parse", "--abbrev-ref", "HEAD")).toBe("mine\n");
+      expect((opened as PrNotOpened).steps).toEqual([expect.stringContaining(" restore ")]);
+    });
+
+    it("does not re-run when the new base brings a file that is here untracked and ignored", async () => {
+      const { work } = await atWork(undefined, "local.env");
+      await writeFile(join(work, ".git", "info", "exclude"), "local.env\n");
+      await writeFile(join(work, "local.env"), "mine\n");
+      const { results, runSpec } = await meanwhile(work, "fetch", async () => undefined);
+      expect(runSpec).not.toHaveBeenCalled();
+      expect(results[0]?.skipped).toBe("the specs were not re-run there, because the new base adds local.env, which is in the checkout untracked");
+      expect(await readFile(join(work, "local.env"), "utf8")).toBe("mine\n");
+    });
+
+    it("moves no branch of the person's when the default branch was rewritten", async () => {
+      const { tmp, work, proved } = await atWork();
+      await git(join(tmp, "other"), "reset", "-q", "--hard", "HEAD~2");
+      await writeFile(join(tmp, "other", "src", "theirs.ts"), "// rewritten\n");
+      await git(join(tmp, "other"), "add", "-A");
+      await git(join(tmp, "other"), "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "rewritten");
+      await git(join(tmp, "other"), "push", "-q", "-f", "origin", "main");
+      await git(work, "config", "rebase.updateRefs", "true");
+      const { results } = await meanwhile(work, "fetch", async () => undefined);
+      expect(results[0]?.skipped).toBeUndefined();
+      await expectSwept(work, proved);
+    });
+
+    it("runs none of the person's checkout hooks", async () => {
+      const { tmp, work, proved } = await atWork();
+      await git(work, "config", "core.hooksPath", join(work, ".git", "hooks"));
+      await mkdir(join(work, ".git", "hooks"), { recursive: true });
+      await writeFile(join(work, ".git", "hooks", "post-checkout"), `#!/bin/sh\necho x >> ${join(tmp, "hooked")}\nexit 1\n`, { mode: 0o755 });
+      const run = { root: work, cwd: work, files: ["src/a.test.ts"], baseRef: "origin/main", exec: runCmd, runSpec: async () => passed };
+      await git(work, "fetch", "-q", "origin");
+      expect(await reverifyOnBase(run)).toMatchObject({ failed: [] });
+      expect(existsSync(join(tmp, "hooked"))).toBe(false);
+      await expectSwept(work, proved);
+    });
+
+    it("goes back to the commit of a checkout that was on no branch", async () => {
+      const { work, proved } = await atWork(`${["theirs", ...LINES].join("\n")}\n`);
+      await git(work, "fetch", "-q", "origin");
+      await git(work, "checkout", "-q", "--detach");
+      const mine = async () => (await writeFile(join(work, "notes.txt"), "mine\n"), passed);
+      const err = await reverifyOnBase({ root: work, cwd: work, files: ["src/a.test.ts"], baseRef: "origin/main", exec: runCmd, runSpec: mine }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NotBack);
+      expect((err as NotBack).steps[0]).toContain(`checkout --detach ${proved}`);
+    });
+  });
+
   it("ends on the swept commit with the specs in the working tree when the re-run throws", async () => {
     const { tmp, work } = await fixture();
     const proved = (await git(work, "rev-parse", "HEAD")).trim();
@@ -750,7 +922,7 @@ describe("a PR that does not open", () => {
       if (end === "one signal") stop();
       await writeFile(go, "");
       const result = await opening;
-      return { ...c, said: result instanceof Error ? result.message : lines.join(""), index: await git(c.work, "ls-files", "-s") };
+      return { ...c, said: result instanceof Error ? result.message : lines.join(""), steps: (result as unknown as PrNotOpened).steps, index: await git(c.work, "ls-files", "-s") };
     }
     const edited = (work: string) => writeFile(join(work, "src", "a.test.ts"), "// mine\n");
     const staged = async (work: string) => {
@@ -784,12 +956,15 @@ describe("a PR that does not open", () => {
     }
 
     it("push failed: keeps the branch and stays put when the person switched to another", async () => {
-      const { work, said } = await meanwhile(async (w) => void (await git(w, "checkout", "-q", "main")), "push failed");
+      const { work, said, steps } = await meanwhile(async (w) => void (await git(w, "checkout", "-q", "main")), "push failed");
       expect(await git(work, "rev-parse", "--abbrev-ref", "HEAD")).toBe("main\n");
       expect(await git(work, "status", "--porcelain")).toBe("MM notes.txt\n");
       expect(said).toContain("The checkout was switched to main meanwhile and is left as it is.");
       expect(said).toContain(HOLDS_TESTS);
       expect(await git(work, "show", "covergen/20260909-u1:src/a.test.ts")).toContain("// caf");
+      expect(steps).toHaveLength(1);
+      await runCmd("sh", ["-c", steps[0] as string], work);
+      expect(await readFile(join(work, "src", "a.test.ts"), "latin1")).toBe("// caf\xe9\r\n");
     }, 30_000);
 
     it("push failed: keeps the branch when the person committed on it", async () => {
@@ -901,6 +1076,21 @@ describe("a PR that does not open", () => {
       });
     }
 
+    it("says that the specs stay staged when it began between covergen's add and commit", async () => {
+      const { tmp, work } = await checkout();
+      let finish = async (): Promise<unknown> => undefined;
+      const exec: CmdExec = async (command, args, cwd, cut) => {
+        if (args[0] === "commit") finish = await editing(tmp, work);
+        return runCmd(command, args, cwd, cut);
+      };
+      const err = (await open(work, { exec }).catch((e: unknown) => e)) as Error;
+      expect(err.message).toContain("Still staged, because something else held git's index: src/a.test.ts, src/old.test.ts.");
+      expect(await git(work, "rev-parse", "--abbrev-ref", "HEAD")).toBe("main\n");
+      await finish();
+      expect(await git(work, "show", "--name-only", "--format=%s", "main")).toBe("mine\n\nnotes.txt\n");
+      expect(await git(work, "status", "--porcelain")).toBe("A  src/a.test.ts\nD  src/old.test.ts\n");
+    });
+
     it("goes back to the commit when the checkout was on no branch", async () => {
       const { tmp, work, look } = await checkout();
       await git(work, "checkout", "--detach");
@@ -924,7 +1114,11 @@ describe("a PR that does not open", () => {
       expect(err.message).toContain(HOLDS_TESTS);
       await finish();
       expect(await git(work, "log", "-3", "--format=%s", "covergen/20260909-u1")).toBe("mine\nt\nmore\n");
-      await git(work, "checkout", "main");
+      // The printed commands bring back what the PR would have held, the deletion too.
+      for (const line of (err as PrNotOpened).steps) expect(await runCmd("sh", ["-c", line], work)).toMatchObject({ exitCode: 0 });
+      expect(await git(work, "rev-parse", "--abbrev-ref", "HEAD")).toBe("main\n");
+      expect(await git(work, "status", "--porcelain")).toBe(" D src/old.test.ts\n?? src/a.test.ts\n");
+      expect(await readFile(join(work, "src", "a.test.ts"), "latin1")).toBe("// caf\xe9\r\n");
     });
   });
 
@@ -955,7 +1149,7 @@ describe("a PR that does not open", () => {
 
   it.each(["on another branch", "on the covergen branch"])("pushes its own commit alone when a person commits %s before the push", async (where) => {
     const { work } = await checkout();
-    printed();
+    const lines = printed();
     const exec: CmdExec = async (command, args, cwd, cut) => {
       if (args[0] === "push") {
         if (where === "on another branch") await git(work, "checkout", "-q", "-b", "mine");
@@ -966,6 +1160,10 @@ describe("a PR that does not open", () => {
     expect(await open(work, { exec })).toHaveLength(1);
     expect(await git(work, "log", "-2", "--format=%s", "origin/covergen/20260909-u1")).toBe("t\nmore\n");
     expect(await git(work, "log", "-1", "--format=%s", where === "on another branch" ? "mine" : "covergen/20260909-u1")).toBe("mine\n");
+    const mine = (await git(work, "log", "-1", "--format=%h", "covergen/20260909-u1")).trim();
+    expect(lines.join("")).toBe(
+      where === "on another branch" ? "" : `https://github.com/example/repo/pull/1 is open. You committed ${mine} (mine) on the local branch covergen/20260909-u1 meanwhile. That is not in the pull request.\n`,
+    );
   });
 
   it.each([
@@ -990,7 +1188,7 @@ describe("a PR that does not open", () => {
       return { stdout: "", stderr: "no network", exitCode: 1 };
     };
     const { message } = (await open(work, { baseSha, exec }).catch((e: unknown) => e)) as Error;
-    const said = /To get back, run: git (checkout main)\. If git refuses because of a file you changed, run git (stash) before it and git (stash pop) after it\./.exec(message);
+    const said = /To get back, run: git (checkout main)\. If git refuses because of a file you changed, run git (stash) before it and git (stash pop --index) after it\./.exec(message);
     const [back, before, after] = (said?.slice(1) ?? []).map((command) => command.split(" ")) as [string[], string[], string[]];
     await expect(git(work, ...back)).rejects.toThrow(/would be overwritten/);
     for (const command of [before, back, after]) await git(work, ...command);
@@ -1166,7 +1364,7 @@ describe("a PR that does not open", () => {
     const exec: CmdExec = async (command, args, cwd, cut) =>
       args[0] === "checkout" && args.at(-1) === "main" ? { stdout: "", stderr: "disk full", exitCode: 1 } : runCmd(command, args, cwd, cut);
     expect(await open(work, { exec })).toEqual(["https://github.com/example/repo/pull/1"]);
-    expect(lines.join("")).toMatch(/pull\/1 is open\. The checkout could not be put back: git checkout -q main failed .*disk full\. HEAD is detached\. To get back, run: git checkout main\. If git refuses .* git stash pop after it\.\n$/);
+    expect(lines.join("")).toMatch(/pull\/1 is open\. The checkout could not be put back: git checkout -q main failed .*disk full\. HEAD is detached\. To get back, run: git checkout main\. If git refuses .* git stash pop --index after it\.\n$/);
   });
 
   it.each([

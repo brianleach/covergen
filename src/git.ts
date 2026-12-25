@@ -69,6 +69,11 @@ export function runOwnGroup(command: string, args: string[], cwd: string, cut?: 
   });
 }
 
+/** A git command as a person can paste it in any folder. */
+export function gitLine(cwd: string, ...args: string[]): string {
+  return ["git", "-C", cwd, ...args].map((arg) => (/^[\w@%+=:,./~^-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", "'\\''")}'`)).join(" ");
+}
+
 /** Default exec: `git <args>`. */
 export const runGit: GitExec = (args, cwd) => runOwnGroup("git", args, cwd);
 

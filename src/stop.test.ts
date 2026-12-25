@@ -224,7 +224,8 @@ type Step = keyof typeof STEPS;
 /**
  * Stands in front of git and gh. The first command that starts with $STOP_AT sends
  * the signal from inside the step, to covergen or to its whole group, and then goes
- * on with the work, if it is still alive to do it.
+ * on with the work, if it is still alive to do it. The first that starts with $DO_AT
+ * runs $DO before it, and fails when $DO_FAIL is set.
  */
 const SHIM = `#!/bin/sh
 name=$(basename "$0")
@@ -240,7 +241,16 @@ case "$name $*" in
     if [ -n "$STOP_FAIL" ]; then exit 7; fi
   fi ;;
 esac
+case "$name $*" in
+"$DO_AT"*)
+  if mkdir "$STOP_DIR/did" 2>/dev/null; then
+    sh -c "$DO"
+    if [ -n "$DO_FAIL" ]; then exit 7; fi
+  fi ;;
+esac
 if [ "$name" = git ]; then exec "$REAL_GIT" "$@"; fi
+last=
+for a in "$@"; do if [ "$last" = --body-file ]; then cat "$a" >> "$STOP_DIR/body"; fi; last=$a; done
 echo "$*" >> "$STOP_DIR/gh"
 if [ "$2" = create ]; then echo https://example.test/pr/1; else echo "[]"; fi
 `;
@@ -252,8 +262,9 @@ const OPENERS = {
   "sweep --pr": { args: ["sweep", "--repo", "app", "--pr"], cases: [] },
 } as const;
 
-async function openingStopped(command: keyof typeof OPENERS, step: Step, who: "covergen alone" | "its whole group", then: "" | "again" | "fail" = "") {
-  const { args, cases } = OPENERS[command];
+/** A repo with a remote, the stand-ins for git and gh in front, and what a command that opens a PR needs. */
+async function opener(command: keyof typeof OPENERS) {
+  const { cases } = OPENERS[command];
   const w = await workspace([...cases]);
   const git = (...a: string[]): string => w.git(...a).toString().trim();
   const remote = join(w.root, "remote.git");
@@ -271,12 +282,20 @@ async function openingStopped(command: keyof typeof OPENERS, step: Step, who: "c
   mkdirSync(bin);
   for (const name of ["git", "gh"]) writeFileSync(join(bin, name), SHIM, { mode: 0o755 });
   const identity = { GIT_CONFIG_GLOBAL: "/dev/null", GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" };
-  const env = { ...identity, PATH: `${bin}:${process.env.PATH}`, REAL_GIT: execFileSync("which", ["git"]).toString().trim(), STOP_DIR: w.root };
+  const env = { ...identity, PATH: `${bin}:${process.env.PATH}`, REAL_GIT: execFileSync("which", ["git"]).toString().trim(), STOP_DIR: w.root, STOP_AT: "nothing", DO_AT: "nothing" };
   const run = async (args: readonly string[], extra: Record<string, string>) => {
     const { seen, closed } = w.start([...args], { ...env, ...extra });
     await closed;
     return seen;
   };
+  return { ...w, git, remote, env, run };
+}
+
+async function openingStopped(command: keyof typeof OPENERS, step: Step, who: "covergen alone" | "its whole group", then: "" | "again" | "fail" = "") {
+  const { args } = OPENERS[command];
+  const w = await opener(command);
+  const { git, remote, run } = w;
+  const status = (): string => execFileSync("git", ["status", "--porcelain"], { cwd: w.repo }).toString();
   try {
     const seen = await run(args, { STOP_AT: STEPS[step], STOP_WHO: who === "covergen alone" ? "" : "-", STOP_AGAIN: then === "again" ? "1" : "", STOP_FAIL: then === "fail" ? "1" : "" });
     if (!existsSync(join(w.root, "fired"))) throw new Error(`the command never got to ${step}:\n${seen.output}`);
@@ -285,14 +304,14 @@ async function openingStopped(command: keyof typeof OPENERS, step: Step, who: "c
       output: seen.output,
       on: git("rev-parse", "--abbrev-ref", "HEAD"),
       // Untrimmed: a leading space is what says the change is not staged.
-      status: w.git("status", "--porcelain").toString(),
+      status: status(),
       branches: git("branch", "--list", "covergen/*").split("\n").filter(Boolean).length,
       pushed: git("ls-remote", "--heads", remote, "covergen/*").split("\n").filter(Boolean).length,
       opened: existsSync(join(w.root, "gh")) ? readFileSync(join(w.root, "gh"), "utf8").split("\n").filter((l) => l.startsWith("pr create")).length : 0,
     };
     const later = /covergen pr --from (\S+)/.exec(seen.output.slice(seen.output.lastIndexOf("Open the draft PR")))?.[1];
     // Finishing is what the printed line promises, so it is run as printed.
-    const finished = left.opened === 0 && later ? await run(["pr", "--from", later], { STOP_AT: "nothing", STOP_WHO: "" }) : undefined;
+    const finished = left.opened === 0 && later ? await run(["pr", "--from", later], {}) : undefined;
     return { ...left, finished: finished && { end: finished.end, output: finished.output, status: git("status", "--porcelain") } };
   } finally {
     w.close();
@@ -305,6 +324,7 @@ const NOT_PUSHED = { on: "main", status: CHANGED, branches: 1, pushed: 0, opened
 const PUSHED = { on: "main", status: CHANGED, branches: 1, pushed: 1, opened: 0, output: expect.stringMatching(/Branch covergen\/\S+ is pushed, and no pull request was opened\./) as string };
 const OPENED = { on: "main", status: "", branches: 1, pushed: 1, opened: 1, output: expect.stringContaining("https://example.test/pr/1") as string };
 const FINISHED = { end: { code: 0, signal: null }, output: "https://example.test/pr/1\n", status: "" };
+const FINISHED_RUN = { end: FINISHED.end, output: FINISHED.output };
 const AFTER: Record<Step, object> = { checkout: NOT_PUSHED, commit: NOT_PUSHED, push: PUSHED, gh: OPENED, back: OPENED };
 
 describe.concurrent("a signal while a pull request is opened", () => {
@@ -333,5 +353,59 @@ describe.concurrent("a signal while a pull request is opened", () => {
     const left = await openingStopped(command, "push", "its whole group", "again");
     expect(left).toMatchObject({ end: { code: 130 }, on: "main", status: CHANGED, branches: 1, pushed: 0, opened: 0, finished: FINISHED });
     expect(left.output).toMatch(/The push was cut short, so branch covergen\/\S+ may be on the remote, and no pull request was opened\./);
+  });
+});
+
+describe.concurrent("a person at work while a pull request is opened", () => {
+  const MINE = "one\nmine\n";
+  const EDITS = {
+    edited: [" M notes.txt\n", "printf 'one\\nmine\\n' > notes.txt"],
+    staged: ["M  notes.txt\n", "printf 'one\\nmine\\n' > notes.txt; git add notes.txt"],
+    "staged and edited again": ["MM notes.txt\n", "echo first > notes.txt; git add notes.txt; printf 'one\\nmine\\n' > notes.txt"],
+  } as const;
+
+  it.each(Object.keys(EDITS) as (keyof typeof EDITS)[])("sweep --pr keeps a file that was %s when the default branch moved, and does not re-run the tests there", { timeout: 180_000 }, async (how) => {
+    const [status, edit] = EDITS[how];
+    const w = await opener("sweep --pr");
+    try {
+      writeFileSync(join(w.repo, "notes.txt"), "one\n");
+      w.git("add", "notes.txt");
+      w.git("commit", "-q", "--no-verify", "-m", "notes");
+      w.git("push", "-q", "--no-verify", "origin", "main");
+      // What someone else merges during the run.
+      w.git("commit", "-q", "--no-verify", "--allow-empty", "-m", "theirs");
+      w.git("push", "-q", "--no-verify", "origin", "main:refs/heads/theirs");
+      w.git("reset", "-q", "--hard", "HEAD~1");
+      const merged = `git --git-dir=${w.remote} update-ref refs/heads/main refs/heads/theirs`;
+      const seen = await w.run(OPENERS["sweep --pr"].args, { DO_AT: "git fetch", DO: `${merged}; ${edit}` });
+      expect(seen).toMatchObject({ end: { code: 0 }, output: expect.stringContaining("https://example.test/pr/1") as string });
+      expect(readFileSync(join(w.repo, "notes.txt"), "utf8")).toBe(MINE);
+      expect(execFileSync("git", ["status", "--porcelain"], { cwd: w.repo }).toString()).toBe(status);
+      expect(w.git("rev-parse", "--abbrev-ref", "HEAD")).toBe("main");
+      const why = "the specs were not re-run there, because notes.txt is changed or staged in the checkout";
+      expect(seen.output).toMatch(new RegExp(`tests not checked on the new base \\w{7}: ${why}\n`));
+      expect(readFileSync(join(w.root, "body"), "utf8")).toContain(`Not re-verified on the moved base: ${why}.`);
+    } finally {
+      w.close();
+    }
+  });
+
+  it.each(["audit --pr", "audit --fix --pr", "pr --from", "sweep --pr"] as const)("%s: the printed lines work in order when the index was held too late to go back", { timeout: 180_000 }, async (command) => {
+    const w = await opener(command);
+    try {
+      const lock = join(w.repo, ".git/index.lock");
+      const seen = await w.run(OPENERS[command].args, { DO_AT: "git push", DO: `touch ${lock}`, DO_FAIL: "1" });
+      expect(seen.output).toMatch(/could not be put back: .*index\.lock.*and holds the tests/s);
+      expect(w.git("rev-parse", "--abbrev-ref", "HEAD")).toMatch(/^covergen\//);
+      rmSync(lock);
+      const printed = seen.output.slice(seen.output.lastIndexOf("First bring the tests back")).split("\n").filter((l) => l.startsWith("  ")).map((l) => l.trim());
+      expect(printed).toEqual([expect.stringMatching(/^git -C \S+ checkout main$/), expect.stringMatching(/^git -C \S+ restore --source=\w{40} -- src\/price\.test\.ts$/), expect.stringMatching(/^covergen pr --from \S+$/)]);
+      const [back, tests, from] = printed as [string, string, string];
+      for (const line of [back, tests]) execFileSync("sh", ["-c", line], { cwd: w.root });
+      expect(await w.run(from.split(" ").slice(1), {})).toMatchObject(FINISHED_RUN);
+      expect(execFileSync("git", ["status", "--porcelain"], { cwd: w.repo }).toString()).toBe("");
+    } finally {
+      w.close();
+    }
   });
 });

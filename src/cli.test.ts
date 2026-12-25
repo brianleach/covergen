@@ -127,6 +127,11 @@ describe("isEntryPoint", () => {
       expect(out).toBe("REPORT\nOpen the draft PR for app later without running again:\n  covergen pr --from /runs/k.json\n");
       expect(process.exitCode).toBe(143);
 
+      out = "";
+      sweepAll.mockResolvedValueOnce({ repos: [{ repo: "app", accepted: 1, unopened: true, journal: "/runs/k.json", steps: ["git one", "git two"] }] });
+      await main([...argv, "--repo", "app", "--pr"]);
+      expect(out).toBe("REPORT\nFirst bring the tests back into the checkout, which replaces those files there:\n  git one\n  git two\nOpen the draft PR for app later without running again:\n  covergen pr --from /runs/k.json\n");
+
       sweepTargets.mockResolvedValueOnce([]);
       await main([...argv, "--repo", "app", "--changed-since", "main"]);
       expect(sweepTargets).toHaveBeenLastCalledWith(expect.objectContaining({ repo, changedSince: "main" }));

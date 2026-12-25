@@ -27,8 +27,8 @@ import { tmpdir } from "node:os";
 import { join, normalize, resolve } from "node:path";
 import { holds, putBack, snapshot, Stopped, type AbortWatch, type Guarded } from "./abort.js";
 import { countLines, packSpecFiles, partBody, partTitle, type SpecFile } from "./chunk.js";
-import { runOwnGroup, type GitExecResult } from "./git.js";
-import { reverifyNote, reverifyOnBase, type Reverify, type ReverifyOptions } from "./reverify.js";
+import { gitLine, runOwnGroup, type GitExecResult } from "./git.js";
+import { NotBack, STASH_HINT, reverifyNote, reverifyOnBase, type Reverify, type ReverifyOptions } from "./reverify.js";
 import type { RepoConfig } from "./types.js";
 
 export const BRANCH_PREFIX = "covergen/";
@@ -55,8 +55,9 @@ const LOGIN_FIRST =
   " git and gh cannot ask for a password here, so first load your key into the ssh agent (ssh-add), set up a git credential helper, or run gh auth login.";
 
 /** What a person has to know about files that were not simply put back. */
-const filesNote = (touched: string[], saved: string[]): string =>
+const filesNote = (touched: string[], saved: string[], locked: string[]): string =>
   [
+    locked.length > 0 ? ` Still staged, because something else held git's index: ${locked.join(", ")}.` : "",
     touched.length > 0 ? ` Changed meanwhile and left as it is now: ${touched.join(", ")}.` : "",
     saved.length > 0 ? ` Rewritten during the commit and put back, that version is in ${saved.join(", ")}.` : "",
   ].join("");
@@ -122,6 +123,8 @@ export class PrNotOpened extends Error {
   opened: string[] = [];
   /** The journal `pr --from` finishes from. */
   journal?: string;
+  /** Commands to run before `pr --from`, in order, when the files are not in the checkout. */
+  steps: string[] = [];
 
   constructor(reason: string, state: string) {
     super(`${reason}. ${state}`);
@@ -188,6 +191,7 @@ async function reverify(
   try {
     return await reverifyOnBase({ ...where, runSpec: opts.runSpec });
   } catch (err) {
+    if (err instanceof NotBack) throw err;
     return skip(`the re-run stopped: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
@@ -266,6 +270,12 @@ export async function openDraftPr(args: OpenDraftPrArgs): Promise<string> {
     return entry && added && entry !== added.get(f) ? entry.split(" ")[1] : undefined;
   };
 
+  /** Files whose index entry could not be written. */
+  const locked = new Set<string>();
+  const toIndexOf = async (f: string, ...command: string[]): Promise<void> => {
+    if ((await inRepo(...command)).exitCode !== 0) locked.add(f);
+  };
+
   /**
    * One file at a time: `toIndex` writes the index and returns the write to disk. Each
    * runs only when nobody touched what it replaces. Returns the note on the files that need one.
@@ -287,7 +297,7 @@ export async function openDraftPr(args: OpenDraftPrArgs): Promise<string> {
       } else touched.push(f);
       if (staged) saved.add(`git show ${staged} (${f})`);
     }
-    return filesNote(touched, [...saved]);
+    return filesNote(touched, [...saved], [...locked]);
   };
 
   /** The files as they were before the commit step. */
@@ -297,8 +307,8 @@ export async function openDraftPr(args: OpenDraftPrArgs): Promise<string> {
       const entry = was.index.get(f);
       const [mode, object] = (entry ?? "").split(" ");
       if (entry !== then.index.get(f)) {
-        if (entry === undefined || announced.includes(f)) await inRepo("update-index", "--force-remove", "--", f);
-        else await inRepo("update-index", "--add", "--cacheinfo", `${mode},${object},${prefix}${f}`);
+        if (entry === undefined || announced.includes(f)) await toIndexOf(f, "update-index", "--force-remove", "--", f);
+        else await toIndexOf(f, "update-index", "--add", "--cacheinfo", `${mode},${object},${prefix}${f}`);
         if (announced.includes(f)) await inRepo("add", "-N", "--", f);
       }
       return () => putBack(was.disk[i] as Guarded);
@@ -308,7 +318,7 @@ export async function openDraftPr(args: OpenDraftPrArgs): Promise<string> {
   /** The files as the branch it started on has them, once a PR holds the new ones. */
   const handOver = (was: Look, then: Look): Promise<string> =>
     replace(was, then, async (f) => {
-      await inRepo("reset", "-q", "--", f);
+      await toIndexOf(f, "reset", "-q", "--", f);
       const there = (await inIndex([f])).has(f);
       return () => (there ? inRepo("checkout", "-q", "--", f) : rmSync(resolve(repo.cwd, f), { force: true }));
     });
@@ -345,7 +355,7 @@ export async function openDraftPr(args: OpenDraftPrArgs): Promise<string> {
     return (
       ` The checkout could not be put back: ${stuck instanceof Error ? stuck.message : String(stuck)}. ` +
       `${on === "HEAD" ? "HEAD is detached" : `It is on ${on}`}. To get back, run: git checkout ${startedOn.join(" ")}. ` +
-      "If git refuses because of a file you changed, run git stash before it and git stash pop after it."
+      STASH_HINT
     );
   };
   /** A person who switched meanwhile is where they want to be, and what is there is not covergen's to move. */
@@ -359,14 +369,28 @@ export async function openDraftPr(args: OpenDraftPrArgs): Promise<string> {
     if ((await ask("rev-parse", "--verify", "--quiet", `refs/heads/${branch}`)) === "") return "";
     return ` The local branch ${branch} is kept${holdsTests ? " and holds the tests" : ""}. Once you need nothing on it, remove it with: git branch -D ${branch}.`;
   };
+  /** What a person committed on covergen's branch, which is in no pull request. */
+  const extraNote = async (): Promise<string> => {
+    const extra = await ask("log", "--format=%h (%s)", `${own}..refs/heads/${branch}`);
+    return extra ? ` You committed ${extra.split("\n").join(", ")} on the local branch ${branch} meanwhile. That is not in the pull request.` : "";
+  };
+  /** Commands that bring the committed files back into the checkout. */
+  let steps: string[] = [];
+  const bringBack = (...first: string[]): void => {
+    if (own) steps = [...first, gitLine(repo.cwd, "restore", `--source=${own}`, "--", ...files)];
+  };
   const undo = async (): Promise<string> => {
     if (cutAt === undefined) return keptNote(false);
     const moved = await movedNote();
-    if (moved !== undefined) return moved + (await keptNote(own !== undefined));
+    if (moved !== undefined) {
+      bringBack();
+      return moved + (await keptNote(own !== undefined));
+    }
     try {
       await goBack(cutAt);
       return (before && left ? await restore(before, left) : "") + (await keptNote(false));
     } catch (stuck) {
+      bringBack(gitLine(root, "checkout", ...startedOn));
       return (await stuckNote(stuck)) + (await keptNote(own !== undefined));
     }
   };
@@ -449,6 +473,7 @@ export async function openDraftPr(args: OpenDraftPrArgs): Promise<string> {
     );
     const url = created.trim().split("\n").filter(Boolean).pop() ?? "";
     if (!url.startsWith("http")) throw new Error(`gh pr create printed no PR URL: ${created.trim().slice(0, 200)}`);
+    const said: string[] = [];
     await exec("git", ["checkout", ...startedOn], root);
     if (!(await isOn(head))) {
       // A spec that no longer holds what was committed blocks the way: a person edited it, or a
@@ -458,8 +483,10 @@ export async function openDraftPr(args: OpenDraftPrArgs): Promise<string> {
         (await goBack(from)
           .then(() => handOver(before as Look, left as Look))
           .catch(stuckNote));
-      if (note) process.stderr.write(`${url} is open.${note}\n`);
+      said.push(note);
     }
+    said.push(await extraNote());
+    if (said.join("")) process.stderr.write(`${url} is open.${said.join("")}\n`);
     return url;
   } catch (err) {
     const state = [
@@ -472,7 +499,9 @@ export async function openDraftPr(args: OpenDraftPrArgs): Promise<string> {
     ].join(", ");
     const reason = err instanceof Error ? err.message : String(err);
     const login = NO_LOGIN.test(reason) ? LOGIN_FIRST : "";
-    throw new PrNotOpened(reason, `${state}.${await undo()}${login}`);
+    const notOpened = new PrNotOpened(reason, `${state}.${await undo()}${login}`);
+    notOpened.steps = err instanceof NotBack ? err.steps : steps;
+    throw notOpened;
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }

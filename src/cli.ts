@@ -111,9 +111,15 @@ export function resumeNote(accepted: number, journal: string | undefined, signal
   return `${head}Open the draft PR for them without regenerating:\n  covergen pr --from ${journal}\n`;
 }
 
+/** The commands that open a PR later, in the order to run them. */
+function laterNote(journal: string, steps: string[] = [], repo = ""): string {
+  const first = steps.length > 0 ? `First bring the tests back into the checkout, which replaces those files there:\n${steps.map((line) => `  ${line}\n`).join("")}` : "";
+  return `${first}Open the draft PR${repo && ` for ${repo}`} later without running again:\n  covergen pr --from ${journal}\n`;
+}
+
 /** What exists after a PR did not open, and the command that opens it. */
 function notOpenedNote(e: PrNotOpened): string {
-  return `${e.message}\n${e.journal ? `Open the draft PR later without running again:\n  covergen pr --from ${e.journal}\n` : ""}`;
+  return `${e.message}\n${e.journal ? laterNote(e.journal, e.steps) : ""}`;
 }
 
 /** Open a PR. One a signal stopped is said so and is not an error: the caller exits by the signal. */
@@ -477,7 +483,7 @@ export function buildProgram(): Command {
         const report = await sweepAll({ ...common, config: scoped, log, apiKey, dryRun: opts.dryRun, pr: opts.pr, prMaxLines, limits });
         if (opts.report) await writeReport(opts.report, report);
         process.stdout.write(reportLines(report));
-        for (const r of report.repos) if (r.unopened && r.journal) process.stdout.write(`Open the draft PR for ${r.repo} later without running again:\n  covergen pr --from ${r.journal}\n`);
+        for (const r of report.repos) if (r.unopened && r.journal) process.stdout.write(laterNote(r.journal, r.steps, r.repo));
         const opened = report.repos.some((r) => r.prUrl);
         const accepted = report.repos.reduce((sum, r) => sum + r.accepted, 0);
         if (report.abortedBy) {

@@ -117,6 +117,8 @@ export interface RepoReport {
   aborted?: string;
   /** Set when accepted tests are still in the checkout and in no PR, from this run or an earlier one. `journal` opens it. */
   unopened?: true;
+  /** Commands to run before `journal` can open it, in order, when the tests are not in the checkout itself. */
+  steps?: string[];
   /** Journal path, which names the accepted specs an aborted run left in the checkout. */
   journal?: string;
   /**
@@ -414,7 +416,7 @@ async function sweepRepos(args: SweepAllArgs, watch: AbortWatch): Promise<SweepR
           ? { targetsAttempted: gated.targets.length, tokens: totalTokens(gated.tokens), rejected: countRejected(gated) }
           : {}),
         ...(err instanceof PrNotOpened
-          ? { unopened: true, journal: err.journal, aborted: watch.signal(), prUrl: err.urls[0], prUrls: err.urls }
+          ? { unopened: true, steps: err.steps, journal: err.journal, aborted: watch.signal(), prUrl: err.urls[0], prUrls: err.urls }
           : {}),
         status: "failed",
         reason,
@@ -449,6 +451,7 @@ export function reportLines(report: SweepReport): string {
       `  ${r.status.padEnd(7)} ${r.repo}: ${r.accepted}/${r.targetsAttempted} accepted, ` +
         `${r.tokens.toLocaleString("en-US")} tokens${detail ? `, ${detail}` : ""}`,
     );
+    if (r.reverify?.skipped) out.push(`          tests not checked on the new base ${r.reverify.base.slice(0, 7)}: ${r.reverify.skipped}`);
     // Scoped, and said so, for the same reason the PR body scopes it: the
     // whole-report percentage is a different denominator, not a correction.
     if (r.coverage) out.push(`          ${movementLine(r.coverage.before, r.coverage.after)}`);

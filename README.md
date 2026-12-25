@@ -1215,8 +1215,18 @@ commit either way. There are three outcomes:
   each failing spec with the first assertion line of its failure. A spec whose
   change conflicts with the new base during the rebase counts as failed.
 - The re-run is skipped: the base moved by more than `sweep.reverify_max_commits`
-  commits, or the run is past its `sweep.max_minutes` ceiling. The body says
-  which, and the PR opens as usual.
+  commits, or the run is past its `sweep.max_minutes` ceiling, or a tracked file
+  other than the specs is changed or staged in the checkout, or the new base adds a
+  file that is there untracked. The body and the run's output say which, and the PR
+  opens as usual.
+
+Your own work in the other files of that checkout stays. Every move is a plain
+checkout, which git refuses when it would lose an edit, and an edit made while a spec runs
+also counts as a reason to skip. When git refuses the way back, or you committed or switched branches during the
+re-run, the checkout stays where it is, no PR opens, and the output prints the commands
+that bring the specs back before the `pr --from` line. Ignored files are the exception git
+itself makes: a checkout can replace one that a commit tracks. The re-run checks for that
+once, before it starts.
 
 The report carries these per repo: `repos[].baseSha` is the commit the run was
 proved on, `repos[].baseRefresh` is what happened to the checkout before it,
@@ -1260,8 +1270,9 @@ by every command that plants bugs, tries out tests or opens a pull request: `run
 
 The process exits `130` once the work in hand is done, which can take a while. Plain
 `audit`, `pr --from` and every command given `--pr` say which signal it was: `130` for
-SIGINT, `143` for SIGTERM, `129` for SIGHUP and `131` for SIGQUIT. An `audit` stopped
-before it was done writes no report.
+SIGINT, `143` for SIGTERM, `129` for SIGHUP and `131` for SIGQUIT. A signal between two
+generators of `compare` can end it by that signal instead. An `audit` stopped before it was
+done writes no report.
 
 Once a pull request is being opened, git and `gh` run in their own process group, so a
 Ctrl-C in the terminal does not cut them halfway. The step in hand is finished, and a
@@ -1271,11 +1282,14 @@ same index and files, and one line says what exists. The new local branch is nev
 deleted: the line names it and the `git branch -D` command that removes it, and a second
 try makes a branch of its own. If you switched branches meanwhile, the checkout stays where
 you put it. If the checkout cannot go back, for example because a commit of yours has its
-editor open, the line says which branch it is on and how to get back.
+editor open, the line says which branch it is on and how to get back, and the commands that
+bring the tests back into the checkout are printed before the `pr --from` line. If git's
+index was held before the commit, the tests can stay staged, and the line says so.
 
 Only covergen's own commit is pushed. A commit you make meanwhile is not, on whichever
-branch. The next `sweep --pr` skips that repo as dirty and names the journal and the
-`pr --from` line that opens the pull request.
+branch. A commit on covergen's branch is named in one line when the pull request opens.
+When none opened, the next `sweep --pr` skips that repo as dirty and names the journal and
+the `pr --from` line that opens the pull request.
 
 A spec you edit or stage while the pull request is being opened is left as you made it,
 and one line says so. Other work you stage meanwhile stays staged. While a commit hook runs

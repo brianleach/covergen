@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,8 +11,7 @@ import {
   listSources,
   matchesSources,
   toCwdRelative,
-  treeFingerprint,
-} from "./git.js";
+  treeFingerprint, gitLine } from "./git.js";
 import type { GitExec } from "./git.js";
 import type { RepoConfig } from "./types.js";
 
@@ -370,4 +370,12 @@ it("rethrows lstat failures other than a missing file", async () => {
   };
 
   await expect(treeFingerprint("/repo", opts)).rejects.toMatchObject({ code: "EACCES", message: "permission denied" });
+});
+
+describe("gitLine", () => {
+  it("prints a line a shell reads back word for word", () => {
+    const words = ["restore", "--source=abc", "--", "src/a b's.test.ts", "src/$x.test.ts"];
+    const line = gitLine("/tmp/my repo", ...words);
+    expect(execFileSync("sh", ["-c", `git() { printf '%s\\n' "$@"; }; ${line}`]).toString().trimEnd().split("\n")).toEqual(["-C", "/tmp/my repo", ...words]);
+  });
 });

@@ -1,9 +1,9 @@
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { refreshBase } from "./base.js";
-import { runCmd } from "./pr.js";
+import { runCmd, type CmdExec } from "./pr.js";
 
 async function git(cwd: string, ...args: string[]): Promise<string> {
   const res = await runCmd("git", args, cwd);
@@ -91,6 +91,30 @@ describe("refreshBase", () => {
     await git(work, "checkout", "--", "src/a.ts");
     const clean = await refreshBase({ root: work, ignore: ["scratch"] });
     expect(clean.refreshed).toBe(true);
+  });
+
+  it.each(["src/a.ts", "local.env"])("keeps %s when a person writes it after the checkout was seen clean", async (path) => {
+    const { tmp, work, remote } = await fixture();
+    await moveOrigin(tmp, remote, "late");
+    const other = join(tmp, "other-late");
+    await writeFile(join(other, "local.env"), "theirs\n");
+    await git(other, "add", "--", "local.env");
+    await git(other, "commit", "-q", "-m", "env");
+    await git(other, "push", "-q", "origin", "main");
+    await writeFile(join(work, ".git", "info", "exclude"), "local.env\n");
+    // A stash would take the edit out of the checkout and may not fit back.
+    await git(work, "config", "merge.autoStash", "true");
+    const before = await sha(work);
+    const exec: CmdExec = async (command, args, cwd) => {
+      if (args[0] === "rev-list") await writeFile(join(work, path), "mine\n");
+      return runCmd(command, args, cwd);
+    };
+
+    const out = await refreshBase({ root: work, exec });
+
+    expect(out).toMatchObject({ refreshed: false, reason: expect.stringContaining("git merge --ff-only origin/main failed") });
+    expect(await readFile(join(work, path), "utf8")).toBe("mine\n");
+    expect(await sha(work)).toBe(before);
   });
 
   it("does nothing when the switch is off, and nothing when the checkout is already current", async () => {
