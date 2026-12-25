@@ -179,9 +179,9 @@ per token. Set either globally, per repo, or per invocation with
 `COVERGEN_GENERATOR=api`. A preflight failure never switches billing for you: it
 stops and names the backup.
 
-**Behavior change in this version.** A config that does not mention `generator`
-used to call the metered API and now spends a subscription. Add `generator: api`
-to keep the old behavior.
+A config that does not mention `generator` spends a subscription, not the
+metered API. This has been the default since 0.1.0. Add `generator: api` to use
+the metered API instead.
 
 The trade-offs are real in both directions:
 

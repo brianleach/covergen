@@ -16,7 +16,7 @@ commander for the CLI, Zod plus YAML for config, pino for logging, Vitest for
 tests, `@anthropic-ai/sdk` for generation. There is no database; per-repo state
 lives in `<repo>/.covergen/`.
 
-Tests are `*.test.ts` beside the source file they cover, 33 of them today.
+Tests are `*.test.ts` beside the source file they cover, 68 of them under `src/` today.
 `src/types.ts` is the contract between pipeline stages: change it deliberately
 and update every consumer. Other conventions from `CLAUDE.md`:
 

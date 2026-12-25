@@ -56,8 +56,9 @@ sets was re-run by hand and passed its repo's typecheck and lint.
 ## What it will never do
 
 - Run a model in CI. Generation is a local, human-initiated step.
-- Open a pull request, from any mode, or push a branch. The nightly job commits
-  locally and stops.
+- Open a pull request or push a branch without an explicit go-ahead. Only
+  `sweep --pr`, `audit --pr` and `pr --from` do either, and the PR is always a
+  draft. The nightly job commits locally and stops.
 - Touch a repo with a dirty working tree, or overwrite an existing spec file.
 
 ## What a reviewer should look for
