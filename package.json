@@ -41,6 +41,7 @@
     "demo:audit-fix": "tsx scripts/audit-fix-demo.ts",
     "demo:audit-cases": "tsx scripts/audit-cases-demo.ts",
     "demo:untested": "tsx scripts/untested-demo.ts",
+    "demo:gaps": "tsx scripts/gaps-demo.ts",
     "test:watch": "vitest",
     "hooks:install": "git config core.hooksPath .githooks",
     "leak-check": "scripts/leak-check.sh",

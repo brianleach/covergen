@@ -469,6 +469,11 @@ report, and before the cut each case is re-run alone against every bug that can 
 lines it covers (up to three times the audit's sample), so a case that catches one of them is kept
 rather than cut on the audit's bounded sample.
 
+Update 2026-12-25: `audit --gaps` turns the question round and lists the planted bugs on covered lines
+that the whole suite passes with. It is an overnight job on a large repo, as said above, so it is asked
+for by name, stops at the same ceiling, and reports how many bugs it left unjudged. Some planted bugs
+change nothing a test could see, so the list is a report and never a failure.
+
 ## 24. The audit fixes what it finds, behind the same gate
 
 2026-12-11

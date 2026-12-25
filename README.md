@@ -85,6 +85,7 @@ covergen preflight --repo <name> [--deep]
 covergen baseline  --repo <name> [--top <n>] [--scope <sources|all>]
 covergen audit     --repo <name> [--limit <n>] [--report <path>] [--deep] [--pr]
                    [--min-savings-ms <n>] [--fix] [--max-fixes <n>] [--resume <journal>]
+covergen audit     --repo <name> --gaps [--limit <n>] [--report <path>]
 covergen pr        --from <journal> [--pr-max-lines <n>]
 covergen explore   --repo <name> [--dry-run] [--limit <n>] [--max-pages <n>] [--show-prompt]
 covergen compare   --repo <name> --file <rel...> [--generators <list>] [--seed <n>] [--out <path>] [--fast]
@@ -198,9 +199,10 @@ pushed, so a push that fails leaves a journal `pr --from` can finish.
 | Flag | Meaning |
 |---|---|
 | `--repo <name>` | Required. A repo name from covergen.yaml |
-| `--limit <n>` | Audit at most this many spec files, cheapest-value first. `0` (the default) audits every one |
+| `--limit <n>` | Audit at most this many spec files, cheapest-value first. `0` (the default) audits every one. With `--gaps`: plant bugs in at most this many source files, highest-value first |
 | `--report <path>` | Write the JSON report to this path. The markdown always goes to `<repo>/.covergen/audit.md` |
 | `--deep` | Plant bugs against every case, not only the ones the static pass flagged |
+| `--gaps` | List the planted bugs on covered lines that no test in the suite catches, instead of judging cases (see below). Reports only: refused with `--fix`, `--resume`, `--pr` or `--deep` |
 | `--pr` | The go-ahead to open a draft PR. Alone: cut the cases that catch nothing and cover nothing unique, and open a PR proposing it. With `--fix`: open the PR for the rewrites and removals the run made |
 | `--min-savings-ms <n>` | Leave a case alone unless cutting it gives back at least this many ms per run |
 | `--fix` | Rewrite the weak cases and remove the redundant ones in the checkout. Calls the generator backend. Opens no PR unless `--pr` is given too |
@@ -297,7 +299,27 @@ flags before, planted bugs caught and lines covered before and after, and passes
 for each removal the audit's and the re-check's evidence and the coverage set
 claim; and every case the run looked at and left as it was, with why.
 
-What it spends: plain `audit` and `--pr` call no model. `--fix` calls the
+`--gaps` asks the opposite question: not which tests check nothing, but which bugs
+the whole suite lets through. A file can be fully covered and still have some.
+The suite has to pass first. Then every bug that can be planted on a covered
+source line is planted, one at a time. The source's own spec runs first, and only
+a bug it misses costs a run of the whole suite. The ones the suite still passes
+with are listed, in `<repo>/.covergen/gaps.md` and, with `--report`, as JSON with
+the id and line fingerprint that plant the same bug again:
+
+```
+- src/parking.ts:5 numeric: 20 to 21, in: if (fee > 20) return 20;
+```
+
+Three things to know when reading it. Some planted bugs change nothing a test
+could see, so an entry is a place to look, not a failure. A run that times out
+counts as caught, and so does a flaky failure, so the list can be too short but
+each entry on it was run against the whole suite. And there is no cap on bugs per
+file, so on a large repo use `--limit`: the run stops at `sweep.max_minutes` and
+says how many bugs it did not judge. `npm run demo:gaps` shows it on
+`fixtures/audit-gaps`, with the real vitest and no model.
+
+What it spends: plain `audit`, `--gaps` and `--pr` call no model. `--fix` calls the
 generator backend once per rewrite plus up to `gate.max_repair_rounds` repairs,
 at most `--max-fixes` rewrites per run, under the run-wide ceilings
 `sweep.max_tokens_per_run` and `sweep.max_minutes`, checked between cases. A
@@ -455,7 +477,8 @@ that row and the total vary and are not checked. `src/untested-demo.test.ts` run
 Exit codes: `0` at least one test was accepted, `2` nothing was accepted (a
 normal outcome, not an error), `1` something broke, `130` a signal stopped the run
 (see "Killing a run"). `preflight` exits `0` on OK and `1` on FAIL. `audit` exits
-`0` when it flagged at least one case and `2` when it flagged none. `run` and
+`0` when it flagged at least one case and `2` when it flagged none; with `--gaps`,
+`0` when it listed at least one bug and `2` when it listed none. `run` and
 `sweep` print a PR body to stdout and also write it to
 `<repo>/.covergen/last-run.md`.
 

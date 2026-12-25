@@ -1,0 +1,292 @@
+/**
+ * `audit --gaps` with a fake runner over a temp copy of fixtures/audit-gaps. The
+ * fake reads the source on disk, as a real suite would, so what it returns
+ * depends on the bug that is planted there. The real vitest run is in
+ * gaps-demo.test.ts.
+ */
+
+import { existsSync, readFileSync } from "node:fs";
+import { cp, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { describe, expect, it } from "vitest";
+import { EXIT_ABORTED, watchForAbort, type SignalSource } from "./abort.js";
+import { auditCommand, EXIT_NONE_ACCEPTED, EXIT_OK, type AuditOpts } from "./cli.js";
+import { findRepo, loadConfig, stateDirFor } from "./config.js";
+import { gapsMarkdown, runGaps, type GapsArgs, type GapsReport } from "./gaps.js";
+import { createLimits } from "./limits.js";
+import { createLogger } from "./logger.js";
+import { mutantsById } from "./replant.js";
+import type { RepoConfig, RunOptions, RunResult, Runner } from "./types.js";
+
+const log = createLogger({ level: "silent" });
+const FIXTURES = resolve(import.meta.dirname, "..", "fixtures");
+const config = loadConfig(join(FIXTURES, "covergen.fixtures.yaml"));
+const PARKING = "src/parking.ts";
+const OWN = "src/parking.test.ts";
+const CLEAN = readFileSync(join(FIXTURES, "audit-gaps", PARKING), "utf8");
+
+async function checkout(): Promise<RepoConfig> {
+  const dir = await mkdtemp(join(tmpdir(), "covergen-gaps-"));
+  await cp(join(FIXTURES, "audit-gaps"), dir, { recursive: true });
+  return { ...findRepo(config, "audit-gaps"), root: dir, cwd: dir };
+}
+
+const result = (over: Partial<RunResult> = {}): RunResult => ({ ok: true, exitCode: 0, stdout: "", stderr: "", durationMs: 10, ...over });
+const FAILED: Partial<RunResult> = { ok: false, exitCode: 1, stderr: "AssertionError" };
+
+interface Call extends RunOptions {
+  /** The parking source as this run found it. */
+  source: string;
+}
+
+/** Covers the given lines of each source, and answers every run without coverage from `answer`. */
+function suite(repo: RepoConfig, covers: Record<string, number[]>, answer: (call: Call) => Partial<RunResult>): { runner: Runner; calls: Call[] } {
+  const calls: Call[] = [];
+  const runner: Runner = {
+    name: "vitest",
+    preflight: async () => undefined,
+    run: async (_repo, opts) => {
+      if (opts.coverage) {
+        const dir = join(repo.cwd, "coverage");
+        await mkdir(dir, { recursive: true });
+        const records = Object.entries(covers).map(([path, lines]) => {
+          const total = readFileSync(join(repo.cwd, path), "utf8").split("\n").length - 1;
+          const data = Array.from({ length: total }, (_, i) => `DA:${i + 1},${lines.includes(i + 1) ? 1 : 0}`);
+          return [`SF:${path}`, ...data, "end_of_record"].join("\n");
+        });
+        await writeFile(join(dir, "lcov.info"), `${records.join("\n")}\n`, "utf8");
+        return result({ lcovPath: join(dir, "lcov.info") });
+      }
+      const call = { ...opts, source: await readFile(join(repo.cwd, PARKING), "utf8") };
+      calls.push(call);
+      return result(answer(call));
+    },
+    specPathFor: (_repo, rel) => rel,
+  };
+  return { runner, calls };
+}
+
+const gaps = (repo: RepoConfig, runner: Runner, over: Partial<GapsArgs> = {}): Promise<GapsReport> =>
+  runGaps({ config, repo, log, limit: 0, limits: createLimits({}), runner, ...over });
+
+const planted = (call: Call): boolean => call.source !== CLEAN;
+const whole = (call: Call): boolean => call.files.length === 0;
+const ids = (report: GapsReport): string[] => report.gaps.map((g) => g.id);
+
+/** Every bug on line 5 of parking.ts, in the order it is planted. */
+const LINE_5 = ["m5-relational", "m5-condition", "m5-numeric", "m5-return"].map((id) => `${PARKING}#${id}`);
+
+describe("runGaps", () => {
+  it("lists a bug only when the whole suite passes with it, not when its own spec does", async () => {
+    const repo = await checkout();
+    // The source's own spec misses everything. The suite notices all but 20 to 21.
+    const { runner } = suite(repo, { [PARKING]: [5] }, (c) => (whole(c) && planted(c) && !c.source.includes("> 21") ? FAILED : {}));
+    const report = await gaps(repo, runner);
+    expect(ids(report)).toEqual([`${PARKING}#m5-numeric`]);
+    expect(report).toMatchObject({ planted: 4, caught: 3, notCompiled: 0, untried: 0 });
+    expect(report.gaps[0]).toMatchObject({ path: PARKING, line: 5, description: "numeric: 20 to 21", text: "if (fee > 20) return 20;" });
+  });
+
+  it("does not run the whole suite for a bug the source's own spec catches", async () => {
+    const repo = await checkout();
+    const { runner, calls } = suite(repo, { [PARKING]: [5] }, (c) => (planted(c) ? FAILED : {}));
+    expect((await gaps(repo, runner)).caught).toBe(4);
+    expect(calls.filter(planted).map((c) => c.files)).toEqual([[OWN], [OWN], [OWN], [OWN]]);
+  });
+
+  it("does not trust a spec that fails on its own with nothing planted", async () => {
+    const repo = await checkout();
+    const { runner, calls } = suite(repo, { [PARKING]: [5] }, (c) => (whole(c) ? {} : FAILED));
+    expect(ids(await gaps(repo, runner))).toEqual(LINE_5);
+    expect(calls.filter(planted).every(whole)).toBe(true);
+  });
+
+  it("refuses a suite that fails before anything is planted", async () => {
+    const repo = await checkout();
+    const { runner, calls } = suite(repo, { [PARKING]: [5] }, () => FAILED);
+    await expect(gaps(repo, runner)).rejects.toThrow(/needs a passing suite.*\n.*AssertionError/);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("refuses a runner that measured no coverage", async () => {
+    const repo = await checkout();
+    const { runner } = suite(repo, {}, () => ({}));
+    await expect(gaps(repo, { ...runner, run: async () => result() })).rejects.toThrow("the runner produced no lcov");
+  });
+
+  it("plants nothing in a covered file that is not one of the repo's sources", async () => {
+    const repo = await checkout();
+    const { runner } = suite(repo, { [OWN]: [13, 17], [PARKING]: [4] }, () => ({}));
+    const report = await gaps(repo, runner);
+    expect(ids(report)).toEqual([`${PARKING}#m4-numeric`]);
+    expect(report.files).toBe(1);
+  });
+
+  it("plants nothing on a line no test covers", async () => {
+    const repo = await checkout();
+    const { runner } = suite(repo, { [PARKING]: [4] }, () => ({}));
+    const report = await gaps(repo, runner);
+    expect(ids(report)).toEqual([`${PARKING}#m4-numeric`]);
+    expect(report.coverage).toMatchObject({ covered: 1, total: 7 });
+  });
+
+  it("counts a bug that did not compile on its own, neither caught nor missed", async () => {
+    const repo = await checkout();
+    const { runner } = suite(repo, { [PARKING]: [5] }, (c) => (c.source.includes("!(fee") ? { ok: false, exitCode: 1, stderr: "SyntaxError: Unexpected token" } : {}));
+    const report = await gaps(repo, runner);
+    expect(report).toMatchObject({ planted: 3, caught: 0, notCompiled: 1 });
+    expect(ids(report)).not.toContain(`${PARKING}#m5-condition`);
+  });
+
+  it("gives a run with a bug planted twice the time the same run took without one", async () => {
+    const repo = await checkout();
+    const slow = config.mutation.timeout_ms;
+    const { runner, calls } = suite(repo, { [PARKING]: [4] }, (c) => ({ durationMs: whole(c) ? slow * 3 : slow }));
+    await gaps(repo, runner);
+    expect(calls.filter(planted).map((c) => [c.files, c.timeoutMs])).toEqual([[[OWN], slow * 2], [[], slow * 6]]);
+
+    const fast = suite(repo, { [PARKING]: [4] }, () => ({}));
+    await gaps(repo, fast.runner);
+    expect(fast.calls.filter(planted).map((c) => c.timeoutMs)).toEqual([slow, slow]);
+  });
+
+  it("puts the source back when a run throws", async () => {
+    const repo = await checkout();
+    const { runner } = suite(repo, { [PARKING]: [5] }, (c) => {
+      if (planted(c)) throw new Error("the runner broke");
+      return {};
+    });
+    await expect(gaps(repo, runner)).rejects.toThrow("the runner broke");
+    expect(await readFile(join(repo.cwd, PARKING), "utf8")).toBe(CLEAN);
+  });
+
+  it("stops at the wall-clock ceiling and counts the bugs it did not judge", async () => {
+    const repo = await checkout();
+    const limits = createLimits({});
+    const { runner } = suite(repo, { [PARKING]: [4, 5], "src/receipt.ts": [5] }, (c) => {
+      if (planted(c)) limits.deadlineAt = 0;
+      return {};
+    });
+    const report = await gaps(repo, runner, { limits });
+    expect(report).toMatchObject({ ceilingHit: "minutes", planted: 1, untried: 5 });
+    expect(gapsMarkdown(report)).toContain("Stopped early at the wall-clock ceiling: 5 bugs not judged.");
+  });
+
+  it("puts the source back on a signal, and judges nothing from the run it interrupted", async () => {
+    const repo = await checkout();
+    const handlers = new Map<NodeJS.Signals, (signal: NodeJS.Signals) => void>();
+    const source: SignalSource = { on: (s, h) => handlers.set(s, h), off: (s) => handlers.delete(s) };
+    let during = "";
+    const { runner, calls } = suite(repo, { [PARKING]: [5] }, (c) => {
+      if (!planted(c)) return {};
+      handlers.get("SIGINT")?.("SIGINT");
+      during = readFileSync(join(repo.cwd, PARKING), "utf8");
+      return {};
+    });
+    const report = await gaps(repo, runner, { abort: watchForAbort(source) });
+    expect(during).toBe(CLEAN);
+    expect(report).toMatchObject({ aborted: "SIGINT", planted: 0, untried: 4, gaps: [] });
+    expect(calls.filter(planted)).toHaveLength(1);
+    expect(handlers.size).toBe(0);
+    expect(gapsMarkdown(report)).toContain("Stopped early by SIGINT: 4 bugs not judged.");
+  });
+
+  it("runs nothing more after a signal during the first suite run", async () => {
+    const repo = await checkout();
+    let fire: ((signal: NodeJS.Signals) => void) | undefined;
+    const source: SignalSource = { on: (_, h) => (fire = h), off: () => undefined };
+    const { runner, calls } = suite(repo, { [PARKING]: [5] }, () => {
+      fire?.("SIGTERM");
+      return FAILED;
+    });
+    expect(await gaps(repo, runner, { abort: watchForAbort(source) })).toMatchObject({ aborted: "SIGTERM", files: 0, planted: 0 });
+    expect(calls).toHaveLength(1);
+  });
+
+  it("takes the highest-value source files first under a limit", async () => {
+    const repo = await checkout();
+    const { runner } = suite(repo, { "src/receipt.ts": [5], [PARKING]: [3, 4, 5, 6] }, () => ({}));
+    const report = await gaps(repo, runner, { limit: 1 });
+    expect(new Set(report.gaps.map((g) => g.path))).toEqual(new Set([PARKING]));
+    expect(report).toMatchObject({ files: 2, filesSkipped: 1 });
+    expect(gapsMarkdown(report)).toContain("1 source file of 2 left out by --limit.");
+  });
+
+  it("records ids and fingerprints that plant the same bugs again", async () => {
+    const repo = await checkout();
+    const { runner } = suite(repo, { [PARKING]: [5] }, () => ({}));
+    const found = (await gaps(repo, runner)).gaps;
+    const prints = Object.fromEntries(found.map((g) => [g.id, g.fingerprint]));
+    expect((await mutantsById(repo, Object.keys(prints), prints)).mutants.map((m) => m.id)).toEqual(LINE_5);
+    await writeFile(join(repo.cwd, PARKING), CLEAN.replace("fee > 20", "fee > 30"), "utf8");
+    expect((await mutantsById(repo, Object.keys(prints), prints)).moved).toEqual(LINE_5);
+  });
+});
+
+describe("audit --gaps", () => {
+  const opts = (over: Partial<AuditOpts> = {}): AuditOpts => ({ repo: "audit-gaps", limit: "0", deep: false, pr: false, minSavingsMs: "0", gaps: true, ...over });
+  const report = (over: Partial<GapsReport> = {}): GapsReport => ({
+    startedAt: "2026-12-25T00:00:00.000Z",
+    endedAt: "2026-12-25T00:00:01.000Z",
+    durationMs: 1000,
+    repo: "audit-gaps",
+    runner: "vitest",
+    coverage: { covered: 10, total: 10, pct: 100, files: 2 },
+    files: 2,
+    filesSkipped: 0,
+    planted: 4,
+    caught: 3,
+    notCompiled: 1,
+    untried: 0,
+    gaps: [{ id: `${PARKING}#m5-logical`, path: PARKING, line: 5, description: "logical: || to &&", text: "if (a || b) return 20;", fingerprint: "0" }],
+    ...over,
+  });
+
+  async function command(over: Partial<AuditOpts>, found: GapsReport): Promise<{ code: number; out: string; repo: RepoConfig; limit?: number }> {
+    const repo = await checkout();
+    const out: string[] = [];
+    let limit: number | undefined;
+    const code = await auditCommand({
+      config,
+      repo,
+      log,
+      opts: opts(over),
+      audit: async () => {
+        throw new Error("the case audit must not run");
+      },
+      gaps: async (a) => {
+        limit = a.limit;
+        return found;
+      },
+      out: (t) => out.push(t),
+    });
+    return { code, out: out.join(""), repo, limit };
+  }
+
+  it("prints the list, writes it beside the audit report, and writes the JSON where asked", async () => {
+    const json = join(await mkdtemp(join(tmpdir(), "covergen-gaps-json-")), "deep", "gaps.json");
+    const { code, out, repo, limit } = await command({ report: json, limit: "3" }, report());
+    expect(code).toBe(EXIT_OK);
+    expect(limit).toBe(3);
+    const dir = stateDirFor(config, repo);
+    expect(out).toBe(`${gapsMarkdown(report())}\nWritten to ${join(dir, "gaps.md")}\n`);
+    expect(await readFile(join(dir, "gaps.md"), "utf8")).toBe(gapsMarkdown(report()));
+    expect(existsSync(join(dir, "audit.md"))).toBe(false);
+    expect(JSON.parse(await readFile(json, "utf8"))).toEqual(report());
+    expect(out).toContain("The whole suite missed 1 of 4 planted bugs, each on a line it already covers.");
+    expect(out).toContain("- src/parking.ts:5 logical: || to &&, in: if (a || b) return 20;");
+    expect(out).toContain("1 more bug did not compile and is not counted.");
+  });
+
+  it("exits 2 when the suite caught everything, and 130 on a signal", async () => {
+    const none = await command({}, report({ caught: 4, gaps: [] }));
+    expect(none.code).toBe(EXIT_NONE_ACCEPTED);
+    expect(none.out).toContain("The whole suite caught every one of 4 planted bugs.");
+    expect((await command({}, report({ aborted: "SIGTERM" }))).code).toBe(EXIT_ABORTED);
+  });
+
+  it.each([{ fix: true }, { resume: "run.json" }, { pr: true }, { deep: true }])("refuses to be combined with %o", async (over) => {
+    await expect(command(over, report())).rejects.toThrow("--gaps only reports");
+  });
+});
