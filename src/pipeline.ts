@@ -91,7 +91,7 @@ export interface PipelineArgs {
    */
   limits?: RunLimits;
   /**
-   * Signal watch. Defaults to one listening on SIGINT and SIGTERM; injected in
+   * Signal watch. Defaults to one listening on SIGINT, SIGTERM and SIGHUP; injected in
    * tests, which must never install a real handler.
    */
   abort?: AbortWatch;
@@ -858,8 +858,8 @@ export async function runPipeline(args: PipelineArgs): Promise<RunSummary> {
         // the spot-check. Cleared once the candidate is decided and persisted.
         const absSpec = resolve(repo.cwd, candidate.specPath);
         watch.guard([
-          { path: absSpec, original: existsSync(absSpec) ? await readFile(absSpec, "utf8") : undefined },
-          { path: resolve(repo.cwd, target), original: source },
+          { path: absSpec, original: existsSync(absSpec) ? await readFile(absSpec) : undefined },
+          { path: resolve(repo.cwd, target), original: await readFile(resolve(repo.cwd, target)) },
         ]);
 
         let result = await gate(candidate);

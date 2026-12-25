@@ -1,7 +1,7 @@
 /**
  * Cooperative abort, so a killed run loses only the work that was in flight.
  *
- * SIGINT and SIGTERM terminate the process by default: no finally block runs, so
+ * SIGINT, SIGTERM and SIGHUP terminate the process by default: no finally block runs, so
  * the spec the gate had spliced in stays spliced, a mutant stays in the source
  * file, and the run never writes its report. A sweep spends tens of minutes and
  * hundreds of thousands of tokens before that happens, and everything it has
@@ -15,18 +15,24 @@
  * and must never send that second signal through the real process.
  */
 
-import { unlinkSync, writeFileSync } from "node:fs";
+import { readFileSync, unlinkSync, writeFileSync } from "node:fs";
 
 /** POSIX convention: killed by a signal, 128 + SIGINT. */
 export const EXIT_ABORTED = 130;
 
-const SIGNALS: NodeJS.Signals[] = ["SIGINT", "SIGTERM"];
+const SIGNALS: NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
 
 /** A file the run is in the middle of changing, with the bytes to put back. */
 export interface Guarded {
   path: string;
-  /** Undefined means the file did not exist before, so rolling back deletes it. */
-  original: string | undefined;
+  /**
+   * Undefined means the file did not exist before, so rolling back deletes it.
+   * Bytes rather than text for a file read from disk: decoding one that is not
+   * UTF-8 loses what it held.
+   */
+  original: string | Buffer | undefined;
+  /** What the run wrote there. When set, a file that holds anything else was edited by someone and is left alone. */
+  planted?: Buffer;
 }
 
 /** Where the handlers are installed. `process` in production, a fake in tests. */
@@ -49,8 +55,9 @@ export interface AbortWatch {
 export function rollback(files: Guarded[]): void {
   for (const file of files) {
     try {
+      if (file.planted !== undefined && !readFileSync(file.path).equals(file.planted)) continue;
       if (file.original === undefined) unlinkSync(file.path);
-      else writeFileSync(file.path, file.original, "utf8");
+      else writeFileSync(file.path, file.original);
     } catch {
       // Best effort by definition: the process is on its way out and there is
       // nowhere useful to report to.

@@ -826,7 +826,19 @@ describe("runPipeline", () => {
     // The gate's in-flight files are guarded before it runs: the spec it splices
     // into and the source the mutation spot-check rewrites.
     expect(watch.guards[0]?.map((g) => g.path)).toEqual([join(repo.cwd, SPEC), join(repo.cwd, TARGET)]);
-    expect(watch.guards[0]?.[1]?.original).toBe(SOURCE_TEXT);
+    expect(watch.guards[0]?.[1]?.original).toEqual(Buffer.from(SOURCE_TEXT));
+  });
+
+  it("guards the exact bytes of an existing spec that is not UTF-8", async () => {
+    const repo = await fixtureRepo();
+    const bytes = Buffer.from("# caf\xe9\nRSpec.describe Foo do\nend\n", "latin1");
+    await mkdir(join(repo.cwd, "spec/services"), { recursive: true });
+    await writeFile(join(repo.cwd, SPEC), bytes);
+    h.findNearestSpec.mockResolvedValue(SPEC);
+    h.generate.mockResolvedValue(candidate({ wholeFile: false }));
+    const watch = fakeWatch();
+    await run(repo, { dryRun: true, abort: watch });
+    expect(watch.guards[0]?.[0]).toEqual({ path: join(repo.cwd, SPEC), original: bytes });
   });
 
   it("journals an unexpected crash as aborted, with the error as the reason", async () => {

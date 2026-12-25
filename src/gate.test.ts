@@ -687,6 +687,18 @@ describe("evaluate mutation spot-check", () => {
     expect(readFileSync(join(tmp, SPEC), "utf8")).toBe(originalSpec);
   });
 
+  it("puts back the exact bytes of a source and a spec that are not UTF-8", async () => {
+    const latin1 = (text: string): Buffer => Buffer.from(`${text}# caf\xe9\n`, "latin1");
+    const source = writeRel(SOURCE, "");
+    const spec = writeRel(SPEC, "");
+    writeFileSync(source, latin1(MUTABLE));
+    writeFileSync(spec, latin1("RSpec.describe Charger do\nend\n"));
+    const runner = fakeRunner([{ ok: true, coverage: { 2: 1 } }, { ok: false }, { ok: false }]);
+    expect((await evaluate(args({ runner, mutation: on }))).mutation?.tried).toBe(2);
+    expect(readFileSync(source).equals(latin1(MUTABLE))).toBe(true);
+    expect(readFileSync(spec).equals(latin1("RSpec.describe Charger do\nend\n"))).toBe(true);
+  });
+
   it("accepts when min_killed is zero even though every mutant survived", async () => {
     writeRel(SPEC, "RSpec.describe Charger do\nend\n");
     writeRel(SOURCE, MUTABLE);

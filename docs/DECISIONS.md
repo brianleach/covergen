@@ -265,7 +265,7 @@ that run paid for survived.
 
 **Decision.** Each accepted test is written into its spec file as soon as it is accepted. A run
 journal at `.covergen/runs/<id>.json` is rewritten after every gate decision with the accepted
-spec paths, their hashes and the tokens spent. SIGINT and SIGTERM are handled: the in-flight
+spec paths, their hashes and the tokens spent. SIGINT, SIGTERM and SIGHUP are handled: the in-flight
 candidate and any mutant still in a source file are rolled back synchronously, the run stops
 starting new work, writes its report, and exits 130.
 

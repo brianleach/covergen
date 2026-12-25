@@ -5,13 +5,13 @@
  * gaps-demo.test.ts.
  */
 
-import { existsSync, readFileSync } from "node:fs";
-import { cp, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EXIT_ABORTED, watchForAbort, type SignalSource } from "./abort.js";
-import { auditCommand, EXIT_NONE_ACCEPTED, EXIT_OK, type AuditOpts } from "./cli.js";
+import { auditCommand, EXIT_ERROR, EXIT_NONE_ACCEPTED, EXIT_OK, type AuditOpts } from "./cli.js";
 import { findRepo, loadConfig, stateDirFor } from "./config.js";
 import { gapsMarkdown, runGaps, type GapsArgs, type GapsReport } from "./gaps.js";
 import { createLimits } from "./limits.js";
@@ -26,8 +26,23 @@ const PARKING = "src/parking.ts";
 const OWN = "src/parking.test.ts";
 const CLEAN = readFileSync(join(FIXTURES, "audit-gaps", PARKING), "utf8");
 
-async function checkout(): Promise<RepoConfig> {
+const dirs: string[] = [];
+afterAll(async () => {
+  for (const dir of dirs) await rm(dir, { recursive: true, force: true });
+});
+
+// A second signal is re-raised at the process, which here is the test worker.
+beforeEach(() => void vi.spyOn(process, "kill").mockReturnValue(true));
+afterEach(() => void vi.restoreAllMocks());
+
+async function scratch(): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), "covergen-gaps-"));
+  dirs.push(dir);
+  return dir;
+}
+
+async function checkout(): Promise<RepoConfig> {
+  const dir = await scratch();
   await cp(join(FIXTURES, "audit-gaps"), dir, { recursive: true });
   return { ...findRepo(config, "audit-gaps"), root: dir, cwd: dir };
 }
@@ -71,6 +86,16 @@ function suite(repo: RepoConfig, covers: Record<string, number[]>, answer: (call
 
 const gaps = (repo: RepoConfig, runner: Runner, over: Partial<GapsArgs> = {}): Promise<GapsReport> =>
   runGaps({ config, repo, log, limit: 0, limits: createLimits({}), runner, ...over });
+
+/** Stands in for `process`, so no test installs a real handler. */
+function fakeSignals(): { source: SignalSource; fire: (signal: NodeJS.Signals) => void; installed: () => number } {
+  const handlers = new Map<NodeJS.Signals, (signal: NodeJS.Signals) => void>();
+  return {
+    source: { on: (s, h) => handlers.set(s, h), off: (s) => handlers.delete(s) },
+    fire: (signal) => handlers.get(signal)?.(signal),
+    installed: () => handlers.size,
+  };
+}
 
 const planted = (call: Call): boolean => call.source !== CLEAN;
 const whole = (call: Call): boolean => call.files.length === 0;
@@ -140,6 +165,7 @@ describe("runGaps", () => {
     expect(ids(report)).toEqual([`${PARKING}#m4-numeric`]);
     // The one on disk and the missing one: receipt.ts has nothing to plant on.
     expect(report.files).toBe(2);
+    expect(report.unusable).toEqual([{ path: "src/gone.ts", reason: "unreadable" }]);
   });
 
   it("runs nothing for a source whose covered lines offer no bug", async () => {
@@ -189,45 +215,224 @@ describe("runGaps", () => {
   it("stops at the wall-clock ceiling and counts the bugs it did not judge", async () => {
     const repo = await checkout();
     const limits = createLimits({});
-    const { runner } = suite(repo, { [PARKING]: [4, 5], "src/receipt.ts": [5] }, (c) => {
+    const { runner, calls } = suite(repo, { [PARKING]: [4, 5], "src/receipt.ts": [5] }, (c) => {
       if (planted(c)) limits.deadlineAt = 0;
       return {};
     });
     const report = await gaps(repo, runner, { limits });
     expect(report).toMatchObject({ ceilingHit: "minutes", planted: 1, untried: 5 });
     expect(gapsMarkdown(report)).toContain("Stopped early at the wall-clock ceiling: 5 bugs not judged.");
+    // The next source's own spec is not run for nothing.
+    expect(calls.flatMap((c) => c.files)).toEqual([OWN, OWN]);
   });
 
   it("puts the source back on a signal, and judges nothing from the run it interrupted", async () => {
     const repo = await checkout();
-    const handlers = new Map<NodeJS.Signals, (signal: NodeJS.Signals) => void>();
-    const source: SignalSource = { on: (s, h) => handlers.set(s, h), off: (s) => handlers.delete(s) };
+    const signals = fakeSignals();
     let during: string | undefined;
     const { runner, calls } = suite(repo, { [PARKING]: [5] }, (c) => {
       // Once: a second signal is re-raised at the real process.
       if (!planted(c) || during !== undefined) return {};
-      handlers.get("SIGINT")?.("SIGINT");
+      signals.fire("SIGINT");
       during = readFileSync(join(repo.cwd, PARKING), "utf8");
       return {};
     });
-    const report = await gaps(repo, runner, { abort: watchForAbort(source) });
+    const report = await gaps(repo, runner, { abort: watchForAbort(signals.source) });
     expect(during).toBe(CLEAN);
     expect(report).toMatchObject({ aborted: "SIGINT", planted: 0, untried: 4, gaps: [] });
     expect(calls.filter(planted)).toHaveLength(1);
-    expect(handlers.size).toBe(0);
+    expect(signals.installed()).toBe(0);
     expect(gapsMarkdown(report)).toContain("Stopped early by SIGINT: 4 bugs not judged.");
   });
 
   it("runs nothing more after a signal during the first suite run", async () => {
     const repo = await checkout();
-    let fire: ((signal: NodeJS.Signals) => void) | undefined;
-    const source: SignalSource = { on: (_, h) => (fire = h), off: () => undefined };
+    const signals = fakeSignals();
     const { runner, calls } = suite(repo, { [PARKING]: [5] }, () => {
-      fire?.("SIGTERM");
+      signals.fire("SIGTERM");
       return FAILED;
     });
-    expect(await gaps(repo, runner, { abort: watchForAbort(source) })).toMatchObject({ aborted: "SIGTERM", files: 0, planted: 0 });
+    expect(await gaps(repo, runner, { abort: watchForAbort(signals.source) })).toMatchObject({ aborted: "SIGTERM", files: 0, planted: 0 });
     expect(calls).toHaveLength(1);
+  });
+
+  // Root may write anything, so there is no read-only file to skip.
+  it.skipIf(process.getuid?.() === 0)("skips a read-only source, says so, and goes on with the rest", async () => {
+    const repo = await checkout();
+    chmodSync(join(repo.cwd, "src/receipt.ts"), 0o444);
+    const { runner } = suite(repo, { [PARKING]: [4], "src/receipt.ts": [5] }, () => ({}));
+    const report = await gaps(repo, runner);
+    expect(report).toMatchObject({ planted: 1, unusable: [{ path: "src/receipt.ts", reason: "read-only" }] });
+    expect(gapsMarkdown(report)).toContain("Skipped, nothing planted: src/receipt.ts (read-only).");
+  });
+
+  describe("a source that is not UTF-8", () => {
+    /** Line 5 carries a Latin-1 e acute, which is no valid UTF-8 on its own. */
+    const LATIN1 = Buffer.from(CLEAN.replace("return 20;", "return 20; // caf\xe9"), "latin1");
+
+    it("changes nothing but the bug when it plants, and records ids that plant again", async () => {
+      const repo = await checkout();
+      const abs = join(repo.cwd, PARKING);
+      await writeFile(abs, LATIN1);
+      const seen: Buffer[] = [];
+      const { runner } = suite(repo, { [PARKING]: [4, 5] }, () => {
+        seen.push(readFileSync(abs));
+        return {};
+      });
+      const report = await gaps(repo, runner);
+      expect(seen.every((bytes) => bytes.includes(0xe9))).toBe(true);
+      expect(readFileSync(abs).equals(LATIN1)).toBe(true);
+      const prints = Object.fromEntries(report.gaps.map((g) => [g.id, g.fingerprint]));
+      expect((await mutantsById(repo, Object.keys(prints), prints)).moved).toEqual([]);
+      expect(report.gaps.at(-1)?.text).toContain("caf\xe9");
+    });
+
+    it("is put back byte for byte on a first signal, and stays so when a second one kills the process", async () => {
+      const repo = await checkout();
+      const abs = join(repo.cwd, PARKING);
+      await writeFile(abs, LATIN1);
+      const signals = fakeSignals();
+      const after: Buffer[] = [];
+      const { runner } = suite(repo, { [PARKING]: [5] }, () => {
+        if (after.length > 0 || readFileSync(abs).equals(LATIN1)) return {};
+        for (let n = 0; n < 2; n += 1) {
+          signals.fire("SIGINT");
+          after.push(readFileSync(abs));
+        }
+        return {};
+      });
+      await gaps(repo, runner, { abort: watchForAbort(signals.source) });
+      expect(vi.mocked(process.kill).mock.calls).toEqual([[process.pid, "SIGINT"]]);
+      expect(after.map((bytes) => bytes.equals(LATIN1))).toEqual([true, true]);
+      expect(readFileSync(abs).equals(LATIN1)).toBe(true);
+    });
+  });
+
+  describe("a source someone edits during the run", () => {
+    const EDIT = `${CLEAN}// mine\n`;
+
+    it("is left alone when a bug was planted in it, and ends the run", async () => {
+      const repo = await checkout();
+      const { runner, calls } = suite(repo, { [PARKING]: [5], "src/receipt.ts": [5] }, (c) => {
+        if (planted(c)) writeFileSync(join(repo.cwd, PARKING), EDIT);
+        return {};
+      });
+      const report = await gaps(repo, runner);
+      expect(await readFile(join(repo.cwd, PARKING), "utf8")).toBe(EDIT);
+      expect(report).toMatchObject({ edited: { path: PARKING, planted: "line 5, relational: > to <=" }, planted: 0, untried: 5 });
+      // The own spec and the suite for the first bug, and nothing after.
+      expect(calls.filter(planted)).toHaveLength(2);
+      const markdown = gapsMarkdown(report);
+      expect(markdown).toContain("STOPPED. src/parking.ts was changed by something else during the run, so it was left as it is. It may still hold the bug planted there: line 5, relational: > to <=.");
+      expect(markdown).toContain("Every other source file was put back");
+    });
+
+    it("is not planted in when the edit came first", async () => {
+      const repo = await checkout();
+      const { runner } = suite(repo, { [PARKING]: [5] }, (c) => {
+        if (!whole(c)) writeFileSync(join(repo.cwd, PARKING), EDIT);
+        return {};
+      });
+      const report = await gaps(repo, runner);
+      expect(await readFile(join(repo.cwd, PARKING), "utf8")).toBe(EDIT);
+      expect(report).toMatchObject({ edited: { path: PARKING }, untried: 4 });
+      expect(gapsMarkdown(report)).not.toContain("may still hold");
+    });
+
+    it("is left alone by the signal handler too", async () => {
+      const repo = await checkout();
+      const signals = fakeSignals();
+      const { runner, calls } = suite(repo, { [PARKING]: [5] }, (c) => {
+        if (planted(c)) {
+          writeFileSync(join(repo.cwd, PARKING), EDIT);
+          signals.fire("SIGHUP");
+        }
+        return {};
+      });
+      const report = await gaps(repo, runner, { abort: watchForAbort(signals.source) });
+      expect(await readFile(join(repo.cwd, PARKING), "utf8")).toBe(EDIT);
+      expect(report).toMatchObject({ aborted: "SIGHUP", edited: { path: PARKING } });
+      // The signal came during the own spec's run, so the suite is not run for that bug.
+      expect(calls.filter(planted).map((c) => c.files)).toEqual([[OWN]]);
+    });
+  });
+
+  describe("a suite that starts failing by itself", () => {
+    it("is not reported as catching everything", async () => {
+      const repo = await checkout();
+      let broken = false;
+      const { runner, calls } = suite(repo, { [PARKING]: [4, 5], "src/receipt.ts": [5] }, (c) => {
+        if (c.source.includes("> 21")) broken = true;
+        return broken && whole(c) ? FAILED : {};
+      });
+      const report = await gaps(repo, runner);
+      expect(report).toMatchObject({ unreliable: { path: PARKING, command: "the whole suite", output: "AssertionError" }, caught: 0, planted: 3, untried: 3 });
+      expect(ids(report)).toEqual([`${PARKING}#m4-numeric`, `${PARKING}#m5-relational`, `${PARKING}#m5-condition`]);
+      // The suite and the own spec clean, two runs for each of five bugs, the check, and nothing on the next source.
+      expect(calls).toHaveLength(13);
+      const markdown = gapsMarkdown(report);
+      expect(markdown).toContain("UNRELIABLE. After the bugs in src/parking.ts were taken out again, the whole suite still failed");
+      expect(markdown).toContain("3 bugs not judged");
+    });
+
+    it("is noticed when it breaks with a syntax error, which also reads as a bug that did not compile", async () => {
+      const repo = await checkout();
+      let broken = false;
+      const { runner } = suite(repo, { [PARKING]: [5] }, (c) => {
+        if (planted(c)) broken = true;
+        return broken && whole(c) ? { ...FAILED, stderr: "SyntaxError: Unexpected token" } : {};
+      });
+      expect(await gaps(repo, runner)).toMatchObject({ unreliable: { command: "the whole suite" }, notCompiled: 0, planted: 0, untried: 4 });
+    });
+
+    it("is noticed when only the source's own spec broke", async () => {
+      const repo = await checkout();
+      let runs = 0;
+      const { runner } = suite(repo, { [PARKING]: [5] }, (c) => (whole(c) || ++runs === 1 ? {} : FAILED));
+      expect(await gaps(repo, runner)).toMatchObject({ unreliable: { path: PARKING, command: OWN }, caught: 0, planted: 0, untried: 4 });
+    });
+
+    it("names the first command that failed, and runs no other check after it", async () => {
+      const repo = await checkout();
+      let runs = 0;
+      const { runner, calls } = suite(repo, { [PARKING]: [5] }, (c) => (++runs > 2 && (whole(c) || !c.source.includes("> 21")) ? FAILED : {}));
+      expect(await gaps(repo, runner)).toMatchObject({ unreliable: { command: OWN }, caught: 0, untried: 4 });
+      expect(calls.at(-1)?.files).toEqual([OWN]);
+    });
+
+    it("costs one more run of each command that caught something, and none when nothing was caught", async () => {
+      const unplanted = async (answer: (c: Call) => Partial<RunResult>): Promise<string[][]> => {
+        const repo = await checkout();
+        const { runner, calls } = suite(repo, { [PARKING]: [5] }, answer);
+        expect((await gaps(repo, runner)).unreliable).toBeUndefined();
+        return calls.filter((c) => !planted(c)).map((c) => c.files);
+      };
+      expect(await unplanted(() => ({}))).toEqual([[], [OWN]]);
+      expect(await unplanted((c) => (planted(c) ? FAILED : {}))).toEqual([[], [OWN], [OWN]]);
+      expect(await unplanted((c) => (planted(c) && (whole(c) || c.source.includes("> 21")) ? FAILED : {}))).toEqual([[], [OWN], [OWN], []]);
+    });
+
+    it("is not blamed for a failure a signal caused, and the catches it could not check are not counted", async () => {
+      const repo = await checkout();
+      const signals = fakeSignals();
+      let seen = false;
+      const { runner } = suite(repo, { [PARKING]: [5] }, (c) => {
+        if (planted(c)) seen = true;
+        else if (seen) signals.fire("SIGTERM");
+        return seen ? FAILED : {};
+      });
+      const report = await gaps(repo, runner, { abort: watchForAbort(signals.source) });
+      expect(report).toMatchObject({ aborted: "SIGTERM", caught: 0, planted: 0, untried: 4 });
+      expect(report.unreliable).toBeUndefined();
+    });
+  });
+
+  it("says in the report and the JSON what a flaky test does to the list", async () => {
+    const repo = await checkout();
+    const { runner } = suite(repo, { [PARKING]: [4] }, () => ({}));
+    const report = await gaps(repo, runner);
+    expect(report.notes.join(" ")).toContain("with flaky tests this list can be too short");
+    for (const note of report.notes) expect(gapsMarkdown(report)).toContain(note);
   });
 
   it("takes the highest-value source files first under a limit", async () => {
@@ -265,6 +470,8 @@ describe("audit --gaps", () => {
     caught: 3,
     notCompiled: 1,
     untried: 0,
+    unusable: [],
+    notes: [],
     gaps: [{ id: `${PARKING}#m5-logical`, path: PARKING, line: 5, description: "logical: || to &&", text: "if (a || b) return 20;", fingerprint: "0" }],
     ...over,
   });
@@ -291,7 +498,7 @@ describe("audit --gaps", () => {
   }
 
   it("prints the list, writes it beside the audit report, and writes the JSON where asked", async () => {
-    const json = join(await mkdtemp(join(tmpdir(), "covergen-gaps-json-")), "deep", "gaps.json");
+    const json = join(await scratch(), "deep", "gaps.json");
     const { code, out, repo, limit } = await command({ report: json, limit: "3" }, report());
     expect(code).toBe(EXIT_OK);
     expect(limit).toBe(3);
@@ -310,6 +517,13 @@ describe("audit --gaps", () => {
     expect(none.code).toBe(EXIT_NONE_ACCEPTED);
     expect(none.out).toContain("The whole suite caught every one of 4 planted bugs.");
     expect((await command({}, report({ aborted: "SIGTERM" }))).code).toBe(EXIT_ABORTED);
+  });
+
+  it.each([
+    { unreliable: { path: PARKING, command: "the whole suite", output: "boom" }, aborted: "SIGINT" },
+    { edited: { path: PARKING }, aborted: "SIGINT" },
+  ])("exits 1 on a result that needs a person, even with bugs listed: %o", async (over) => {
+    expect((await command({}, report(over))).code).toBe(EXIT_ERROR);
   });
 
   it.each([{ fix: true }, { resume: "run.json" }, { pr: true }, { deep: true }])("refuses to be combined with %o", async (over) => {

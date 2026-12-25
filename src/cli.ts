@@ -217,6 +217,7 @@ export async function auditCommand(args: {
     const path = await writeGaps(config, repo, found, opts.report);
     out(gapsMarkdown(found));
     out(`\nWritten to ${path}\n`);
+    if (found.unreliable || found.edited) return EXIT_ERROR;
     if (found.aborted) return EXIT_ABORTED;
     return found.gaps.length > 0 ? EXIT_OK : EXIT_NONE_ACCEPTED;
   }

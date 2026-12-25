@@ -307,7 +307,7 @@ export async function runAuditFix(args: AuditFixArgs): Promise<AuditFixSummary> 
     const out: Guarded[] = [];
     for (const rel of [spec, ...coveredPaths(covered)]) {
       const abs = join(repo.cwd, rel);
-      out.push({ path: abs, original: await readFile(abs, "utf8").catch(() => undefined) });
+      out.push({ path: abs, original: await readFile(abs).catch(() => undefined) });
     }
     return out;
   };

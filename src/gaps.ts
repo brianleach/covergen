@@ -14,9 +14,14 @@
  * There is no cap on bugs per file: bugs are planted in line order, so a cap
  * would only ever look at the top of a file. The wall-clock ceiling is the
  * bound, and the report counts what it left out.
+ *
+ * A catch is a failing run, and a run can fail for reasons of its own. So after
+ * each file the commands that failed on a bug are run again with nothing
+ * planted, and a failure there throws that file's results out and ends the run:
+ * a suite that broke halfway would otherwise read as one that catches everything.
  */
 
-import { existsSync } from "node:fs";
+import { accessSync, constants, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { watchForAbort, type AbortWatch } from "./abort.js";
@@ -63,10 +68,18 @@ export interface GapsReport {
   caught: number;
   /** Bugs the compiler or parser rejected, which say nothing about the tests. */
   notCompiled: number;
-  /** Bugs a ceiling or a signal left unjudged. */
+  /** Bugs left without a result to trust, whatever stopped the run. */
   untried: number;
   ceilingHit?: LimitKind;
   aborted?: string;
+  /** Sources nothing was planted in because they could not be read or written. */
+  unusable: { path: string; reason: "unreadable" | "read-only" }[];
+  /** A command that failed on a planted bug and then failed with nothing planted. The run stopped there. */
+  unreliable?: { path: string; command: string; output: string };
+  /** A source someone changed during the run. It was left as it is, and the run stopped there. */
+  edited?: { path: string; planted?: string };
+  /** What a reader has to know before trusting the lists above. */
+  notes: string[];
   /** By path, then line. */
   gaps: Gap[];
 }
@@ -84,6 +97,11 @@ export interface GapsArgs {
   abort?: AbortWatch;
 }
 
+const NOTES = [
+  "Some planted bugs change nothing a test could see, so an entry here is a place to look, not a failure.",
+  "A bug counts as caught when a run fails or times out. A test that fails now and then can hide a missed bug, so with flaky tests this list can be too short. One that fails while nothing is planted ends the run as unreliable.",
+];
+
 /** Each source file's covered lines, the most valuable file first. */
 async function coveredFiles(repo: RepoConfig, suite: CoverageMap): Promise<{ path: string; lines: number[] }[]> {
   const covered = new Map<string, number[]>();
@@ -100,6 +118,23 @@ async function coveredFiles(repo: RepoConfig, suite: CoverageMap): Promise<{ pat
   const ranked = await rankByValue({ repo, baseline: swapped, targets: [...covered.keys()] });
   return ranked.map(({ path }) => ({ path, lines: covered.get(path) ?? [] }));
 }
+
+const holds = (abs: string, bytes: Buffer): boolean => {
+  try {
+    return readFileSync(abs).equals(bytes);
+  } catch {
+    return false;
+  }
+};
+
+const writable = (abs: string): boolean => {
+  try {
+    accessSync(abs, constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+};
 
 export async function runGaps(args: GapsArgs): Promise<GapsReport> {
   const watch = args.abort ?? watchForAbort();
@@ -130,6 +165,8 @@ async function findGaps(args: GapsArgs, watch: AbortWatch): Promise<GapsReport> 
     caught: 0,
     notCompiled: 0,
     untried: 0,
+    unusable: [],
+    notes: NOTES,
     gaps: [],
   };
   const finish = (): GapsReport => {
@@ -161,16 +198,27 @@ async function findGaps(args: GapsArgs, watch: AbortWatch): Promise<GapsReport> 
   report.filesSkipped = all.length - files.length;
   const stopped = (): boolean => {
     report.ceilingHit ??= ceilingHit(limits);
-    return watch.aborted() || report.ceilingHit !== undefined;
+    return watch.aborted() || report.ceilingHit !== undefined || report.edited !== undefined || report.unreliable !== undefined;
   };
 
   for (const { path, lines } of files) {
     const abs = join(repo.cwd, path);
     const bytes = await readFile(abs).catch(() => undefined);
-    if (bytes === undefined) continue;
-    const original = bytes.toString("utf8");
+    if (bytes === undefined) {
+      report.unusable.push({ path, reason: "unreadable" });
+      continue;
+    }
+    // Any bytes survive a round trip through latin1, so a source that is not
+    // UTF-8 is planted with nothing changed but the bug.
+    const utf8 = bytes.toString("utf8");
+    const encoding = Buffer.from(utf8).equals(bytes) ? "utf8" : "latin1";
+    const original = bytes.toString(encoding);
     const bugs = generateMutants({ path, language: repo.language, source: original, lines, max: Number.MAX_SAFE_INTEGER });
     if (bugs.length === 0) continue;
+    if (!writable(abs)) {
+      report.unusable.push({ path, reason: "read-only" });
+      continue;
+    }
     if (stopped()) {
       report.untried += bugs.length;
       continue;
@@ -183,36 +231,72 @@ async function findGaps(args: GapsArgs, watch: AbortWatch): Promise<GapsReport> 
     log.info({ repo: repo.name, path, bugs: bugs.length }, "planting bugs");
 
     const originalLines = original.split("\n");
-    watch.guard([{ path: abs, original }]);
-    try {
-      for (const bug of bugs) {
-        if (stopped()) {
-          report.untried += 1;
-          continue;
-        }
-        await writeFile(abs, bug.source, "utf8");
-        let verdict = ownPatience === undefined ? undefined : await run([spec], false, ownPatience);
-        if ((verdict === undefined || verdict.ok) && !watch.aborted()) verdict = await run([], false, suitePatience);
-        // A signal put the source back while the tests ran, so their result is about neither version.
-        if (verdict === undefined || watch.aborted()) {
-          report.untried += 1;
-          continue;
-        }
-        if (!mutantCompiled(verdict)) {
-          report.notCompiled += 1;
-          continue;
-        }
-        report.planted += 1;
-        if (!verdict.ok) {
-          report.caught += 1;
-          continue;
-        }
-        const text = originalLines[bug.line - 1] ?? "";
-        report.gaps.push({ id: qualifiedMutantId(path, bug.id), path, line: bug.line, description: bug.description, text: text.trim(), fingerprint: lineFingerprint(text) });
+    // `mutantsById` fingerprints the line as UTF-8, whatever the file is in.
+    const printLines = utf8.split("\n");
+    let caught = 0;
+    let notCompiled = 0;
+    const failed = { own: false, suite: false };
+    for (const bug of bugs) {
+      if (stopped()) {
+        report.untried += 1;
+        continue;
       }
-    } finally {
-      await writeFile(abs, bytes);
-      watch.guard([]);
+      if (!holds(abs, bytes)) {
+        report.edited = { path };
+        report.untried += 1;
+        continue;
+      }
+      const planted = Buffer.from(bug.source, encoding);
+      let verdict: RunResult | undefined;
+      let own = false;
+      watch.guard([{ path: abs, original: bytes, planted }]);
+      try {
+        // Synchronous, so no signal can land halfway through the write or
+        // between it and the start of the run.
+        writeFileSync(abs, planted);
+        if (ownPatience !== undefined) {
+          verdict = await run([spec], false, ownPatience);
+          own = !verdict.ok;
+        }
+        if (!own && !watch.aborted()) verdict = await run([], false, suitePatience);
+      } finally {
+        if (holds(abs, planted)) writeFileSync(abs, bytes);
+        else if (!holds(abs, bytes)) {
+          report.edited = { path, planted: `line ${bug.line}, ${bug.description}` };
+          log.error({ path, bug: report.edited.planted }, "the source was edited while a bug was planted in it, so it was left as it is");
+        }
+        watch.guard([]);
+      }
+      // A signal or an edit changed the source while the tests ran, so their result is about neither version.
+      if (verdict === undefined || watch.aborted() || report.edited) {
+        report.untried += 1;
+        continue;
+      }
+      if (!verdict.ok) {
+        // A suite that no longer parses reads as a bug that does not, so both are checked.
+        failed[own ? "own" : "suite"] = true;
+        if (mutantCompiled(verdict)) caught += 1;
+        else notCompiled += 1;
+        continue;
+      }
+      report.planted += 1;
+      report.gaps.push({ id: qualifiedMutantId(path, bug.id), path, line: bug.line, description: bug.description, text: (originalLines[bug.line - 1] ?? "").trim(), fingerprint: lineFingerprint(printLines[bug.line - 1] ?? "") });
+    }
+
+    const checks: { command: string; files: string[]; timeoutMs: number }[] = [];
+    if (failed.own && ownPatience !== undefined) checks.push({ command: spec, files: [spec], timeoutMs: ownPatience });
+    if (failed.suite) checks.push({ command: "the whole suite", files: [], timeoutMs: suitePatience });
+    for (const { command, files: only, timeoutMs } of checks) {
+      if (watch.aborted() || report.edited || report.unreliable) break;
+      const again = await run(only, false, timeoutMs);
+      if (!again.ok && !watch.aborted()) report.unreliable = { path, command, output: tailOf(again) ?? `exit ${again.exitCode}` };
+    }
+    if (watch.aborted() || report.edited || report.unreliable) {
+      report.untried += caught + notCompiled;
+    } else {
+      report.notCompiled += notCompiled;
+      report.planted += caught;
+      report.caught += caught;
     }
   }
 
@@ -222,30 +306,41 @@ async function findGaps(args: GapsArgs, watch: AbortWatch): Promise<GapsReport> 
 
 const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? "" : "s"}`;
 
-/** The report, led by how many planted bugs nothing caught. */
+/** The report, led by whatever makes it wrong to trust, then by how many planted bugs nothing caught. */
 export function gapsMarkdown(report: GapsReport): string {
-  const { gaps, planted } = report;
-  const out = [
-    "# Planted bugs no test catches",
-    "",
+  const { gaps, planted, unreliable, edited } = report;
+  const out = ["# Planted bugs no test catches", ""];
+  const left = `${plural(report.untried, "bug")} not judged`;
+  if (unreliable) {
+    out.push(
+      `UNRELIABLE. After the bugs in ${unreliable.path} were taken out again, ${unreliable.command} still failed, so a failing run stopped meaning anything about a bug. The bugs that failed there are not counted, and the run stopped there: ${left}. Make the tests pass again and run this once more.`,
+      "",
+      ...unreliable.output.split("\n").map((line) => `    ${line}`),
+      "",
+    );
+  }
+  if (edited) {
+    const bug = edited.planted ? ` It may still hold the bug planted there: ${edited.planted}. Check that line.` : "";
+    out.push(`STOPPED. ${edited.path} was changed by something else during the run, so it was left as it is.${bug} ${left}.`, "");
+  }
+  out.push(
     planted === 0
       ? "No planted bug was judged."
       : gaps.length === 0
         ? `The whole suite caught every one of ${plural(planted, "planted bug")}.`
         : `The whole suite missed ${gaps.length} of ${plural(planted, "planted bug")}, each on a line it already covers.`,
     "",
-    `${report.repo} (${report.runner}). Source coverage: ${summaryText(report.coverage)}. Every source file was put back, and no test was changed.`,
+    `${report.repo} (${report.runner}). Source coverage: ${summaryText(report.coverage)}. ${edited ? "Every other source file was" : "Every source file was"} put back, and no test was changed.`,
     "",
-  ];
-  if (report.aborted) out.push(`Stopped early by ${report.aborted}: ${plural(report.untried, "bug")} not judged.`, "");
-  else if (report.ceilingHit) out.push(`Stopped early at the wall-clock ceiling: ${plural(report.untried, "bug")} not judged.`, "");
+  );
+  if (report.aborted) out.push(`Stopped early by ${report.aborted}: ${left}.`, "");
+  else if (report.ceilingHit) out.push(`Stopped early at the wall-clock ceiling: ${left}.`, "");
   if (report.filesSkipped > 0) out.push(`${plural(report.filesSkipped, "source file")} of ${report.files} left out by --limit.`, "");
+  if (report.unusable.length > 0) out.push(`Skipped, nothing planted: ${report.unusable.map((u) => `${u.path} (${u.reason})`).join(", ")}.`, "");
   if (report.notCompiled > 0) out.push(`${plural(report.notCompiled, "more bug")} did not compile and ${report.notCompiled === 1 ? "is" : "are"} not counted.`, "");
-  if (gaps.length > 0) {
-    // A list, not a table: a planted `||` would split a table cell.
-    for (const g of gaps) out.push(`- ${g.path}:${g.line} ${g.description}, in: ${g.text}`);
-    out.push("", "Some planted bugs change nothing a test could see, so an entry here is a place to look, not a failure.", "");
-  }
+  // A list, not a table: a planted `||` would split a table cell.
+  if (gaps.length > 0) out.push(...gaps.map((g) => `- ${g.path}:${g.line} ${g.description}, in: ${g.text}`), "");
+  for (const note of report.notes) out.push(note, "");
   return out.join("\n");
 }
 

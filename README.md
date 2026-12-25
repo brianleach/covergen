@@ -159,7 +159,7 @@ To watch the whole loop with no model and no live site, run `npm run demo:explor
 | `--show-prompt` | With `--dry-run`, print the prompt blocks for the top-ranked open flow |
 
 It stops between flows at `sweep.max_tokens_per_run` and `sweep.max_minutes`.
-SIGINT or SIGTERM marks the journal aborted and keeps the specs already written.
+SIGINT, SIGTERM or SIGHUP marks the journal aborted and keeps the specs already written.
 Exit 0 with a spec written, 2 with none, 130 on a signal, 1 when the session check
 fails.
 
@@ -311,13 +311,26 @@ the id and line fingerprint that plant the same bug again:
 - src/parking.ts:5 numeric: 20 to 21, in: if (fee > 20) return 20;
 ```
 
-Three things to know when reading it. Some planted bugs change nothing a test
-could see, so an entry is a place to look, not a failure. A run that times out
-counts as caught, and so does a flaky failure, so the list can be too short but
-each entry on it was run against the whole suite. And there is no cap on bugs per
-file, so on a large repo use `--limit`: the run stops at `sweep.max_minutes` and
-says how many bugs it did not judge. `npm run demo:gaps` shows it on
-`fixtures/audit-gaps`, with the real vitest and no model.
+Things to know when reading it:
+
+- Some planted bugs change nothing a test could see, so an entry is a place to
+  look, not a failure.
+- A run that fails or times out counts as caught, so a test that fails now and
+  then can hide a missed bug and make the list too short. Each entry on the list
+  did pass the whole suite.
+- After each source, what failed on its bugs is run again with nothing planted. If
+  that fails too, those bugs are not counted, the run stops, the report is marked
+  unreliable and the exit code is `1`. A test that fails only now and then
+  can still get past this check.
+- There is no cap on bugs per file, so on a large repo use `--limit`: the run
+  stops at `sweep.max_minutes` and says how many bugs it did not judge.
+- A read-only source is skipped and named in the report.
+- Do not edit the sources while it runs. If one changes under it, the run stops
+  with exit code `1`, leaves that file as it is, and names the bug that may still
+  be in it. A signal and a hard kill are covered in "Killing a run".
+
+`npm run demo:gaps` shows it on `fixtures/audit-gaps`, with the real vitest and no
+model.
 
 What it spends: plain `audit`, `--gaps` and `--pr` call no model. `--fix` calls the
 generator backend once per rewrite plus up to `gate.max_repair_rounds` repairs,
@@ -326,7 +339,7 @@ at most `--max-fixes` rewrites per run, under the run-wide ceilings
 ceiling stops it cleanly, with the rewrites so far on disk and the removals
 skipped. The journal at `<state dir>/runs/<id>.json` is rewritten after every
 decision and names the JSON report the run decided from (written next to it as
-`<id>.audit.json`). On SIGINT or SIGTERM the spec and sources in flight are put
+`<id>.audit.json`). On SIGINT, SIGTERM or SIGHUP the spec and sources in flight are put
 back, the rewrites already written stay, and the command prints the
 `--resume` line; a resume refuses a journal whose specs changed since the run
 wrote them, or whose sources changed since the fix run started: when the fix
@@ -478,7 +491,8 @@ Exit codes: `0` at least one test was accepted, `2` nothing was accepted (a
 normal outcome, not an error), `1` something broke, `130` a signal stopped the run
 (see "Killing a run"). `preflight` exits `0` on OK and `1` on FAIL. `audit` exits
 `0` when it flagged at least one case and `2` when it flagged none; with `--gaps`,
-`0` when it listed at least one bug and `2` when it listed none. `run` and
+`0` when it listed at least one bug, `2` when it listed none, and `1` when the
+suite started failing by itself or a source was edited during the run. `run` and
 `sweep` print a PR body to stdout and also write it to
 `<repo>/.covergen/last-run.md`.
 
@@ -1224,8 +1238,8 @@ else excludes nothing, which is the behavior from before this existed.
 
 ### Killing a run
 
-A long sweep often outlives the patience of whatever launched it. SIGINT and
-SIGTERM are handled rather than fatal:
+A long sweep often outlives the patience of whatever launched it. SIGINT, SIGTERM
+and SIGHUP (a closed terminal) are handled rather than fatal:
 
 - every test already accepted stays in its spec file, because each one is written
   as it is accepted rather than in a batch at the end, and cleanup never takes an
@@ -1239,7 +1253,17 @@ SIGTERM are handled rather than fatal:
 That leaves a dirty checkout of tests that each passed the gate, and
 `.covergen/runs/<id>.json` naming exactly which files those are. They were proven
 one at a time but never together, so review them before committing. A second
-signal is taken literally and kills the process at once.
+signal is taken literally and kills the process at once; the files in flight were
+already put back by the first one.
+
+A hard kill (`kill -9`, the out-of-memory killer, a power cut) cannot be caught, so
+nothing is put back. `run`, `sweep` and `audit` in every mode can then leave a
+planted bug in a source file, and `run`, `sweep` and `audit --fix` can leave an
+unproven test in a spec. To recover, look at
+`git status` and `git diff`: a planted bug is a change to one line that you did not
+make. `git checkout -- <file>` puts a committed file back. If the file also holds
+your own uncommitted work, undo only that line. Committing before a run keeps this
+simple.
 
 A crash leaves the same thing behind, for the same reason: an unexpected error
 mid-run does not un-accept the tests already written, so the journal is closed
