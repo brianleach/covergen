@@ -77,6 +77,11 @@ load. Here it would mean unreviewed generated tests landing in six repos.
 capped by review appetite, not by generation throughput. Repos with a dirty working tree are
 skipped rather than committed into.
 
+**Update.** This no longer holds as written. `sweep --pr`, `audit --pr` and `pr --from` push a
+branch and open a draft PR, and only when that flag is given. Every other command still leaves
+its work in the checkout, and the nightly job still only commits locally. A person still reads
+every generated test before it merges.
+
 ## 6. The Anthropic key never enters process.env
 
 2026-09-02

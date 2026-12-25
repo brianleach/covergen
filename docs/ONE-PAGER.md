@@ -22,8 +22,10 @@ chat-continuation repair rounds, then is frozen and never generated again.
    against the whole suite, loss against a pre-splice run of the same spec.
 4. The repo's own `validate` commands pass with the candidate in place
    (typecheck, lint). A nonzero exit sends the output into a repair round.
-5. It kills at least one mutant. covergen breaks the lines the test just covered,
-   up to 5 mutants, and re-runs. Killing none is rejected as `weak_assertions`.
+5. By default it kills at least two mutants, or the only one when just one could
+   be planted, and 60% of those tried. covergen breaks the lines the test just
+   covered, up to 5 mutants, and re-runs. Killing too few is rejected as
+   `weak_assertions`.
 
 ## What it found on six real repos
 

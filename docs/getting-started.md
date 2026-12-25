@@ -7,8 +7,9 @@ What it is, in thirty seconds: https://brianleach.github.io/covergen/
 Coverage-gated LLM test generation. covergen points at a sibling repo, finds
 uncovered lines, asks Claude for candidate tests, and keeps only the candidates
 that build, pass `gate.k` times in a row, strictly raise line coverage, pass the
-repo's own validate commands, and kill at least one mutant on the lines they
-just covered. Everything else is discarded automatically. No model ever runs in
+repo's own validate commands, and kill enough mutants on the lines they just
+covered: by default at least two, or the only one when just one could be
+planted, and 60% of those tried. Everything else is discarded automatically. No model ever runs in
 CI: generated tests are committed and reviewed like any other code. The design
 follows the published work on Uber AutoCover (ICSE-SEIP 2026), Meta TestGen-LLM,
 and CoverUp. Architecture notes are in `CLAUDE.md`, design notes in
