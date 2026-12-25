@@ -17,9 +17,10 @@
  * since an earlier rewrite in the same file moves every later line.
  */
 
-import { readFile, writeFile } from "node:fs/promises";
+import { writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { watchForAbort, type AbortWatch, type Guarded } from "./abort.js";
+import { stoppable, stoppableGenerators, Stopped, watched, type AbortWatch } from "./abort.js";
 import { auditLead, writeAuditJson, type AuditedCase, type AuditReport } from "./audit.js";
 import { stateDirFor, type Config } from "./config.js";
 import { matchesSources } from "./git.js";
@@ -43,7 +44,7 @@ import type { Logger } from "./logger.js";
 import { createGenerators, type Generators } from "./pipeline.js";
 import { runCmd, type CmdExec } from "./pr.js";
 import { dirtySpecs, keptEntryOf, proposable, proveRemoval, removalEntryOf, specTexts, type KeptCase, type RemovalCandidate } from "./removal.js";
-import { rewriteCase } from "./rewrite.js";
+import { rewriteCase, tokensOf } from "./rewrite.js";
 import { replaceCase } from "./rewrite-gate.js";
 import { coveredPaths } from "./rewrite-prompt.js";
 import type { runCommand } from "./runners/exec.js";
@@ -227,9 +228,13 @@ function rewriteEntry(c: AuditedCase, line: number, outcome: Awaited<ReturnType<
 }
 
 export async function runAuditFix(args: AuditFixArgs): Promise<AuditFixSummary> {
+  return watched(args.abort, (watch) => fixCases(args, watch));
+}
+
+async function fixCases(args: AuditFixArgs, watch: AbortWatch): Promise<AuditFixSummary> {
   const { config, repo, log, limits } = args;
   const exec = args.exec ?? runCmd;
-  const runner = args.runner ?? getRunner(repo.runner);
+  const runner = stoppable(args.runner ?? getRunner(repo.runner), watch);
   const stateDir = stateDirFor(config, repo);
 
   let journal: RunJournal;
@@ -294,26 +299,14 @@ export async function runAuditFix(args: AuditFixArgs): Promise<AuditFixSummary> 
     await writeJournal(path, journal);
   };
 
-  const watch = args.abort ?? watchForAbort();
   const decided = new Set(rewritten.map((e) => caseKey(e.spec, e.case)));
-  let gens = args.generators;
+  let gens: AuditFixArgs["generators"];
   let limit: LimitKind | undefined;
   let capped = false;
   let kept: KeptCase[] = [];
   let removalNote: string | undefined;
 
-  /** The spec and every source a case covers, as they are now, for a signal to put back. */
-  const guardFor = async (spec: string, covered: readonly string[]): Promise<Guarded[]> => {
-    const out: Guarded[] = [];
-    for (const rel of [spec, ...coveredPaths(covered)]) {
-      const abs = join(repo.cwd, rel);
-      out.push({ path: abs, original: await readFile(abs).catch(() => undefined) });
-    }
-    return out;
-  };
-
-  try {
-    await note();
+  const rewriteCases = async (): Promise<void> => {
     for (const c of plan.rewrite) {
       if (decided.has(caseKey(c.spec, c.case))) continue;
       if (watch.aborted()) break;
@@ -326,23 +319,23 @@ export async function runAuditFix(args: AuditFixArgs): Promise<AuditFixSummary> 
         limits.hit = limit;
         break;
       }
-      gens ??= await createGenerators({ config, repo, log, apiKey: args.apiKey });
+      if (!gens) {
+        const made = args.generators ?? (await createGenerators({ config, repo, log, apiKey: args.apiKey }));
+        gens = stoppableGenerators(made, watch);
+      }
 
       const abs = join(repo.cwd, c.spec);
       const text = await readFile(abs, "utf8");
       const now = lineNow(await caseLines(repo, runner, [c.spec]), c);
       const span = blockSpanAt(c.spec, text.split(/\r?\n/), now);
-      watch.guard(await guardFor(c.spec, c.covered ?? []));
-      const outcome = await rewriteCase({ config, repo, runner, target: c, generator: gens.generator, repairer: gens.repairer, exec: args.validateExec });
-      // The gate restored every file it touched, so nothing is at risk until the write below.
-      watch.guard([]);
+      const outcome = await rewriteCase({ config, repo, runner, target: c, generator: gens.generator, repairer: gens.repairer, abort: watch, exec: args.validateExec });
       spent = totalTokens(outcome.tokens);
       // A signal mid-case leaves that case undecided, for a resume to take again.
       if (watch.aborted()) break;
 
       if (outcome.result.status === "accepted" && span) {
         const lines = text.split(/\r?\n/);
-        await writeFile(abs, replaceCase(text, span, outcome.candidate.code, leadingSpace(lines[span.start - 1] ?? "")), "utf8");
+        writeFileSync(abs, replaceCase(text, span, outcome.candidate.code, leadingSpace(lines[span.start - 1] ?? "")));
         specHashes[c.spec] = (await specFileHash(repo.cwd, c.spec)) ?? null;
       }
       const entry = rewriteEntry(c, span?.start ?? now, outcome, config.gate.k);
@@ -351,11 +344,21 @@ export async function runAuditFix(args: AuditFixArgs): Promise<AuditFixSummary> 
       log.info({ repo: repo.name, spec: c.spec, case: c.case, status: entry.status }, "rewrite decided");
       await note();
     }
+  };
 
-    if (!watch.aborted() && !limit && journal.removed === undefined) {
-      const removal = await removeCases();
-      kept = removal.kept;
-      removalNote = removal.note;
+  try {
+    await note();
+    try {
+      await rewriteCases();
+      if (!watch.aborted() && !limit && journal.removed === undefined) {
+        const removal = await removeCases();
+        kept = removal.kept;
+        removalNote = removal.note;
+      }
+    } catch (err) {
+      if (!(err instanceof Stopped)) throw err;
+      // The case in hand stays undecided, for a resume to take again. What it cost is still counted.
+      if (gens) spent = totalTokens(tokensOf(gens.generator, gens.repairer));
     }
 
     const aborted = watch.signal();
@@ -386,14 +389,11 @@ export async function runAuditFix(args: AuditFixArgs): Promise<AuditFixSummary> 
     // journal says so instead of reading `running` forever.
     if (!closed) await note("aborted", err instanceof Error ? err.message : String(err)).catch(() => undefined);
     throw err;
-  } finally {
-    watch.release();
   }
 
   /**
    * Brief 54's removal proof on the tree the rewrites left. Spans are resolved
-   * again by name, and the specs and covered sources are guarded while the
-   * re-check plants bugs and the cut is judged.
+   * again by name.
    */
   async function removeCases(): Promise<{ kept: KeptCase[]; note?: string }> {
     if (plan.remove.length === 0) {
@@ -412,13 +412,7 @@ export async function runAuditFix(args: AuditFixArgs): Promise<AuditFixSummary> 
       journal.removed = [];
       return { kept: [], note: "no removal candidate could be found again by name, so nothing was cut" };
     }
-    const guarded: Guarded[] = [];
-    for (const c of remove) guarded.push(...(await guardFor(c.spec, c.covered ?? [])));
-    watch.guard(guarded);
-    const proof = await proveRemoval({ config, repo, log, runner, report, plan: { remove, repair: [], savedMs: 0 }, texts });
-    watch.guard([]);
-    // A signal during the proof put every guarded file back, so nothing is recorded.
-    if (watch.aborted()) return { kept: [] };
+    const proof = await proveRemoval({ config, repo, log, runner, report, plan: { remove, repair: [], savedMs: 0 }, texts, abort: watch });
     const keptCases = proof.plan.kept ?? [];
     journal.kept = keptCases.map(keptEntryOf);
     if (proof.status !== "proven") {

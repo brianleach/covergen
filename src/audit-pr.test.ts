@@ -11,7 +11,7 @@ import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { AuditedCase, AuditReport } from "./audit.js";
 import type { AuditFixSummary } from "./audit-fix.js";
-import { EXIT_ABORTED } from "./abort.js";
+import { EXIT_ABORTED, watchForAbort } from "./abort.js";
 import { auditCommand, EXIT_OK, type AuditOpts } from "./cli.js";
 import { loadConfig, stateDirFor } from "./config.js";
 import { auditFixBody, journalPath, journalTitle, newJournal, readJournal, specFileHash, writeJournal, type RunJournal } from "./journal.js";
@@ -266,16 +266,22 @@ describe("audit --fix --pr", () => {
     expect(viaFix[0]?.files).toEqual([SPEC, GONE]);
   });
 
-  it("opens nothing for a run a signal stopped, leaving the journal for pr --from", async () => {
+  it.each([
+    ["for a run a signal stopped", "SIGINT"],
+    ["when the signal lands as the run ends", undefined],
+  ] as const)("opens nothing %s, leaving the journal for pr --from", async (_when, aborted) => {
     const repo = await checkout();
-    const summary: AuditFixSummary = { journal: "/j.json", status: "aborted", rewritten: [], removed: [], kept: [], untouched: [], capped: false, tokens: 0, aborted: "SIGINT" };
+    const summary: AuditFixSummary = { journal: "/j.json", status: "aborted", rewritten: [], removed: [], kept: [], untouched: [], capped: false, tokens: 0, aborted };
+    let handler: ((signal: NodeJS.Signals) => void) | undefined;
+    const abort = watchForAbort({ on: (_signal, h) => (handler = h), off: () => undefined });
     const code = await auditCommand({
       config,
       repo,
       log,
       opts: opts(),
       audit: async () => auditReport,
-      fix: async () => summary,
+      fix: async () => (handler?.("SIGINT"), summary),
+      abort,
       openPr: async () => {
         throw new Error("an aborted run must not open a PR");
       },

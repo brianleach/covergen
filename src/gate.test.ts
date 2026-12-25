@@ -2,14 +2,16 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { Stopped, watchForAbort } from "./abort.js";
 import {
   classifyFailure,
-  evaluate,
+  evaluate as evaluateWith,
   mutantCompiled,
   MUTANT_ATTEMPT_FACTOR,
   mutationShortfall,
   spliceBlock,
   tailOf,
+  type EvaluateArgs,
 } from "./gate.js";
 import { parseLcov } from "./lcov.js";
 import type {
@@ -22,6 +24,9 @@ import type {
   RunnerName,
   Segment,
 } from "./types.js";
+
+/** The gate under a watch no signal reaches. */
+const evaluate = (args: Omit<EvaluateArgs, "abort">) => evaluateWith({ ...args, abort: watchForAbort({ on: () => undefined, off: () => undefined }) });
 
 let tmp: string;
 
@@ -211,6 +216,63 @@ describe("spliceBlock", () => {
     const out = spliceBlock("# empty spec\n", "it 'b' do\nend", "rspec");
     expect(out).toContain("# empty spec");
     expect(out.trimEnd().endsWith("end")).toBe(true);
+  });
+});
+
+describe("evaluate on a signal", () => {
+  const sourceBytes = Buffer.from("# caf\xe9\r\ndef charge\n  pay if amount > 1\nend\n", "latin1");
+  const specBytes = Buffer.from("# caf\xe9\nRSpec.describe Charger do\nend\n", "latin1");
+
+  /** A signal lands while run number `at` is going; what is on disk is read straight after it. */
+  async function stoppedAt(at: number, specPath = SPEC) {
+    mkdirSync(join(tmp, "app/services"), { recursive: true });
+    writeFileSync(join(tmp, SOURCE), sourceBytes);
+    if (specPath === SPEC) {
+      mkdirSync(join(tmp, "spec/services"), { recursive: true });
+      writeFileSync(join(tmp, SPEC), specBytes);
+    }
+    let handler: ((signal: NodeJS.Signals) => void) | undefined;
+    const abort = watchForAbort({ on: (_signal, h) => (handler = h), off: () => undefined });
+    const inner = fakeRunner([{ ok: true, coverage: { 1: 1, 2: 1, 3: 1 } }, { ok: true }, { ok: false }], "rspec", specPath);
+    const disk = () => [SOURCE, specPath].map((rel) => readFileSync(join(tmp, rel)));
+    let after: Buffer[] | undefined;
+    const runner: Runner = {
+      ...inner,
+      run: async (repo, opts) => {
+        const out = await inner.run(repo, opts);
+        if (inner.calls.length === at) {
+          handler?.("SIGINT");
+          after = disk();
+        }
+        return out;
+      },
+    };
+    const gate = evaluateWith({
+      repo: repoFor(),
+      runner,
+      candidate: candidateFor({ specPath }),
+      baseline: baselineOf({ 1: 1, 2: 0, 3: 0 }),
+      sourceRel: SOURCE,
+      opts: { k: 2, timeoutMs: 1000 },
+      mutation: { enabled: true, maxMutants: 5, minKilled: 1, minKilledRatio: 0, timeoutMs: 1000 },
+      abort,
+    });
+    await expect(gate).rejects.toThrow(Stopped);
+    return { seen: inner.sourceSeen, after, end: disk(), runs: inner.calls.length };
+  }
+
+  it("puts both files back at once and plants no further bug", async () => {
+    const { seen, after, end, runs } = await stoppedAt(3);
+    expect(seen[2]).not.toBe(sourceBytes.toString("utf8"));
+    expect(after).toEqual([sourceBytes, specBytes]);
+    expect(end).toEqual([sourceBytes, specBytes]);
+    expect(runs).toBe(3);
+  });
+
+  it("puts back a source that holds its own tests, not the candidate that was in it", async () => {
+    const { after, end } = await stoppedAt(3, SOURCE);
+    expect(after).toEqual([sourceBytes, sourceBytes]);
+    expect(end).toEqual([sourceBytes, sourceBytes]);
   });
 });
 

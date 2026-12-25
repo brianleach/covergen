@@ -26,8 +26,9 @@
  * or a source file with a bug in it.
  */
 
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { join, relative } from "node:path";
+import { plant, snapshot, stoppable, watched, type AbortWatch, type Planted } from "./abort.js";
 import { stateDirFor, type Config } from "./config.js";
 import { matchesSources } from "./git.js";
 import { MUTANT_ATTEMPT_FACTOR } from "./gate.js";
@@ -134,6 +135,8 @@ export interface RemovalArgs {
   openPr?: typeof openDraftPrs;
   exec?: CmdExec;
   now?: Date;
+  /** The command's signal watch. A signal before the cut is proven puts it back and throws `Stopped`. */
+  abort?: AbortWatch;
 }
 
 export interface RemovalOutcome {
@@ -220,7 +223,7 @@ async function remeasure(config: Config, repo: RepoConfig, runner: Runner, c: Au
  * A report from a covergen that recorded no covered lines is measured again
  * first, and a case whose coverage cannot be measured is kept, not guessed at.
  */
-export async function recheckPlan(config: Config, repo: RepoConfig, runner: Runner, plan: RemovalPlan): Promise<RemovalPlan> {
+export async function recheckPlan(config: Config, repo: RepoConfig, runner: Runner, plan: RemovalPlan, abort: AbortWatch): Promise<RemovalPlan> {
   const remove: RemovalCandidate[] = [];
   const kept: KeptCase[] = [];
   const max = config.mutation.max_mutants * MUTANT_ATTEMPT_FACTOR;
@@ -231,7 +234,7 @@ export async function recheckPlan(config: Config, repo: RepoConfig, runner: Runn
       continue;
     }
     // Every compiled bug counts here, so attempts are bounded only by what the operators can produce.
-    const bugs = await plantBugs(repo, runner, c.spec, c.case, covered, { max, attempts: Number.MAX_SAFE_INTEGER }, config.mutation.timeout_ms);
+    const bugs = await plantBugs(repo, runner, c.spec, c.case, covered, { max, attempts: Number.MAX_SAFE_INTEGER, abort }, config.mutation.timeout_ms);
     if (bugs.caught > 0) {
       kept.push({ candidate: c, caught: bugs.caught, rechecked: bugs.planted, reason: `kept: caught ${bugs.caught} on the re-check` });
       continue;
@@ -277,16 +280,19 @@ export interface ProveRemovalArgs {
   plan: RemovalPlan;
   /** Every planned spec's text as it is in the checkout now, which a revert puts back. */
   texts: Map<string, string>;
+  /** A signal before the cut is proven puts every file back and throws `Stopped`. */
+  abort: AbortWatch;
 }
 
 /**
  * The re-check, the cut and the suite comparison, shared by `audit --pr` and
  * `audit --fix` so the two cannot judge a removal differently. A cut that is
- * not proven is put back in a finally.
+ * not proven is put back.
  */
 export async function proveRemoval(args: ProveRemovalArgs): Promise<RemovalProof> {
-  const { config, repo, log, runner, report, texts } = args;
-  const plan = await recheckPlan(config, repo, runner, args.plan);
+  const { config, repo, log, report, texts, abort } = args;
+  const runner = stoppable(args.runner, abort);
+  const plan = await recheckPlan(config, repo, runner, args.plan, abort);
   for (const k of plan.kept ?? []) log.info({ repo: repo.name, spec: k.candidate.spec, case: k.candidate.case, reason: k.reason }, "removal candidate kept");
   if (plan.remove.length === 0) return { status: "none", reason: "every proposed case was kept by the re-check, so nothing was cut", plan, specs: [] };
 
@@ -297,18 +303,14 @@ export async function proveRemoval(args: ProveRemovalArgs): Promise<RemovalProof
 
   const specs = [...new Set(plan.remove.map((c) => c.spec))];
   let reason: string | undefined;
-  let keep = false;
-  // Bytes, not `texts`: a file that is not UTF-8 does not survive being decoded and written back.
-  const originals = new Map<string, Buffer>();
+  const cuts: Planted[] = [];
   try {
     for (const spec of specs) {
       const cut = plan.remove.filter((c) => c.spec === spec);
       const all = report.repos.flatMap((r) => r.auditedCases).filter((c) => c.spec === spec);
-      const abs = join(repo.cwd, spec);
-      originals.set(abs, await readFile(abs));
       // A file whose every case was cut has nothing left to run.
-      if (cut.length === all.length) await rm(abs, { force: true });
-      else await writeFile(abs, cutSpans(texts.get(spec) ?? "", cut), "utf8");
+      const left = cut.length === all.length ? undefined : cutSpans(texts.get(spec) ?? "", cut);
+      cuts.push(plant(abort, snapshot(join(repo.cwd, spec)), left));
     }
     const after = await suiteCoverage(config, repo, runner, "after the cut");
     if ("reason" in after) {
@@ -320,9 +322,14 @@ export async function proveRemoval(args: ProveRemovalArgs): Promise<RemovalProof
       const lost = [...before.lines].filter((k) => !after.lines.has(k));
       if (lost.length > 0) reason = `the cut lost ${plural(lost.length, "covered line")} (${lostList(lost)}), so every file was put back`;
     }
-    keep = reason === undefined;
-  } finally {
-    if (!keep) for (const [abs, bytes] of originals) await writeFile(abs, bytes);
+    // In one step with letting go of the files: a signal before this put the cut
+    // back, and one after it finds a cut the caller is about to journal.
+    abort.check();
+    if (reason === undefined) for (const cut of cuts) cut.keep();
+    else for (const cut of cuts) cut.undo();
+  } catch (err) {
+    for (const cut of cuts) cut.undo();
+    throw err;
   }
   return reason === undefined ? { status: "proven", plan, specs } : { status: "reverted", reason, plan, specs };
 }
@@ -334,6 +341,10 @@ export async function proveRemoval(args: ProveRemovalArgs): Promise<RemovalProof
  * the PR is built the same way `pr --from` builds it.
  */
 export async function runRemoval(args: RemovalArgs): Promise<RemovalOutcome> {
+  return watched(args.abort, (watch) => removeAndOpen(args, watch));
+}
+
+async function removeAndOpen(args: RemovalArgs, abort: AbortWatch): Promise<RemovalOutcome> {
   const { config, repo, log, report } = args;
   const exec = args.exec ?? runCmd;
   const runner = args.runner ?? getRunner(repo.runner);
@@ -348,7 +359,7 @@ export async function runRemoval(args: RemovalArgs): Promise<RemovalOutcome> {
   const dirty = await dirtySpecs(repo, [...new Set(proposed.remove.map((c) => c.spec))], exec);
   if (dirty.length > 0) return none(proposed, `uncommitted changes on ${dirty.join(", ")}: commit or stash them and run the audit again`);
 
-  const proof = await proveRemoval({ config, repo, log, runner, report, plan: proposed, texts });
+  const proof = await proveRemoval({ config, repo, log, runner, report, plan: proposed, texts, abort });
   const plan = proof.plan;
   if (proof.status === "none") return none(plan, proof.reason ?? "nothing was cut");
 

@@ -202,8 +202,9 @@ describe("isEntryPoint", () => {
       expect(process.exitCode).toBe(EXIT_ABORTED);
       const written = out.mock.calls.map((c) => String(c[0])).join("");
       expect(written).toContain("PR BODY");
-      expect(written).toContain("1 accepted test is on disk, not rolled back.");
-      expect(written).toContain("covergen pr --from /tmp/j.json");
+      // A dry run took its accepted test back, so there is none to open a PR for.
+      expect(written).toContain("This was a dry run, so no test was left on disk.");
+      expect(written).not.toContain("covergen pr --from");
       expect(runPipeline).toHaveBeenCalledWith(
         expect.objectContaining({ repo, targets: ["src/a.ts"], dryRun: true, fast: false, refreshBaseline: false }),
       );

@@ -10,8 +10,7 @@
  * in memory per file and written once.
  */
 
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { formatUsd } from "./cost.js";
 import { limitNote } from "./limits.js";
@@ -122,15 +121,15 @@ export async function applyAccepted(repo: RepoConfig, candidates: Candidate[]): 
         skipped.push({ spec, reason: "spec file does not exist and candidate is not a whole file" });
         continue;
       }
-      current = await readFile(abs, "utf8");
+      current = readFileSync(abs, "utf8");
     }
     pending.set(spec, spliceForRunner(repo.runner, current, candidate.code));
   }
 
   for (const [spec, content] of pending) {
     const abs = resolve(repo.cwd, spec);
-    await mkdir(dirname(abs), { recursive: true });
-    await writeFile(abs, content, "utf8");
+    mkdirSync(dirname(abs), { recursive: true });
+    writeFileSync(abs, content);
     written.push(spec);
   }
 

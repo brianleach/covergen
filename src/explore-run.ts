@@ -20,7 +20,7 @@
 import { existsSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { watchForAbort, type AbortWatch } from "./abort.js";
+import { stoppableGenerators, Stopped, watchForAbort, type AbortWatch } from "./abort.js";
 import { stateDirFor, type Config } from "./config.js";
 import {
   blockedReason,
@@ -204,8 +204,7 @@ export async function runExplore(args: ExploreRunArgs): Promise<ExploreSummary> 
 
   const oneFlow = async (flow: Flow): Promise<FlowVerdict> => {
     if (!generator || !repairer) throw new Error("explore: no generator was built");
-    const gen = generator;
-    const fix = repairer;
+    const { generator: gen, repairer: fix } = stoppableGenerators({ generator, repairer }, watch);
     const specPath = flowSpecPath(flow.route, explore.specDir, exists);
     taken.add(specPath);
     const blocks = buildFlowPromptBlocks({
@@ -220,6 +219,7 @@ export async function runExplore(args: ExploreRunArgs): Promise<ExploreSummary> 
     try {
       candidate = await generateFlowCandidate(gen, blocks, flow, specPath);
     } catch (err) {
+      watch.check();
       log.warn({ route: flow.route, err: scrub(String(err)) }, "generation failed");
       return { route: flow.route, status: "frozen" };
     }
@@ -234,6 +234,7 @@ export async function runExplore(args: ExploreRunArgs): Promise<ExploreSummary> 
         acceptedThisRun,
         baseUrl,
         storageStatePath,
+        abort: watch,
         exec: args.exec,
         log: (line) => log.debug({ route: flow.route }, line),
       });
@@ -261,6 +262,8 @@ export async function runExplore(args: ExploreRunArgs): Promise<ExploreSummary> 
       if (/already exists/.test(String(err))) return { route: flow.route, status: SPEC_EXISTS };
       throw err;
     }
+    // A repair the signal refused reads as a frozen flow, which is no verdict on it.
+    watch.check();
     if (result.status !== "accepted" || !result.actionRemoval) {
       return { route: flow.route, status: result.status, ...(result.line ? { line: result.line } : {}) };
     }
@@ -314,8 +317,10 @@ export async function runExplore(args: ExploreRunArgs): Promise<ExploreSummary> 
       await noteJournal();
     }
   } catch (err) {
-    await noteJournal("aborted", `error: ${scrub(err instanceof Error ? err.message : String(err))}`);
-    throw err;
+    if (!(err instanceof Stopped)) {
+      await noteJournal("aborted", `error: ${scrub(err instanceof Error ? err.message : String(err))}`);
+      throw err;
+    }
   } finally {
     watch.release();
   }

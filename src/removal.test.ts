@@ -6,10 +6,11 @@
  * the line spans, the cut, the restores and the journal.
  */
 
-import { cp, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdir, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { Stopped, watchForAbort } from "./abort.js";
 import { runAudit, type AuditReport, type AuditedCase } from "./audit.js";
 import { planFixes } from "./audit-fix.js";
 import { findRepo, loadConfig } from "./config.js";
@@ -226,6 +227,62 @@ describe("runRemoval", () => {
     expect(outcome.status).toBe("reverted");
     expect(outcome.reason).toBe("the cut lost 1 covered line (src/rates.ts:11), so every file was put back");
     expect(await readFile(join(repo.cwd, SPEC), "utf8")).toBe(before);
+  });
+
+  describe("on a signal", () => {
+    /** The signal lands once `when` is true of a run, before that run's result comes back. */
+    async function signalled(when: (opts: RunOptions, spec: string) => boolean, suite: Script["suite"] = [ALL, ALL], late = false) {
+      const repo = await checkout();
+      const abs = join(repo.cwd, SPEC);
+      await chmod(abs, 0o640);
+      const before = await readFile(abs);
+      const { runner, calls } = scripted(repo.cwd, { suite });
+      let handler: ((signal: NodeJS.Signals) => void) | undefined;
+      const abort = watchForAbort({ on: (_signal, h) => (handler = h), off: () => undefined });
+      let after: Buffer | undefined;
+      const wrapped: Runner = {
+        ...runner,
+        run: async (r, opts) => {
+          if (when(opts, await readFile(abs, "utf8"))) {
+            handler?.("SIGINT");
+            after = await readFile(abs);
+          }
+          const out = await runner.run(r, opts);
+          if (!late || !opts.coverage || calls.filter((c) => c.coverage).length < 2) return out;
+          // Read once the run is over, which is as late as the signal can come before the verdict.
+          return Object.defineProperty({ ...out }, "lcovPath", { get: () => (abort.aborted() || handler?.("SIGINT"), out.lcovPath) });
+        },
+      };
+      const removal = runRemoval({ config, repo, log, report: report(), minSavingsMs: 0, runner: wrapped, exec: noExec, openPr: refuse, abort });
+      return { abs, before, removal, calls, after: () => after };
+    }
+
+    it("puts an unproven cut back at once, and records no removal", async () => {
+      const s = await signalled((opts, spec) => opts.coverage && !spec.includes("leaves its arguments alone"));
+      await expect(s.removal).rejects.toThrow(Stopped);
+      expect(s.after()).toEqual(s.before);
+      expect(await readFile(s.abs)).toEqual(s.before);
+      expect((await stat(s.abs)).mode & 0o777).toBe(0o640);
+    });
+
+    it("gives no verdict on a suite run the signal broke", async () => {
+      const s = await signalled((opts) => opts.coverage, [{ ok: false, exitCode: 1 }]);
+      await expect(s.removal).rejects.toThrow(Stopped);
+      expect(await readFile(s.abs)).toEqual(s.before);
+    });
+
+    it("puts the cut back when it lands after the last run and before the verdict", async () => {
+      const s = await signalled(() => false, [ALL, ALL], true);
+      await expect(s.removal).rejects.toThrow(Stopped);
+      expect(await readFile(s.abs)).toEqual(s.before);
+    });
+
+    it("cuts nothing when it lands while the case is checked again", async () => {
+      const s = await signalled((opts) => !opts.coverage);
+      await expect(s.removal).rejects.toThrow(Stopped);
+      expect(s.calls).toHaveLength(1);
+      expect(await readFile(s.abs)).toEqual(s.before);
+    });
   });
 
   it("measures the before set on the checkout, not from the report's count", async () => {

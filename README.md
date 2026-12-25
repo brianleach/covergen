@@ -489,7 +489,7 @@ that row and the total vary and are not checked. `src/untested-demo.test.ts` run
 
 Exit codes: `0` at least one test was accepted, `2` nothing was accepted (a
 normal outcome, not an error), `1` something broke, `130` a signal stopped the run
-(see "Killing a run"). `preflight` exits `0` on OK and `1` on FAIL. `audit` exits
+(see "Killing a run", which also lists the two other codes plain `audit` uses). `preflight` exits `0` on OK and `1` on FAIL. `audit` exits
 `0` when it flagged at least one case and `2` when it flagged none; with `--gaps`,
 `0` when it listed at least one bug, `2` when it listed none, and `1` when the
 suite started failing by itself or a source was edited during the run. `run` and
@@ -1238,41 +1238,36 @@ else excludes nothing, which is the behavior from before this existed.
 
 ### Killing a run
 
-SIGINT, SIGTERM and SIGHUP (a closed terminal) are handled while `run` or `sweep` is
-writing and gating tests. After one signal there:
+SIGINT, SIGTERM and SIGHUP (a closed terminal) are handled by every command that
+plants bugs or tries out tests: `run`, `sweep`, `audit`, `compare` and `explore`.
+After one signal:
 
-- the source is put back byte for byte;
-- the test at the gate is dropped, whatever the gate says about it afterwards, so no
-  test is kept that the gate had not passed;
+- a planted bug comes out, the source is byte for byte what it was, and no other bug
+  goes in;
+- the test at the gate is dropped, so no test is kept that the gate had not passed;
+- no new model call starts, and `sweep --all` goes on to no other repo. A model call or
+  a test run already under way is waited for;
 - tests accepted before the signal stay in their spec files, and
-  `.covergen/runs/<id>.json` names them. They were proven one at a time but never
-  together, so review them before committing.
+  `.covergen/runs/<id>.json` names them. Unless the final combined check had finished,
+  they were proven one at a time but never together, so review them before committing.
+  A `--dry-run` leaves none;
+- `sweep --pr` still opens the draft PR for the tests it had accepted;
+- `audit --fix` keeps the rewrites it had accepted and prints the `--resume` line. A
+  removal it had not finished proving is put back.
 
-The process exits `130` once the checks in hand are done, which can take a while.
-Wait for it: a second signal kills it at once and can leave a planted bug in a source
-file or an unproven test in a spec.
+The process exits `130` once the work in hand is done, which can take a while. Plain
+`audit`, with `--deep` or `--pr` too, writes no report and exits `130` on SIGINT, `143`
+on SIGTERM and `129` on SIGHUP.
 
-Not handled yet:
-
-- A signal during the final combined check is ignored. The run finishes and exits as
-  usual, and `sweep --all` goes on to the next repo.
-- After a signal during a repair round, more model calls can follow before the run
-  stops. The test is still dropped.
-- A signal during the first whole-suite run ends the process at once, with no
-  journal. Nothing was written yet.
-- `audit --fix` puts the files in hand back on one signal and keeps the rewrites it
-  had accepted, but a signal while it re-checks the tests it is about to remove can
-  leave a removal the journal does not name.
-- Plain `audit`, with `--deep` or `--pr` too, and the audit that `--fix` runs first
-  do not handle signals. One can leave a planted bug in a source file.
-
-`audit --gaps` is safe on one signal and on two.
+A second signal ends the process at once. It leaves no planted bug and no unproven test
+either, but the journal can still say `running` and a test runner that was started can
+go on for a while by itself.
 
 A hard kill (`kill -9`, the out-of-memory killer, a power cut) cannot be caught, so any
-command that plants bugs can leave one behind. To recover from that, or from a case
-above, look at `git status` and `git diff`: a planted bug is a change to one line that
-you did not make. `git checkout -- <file>` puts a committed file back. If the file also
-holds your own uncommitted work, undo only that line.
+command that plants bugs can leave one behind. To recover, look at `git status` and
+`git diff`: a planted bug is a change to one line that you did not make.
+`git checkout -- <file>` puts a committed file back. If the file also holds your own
+uncommitted work, undo only that line.
 
 A crash also keeps the tests already accepted, and closes the journal as
 `status: aborted` with the error as its reason. A run that reaches the end and finds

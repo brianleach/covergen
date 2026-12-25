@@ -10,6 +10,7 @@
 
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
+import { Stopped, watched, type AbortWatch } from "./abort.js";
 import { coveredTargets, openPrCover, type OpenPrCover } from "./backlog.js";
 import { refreshBase } from "./base.js";
 import type { Config } from "./config.js";
@@ -49,6 +50,8 @@ export interface TargetArgs {
   cover?: OpenPrCover;
   /** Filled in with the targets `cover` dropped, so the run summary can say so. */
   excluded?: string[];
+  /** The command's signal watch. A signal while the targets are ordered ends that with `Stopped`. */
+  abort?: AbortWatch;
 }
 
 /** The sweep target list for one repo, ordered and capped. Shared by --repo and --all. */
@@ -82,7 +85,7 @@ export async function sweepTargets(args: TargetArgs): Promise<string[]> {
   // Order before the cap, or the cap decides which files matter by filename.
   if (order !== "glob" && targets.length > 1) {
     const rank = order === "value" ? orderTargetsByValue : orderTargetsByGap;
-    targets = await rank({ config, repo, targets, log, refreshBaseline: args.refreshBaseline });
+    targets = await rank({ config, repo, targets, log, refreshBaseline: args.refreshBaseline, abort: args.abort });
   }
   if (targets.length > limit) {
     log.info({ repo: repo.name, matched: targets.length, limit }, "capping targets at the limit");
@@ -202,6 +205,10 @@ export function totalMutation(repos: RepoReport[]): MutationScore {
 
 /** Run every sweepable repo in config order under one set of ceilings. */
 export async function sweepAll(args: SweepAllArgs): Promise<SweepReport> {
+  return watched(args.abort, (watch) => sweepRepos(args, watch));
+}
+
+async function sweepRepos(args: SweepAllArgs, watch: AbortWatch): Promise<SweepReport> {
   const { config, log, limits } = args;
   const runOne = args.runOne ?? runPipeline;
   const openPr = args.openPr ?? openDraftPrs;
@@ -215,6 +222,7 @@ export async function sweepAll(args: SweepAllArgs): Promise<SweepReport> {
   for (const repo of config.repos) {
     // A killed run ends the sweep: the process is going away, and starting the
     // next repo would only buy work it cannot finish.
+    abortedBy ??= watch.signal();
     if (abortedBy) break;
     const repoStarted = Date.now();
     /** This repo's finished run, kept so a failure after it still reports what the gate decided. */
@@ -277,7 +285,7 @@ export async function sweepAll(args: SweepAllArgs): Promise<SweepReport> {
       // the loop is exercised without a `gh`.
       const cover = args.cover ?? (args.pr && !args.dryRun ? await openPrCover(repo) : undefined);
       const excluded: string[] = [];
-      const targets = await sweepTargets({ ...args, repo, cover, excluded });
+      const targets = await sweepTargets({ ...args, repo, cover, excluded, abort: watch });
       if (targets.length === 0) {
         const backlog = excluded.length > 0;
         add({
@@ -304,6 +312,7 @@ export async function sweepAll(args: SweepAllArgs): Promise<SweepReport> {
         refreshBaseline: args.refreshBaseline,
         baseSha,
         limits,
+        abort: watch,
       });
       ran = summary;
       abortedBy = summary.aborted;
@@ -351,6 +360,10 @@ export async function sweepAll(args: SweepAllArgs): Promise<SweepReport> {
       log.info({ repo: repo.name, urls, parts: urls.length }, urls.length === 1 ? "draft PR opened" : "draft PRs opened");
       add({ ...base, status: "ran", prUrl: urls[0], prUrls: urls, reverify: mergeReverify(results) });
     } catch (err) {
+      if (err instanceof Stopped) {
+        add({ ...empty, status: "skipped", reason: err.message, aborted: err.signal });
+        continue;
+      }
       const reason = err instanceof Error ? err.message : String(err);
       log.error({ repo: repo.name, err: reason }, "repo failed, continuing with the next one");
       // A repo can fail after its candidates were gated: the combined specs did
@@ -380,7 +393,7 @@ export async function sweepAll(args: SweepAllArgs): Promise<SweepReport> {
     tokens: repos.reduce((sum, r) => sum + r.tokens, 0),
     mutation: totalMutation(repos),
     ceilingHit: limits.hit,
-    abortedBy,
+    abortedBy: abortedBy ?? watch.signal(),
     repos,
   };
 }

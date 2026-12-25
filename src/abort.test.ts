@@ -1,9 +1,10 @@
-import { existsSync } from "node:fs";
+import { chmodSync, existsSync, statSync } from "node:fs";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { rollback, watchForAbort, type SignalSource } from "./abort.js";
+import { plant, rollback, signalExitCode, snapshot, stoppable, stoppableGenerators, Stopped, watched, watchForAbort, type SignalSource } from "./abort.js";
+import type { RunResult, Runner } from "./types.js";
 
 /** A stand-in for `process`, so no test ever installs a real signal handler. */
 function fakeSource(): SignalSource & { raise: (signal: NodeJS.Signals) => void; installed: () => number } {
@@ -136,3 +137,145 @@ describe("watchForAbort", () => {
     expect(host.installed()).toBe(0);
     expect(watch.signal()).toBe("SIGINT");
   });
+
+describe("plant", () => {
+  async function planted() {
+    const path = join(await scratch(), "foo.rb");
+    const original = Buffer.from("# caf\xe9\r\n", "latin1");
+    await writeFile(path, original);
+    chmodSync(path, 0o640);
+    const host = fakeSource();
+    return { path, original, host, watch: watchForAbort(host) };
+  }
+  const mode = (path: string): number => statSync(path).mode & 0o777;
+
+  it("changes the file, and puts the exact bytes and mode back", async () => {
+    const { path, original, watch } = await planted();
+    const bug = plant(watch, snapshot(path), "bug\n");
+    expect(await readFile(path, "utf8")).toBe("bug\n");
+    bug.undo();
+    expect(await readFile(path)).toEqual(original);
+    expect(mode(path)).toBe(0o640);
+  });
+
+  it("gives a file that was taken away its bytes and mode back", async () => {
+    const { path, original, watch } = await planted();
+    const cut = plant(watch, snapshot(path), undefined);
+    expect(existsSync(path)).toBe(false);
+    cut.undo();
+    expect(await readFile(path)).toEqual(original);
+    expect(mode(path)).toBe(0o640);
+  });
+
+  it("writes nothing once a signal has arrived", async () => {
+    const { path, original, host, watch } = await planted();
+    host.raise("SIGTERM");
+    expect(() => plant(watch, snapshot(path), "bug\n")).toThrow(new Stopped("SIGTERM"));
+    expect(await readFile(path)).toEqual(original);
+  });
+
+  it("puts back a file changed twice as it first was, newest change first", async () => {
+    const { path, original, host, watch } = await planted();
+    // A test inside its source file: the candidate goes in, then a bug on top of it.
+    const candidate = plant(watch, snapshot(path), "candidate\n");
+    const bug = plant(watch, snapshot(path), "bug\n");
+    host.raise("SIGINT");
+    expect(await readFile(path)).toEqual(original);
+    bug.undo();
+    candidate.undo();
+    expect(await readFile(path)).toEqual(original);
+  });
+
+  it("does not write over an edit made after the signal put the file back", async () => {
+    const { path, host, watch } = await planted();
+    const bug = plant(watch, snapshot(path), "bug\n");
+    host.raise("SIGINT");
+    await writeFile(path, "someone's edit\n");
+    bug.undo();
+    expect(await readFile(path, "utf8")).toBe("someone's edit\n");
+  });
+
+  it("stops guarding a file once its change is undone or kept", async () => {
+    const { path, host, watch } = await planted();
+    plant(watch, snapshot(path), "bug\n").undo();
+    plant(watch, snapshot(path), "kept\n").keep();
+    host.raise("SIGINT");
+    expect(await readFile(path, "utf8")).toBe("kept\n");
+  });
+});
+
+describe("stoppable", () => {
+  const ok: RunResult = { ok: true, exitCode: 0, stdout: "", stderr: "", durationMs: 1 };
+  function runnerOn(run: () => Promise<RunResult>) {
+    const host = fakeSource();
+    const inner = { name: "vitest", preflight: async () => undefined, run, specPathFor: (_r: unknown, s: string) => s } as unknown as Runner;
+    const runner = stoppable(inner, watchForAbort(host));
+    return { host, go: () => runner.run({} as never, {} as never), preflight: () => runner.preflight({} as never) };
+  }
+
+  it("starts nothing after a signal", async () => {
+    let runs = 0;
+    const r = runnerOn(async () => ((runs += 1), ok));
+    expect(await r.go()).toBe(ok);
+    r.host.raise("SIGINT");
+    await expect(r.go()).rejects.toThrow(Stopped);
+    await expect(r.preflight()).rejects.toThrow(Stopped);
+    expect(runs).toBe(1);
+  });
+
+  it("gives no result, and no other error, of a run a signal landed in", async () => {
+    const passed = runnerOn(async () => (passed.host.raise("SIGINT"), ok));
+    await expect(passed.go()).rejects.toThrow(Stopped);
+    const broke = runnerOn(async () => {
+      broke.host.raise("SIGINT");
+      throw new Error("the spec is gone");
+    });
+    await expect(broke.go()).rejects.toThrow(Stopped);
+  });
+});
+
+describe("stoppableGenerators", () => {
+  it("makes no model call after a signal, and keeps one generator used for both jobs one", async () => {
+    const calls: string[] = [];
+    const generator = { generate: async () => void calls.push("generate"), continueChat: async () => (calls.push("chat"), "reply"), usage: () => 7 } as never;
+    const host = fakeSource();
+    const gens = stoppableGenerators<{ generate(): Promise<void>; continueChat(): Promise<string>; usage(): number } & never, never>({ generator, repairer: generator } as never, watchForAbort(host)) as unknown as {
+      generator: { generate(): Promise<void>; usage(): number };
+      repairer: { continueChat(): Promise<string> };
+    };
+    expect(gens.generator).toBe(gens.repairer);
+    expect(gens.generator.usage()).toBe(7);
+    await gens.generator.generate();
+    await gens.repairer.continueChat();
+    host.raise("SIGINT");
+    await expect(gens.generator.generate()).rejects.toThrow(Stopped);
+    await expect(gens.repairer.continueChat()).rejects.toThrow(Stopped);
+    expect(calls).toEqual(["generate", "chat"]);
+  });
+});
+
+describe("watched", () => {
+  it("leaves the caller's watch on, since the command goes on after this step", async () => {
+    const host = fakeSource();
+    const given = watchForAbort(host);
+    expect(await watched(given, async (watch) => watch)).toBe(given);
+    expect(host.installed()).toBe(1);
+  });
+
+  it("takes its own watch off, after a failure too", async () => {
+    const before = process.listenerCount("SIGINT");
+    await expect(
+      watched(undefined, async () => {
+        expect(process.listenerCount("SIGINT")).toBe(before + 1);
+        throw new Error("boom");
+      }),
+    ).rejects.toThrow("boom");
+    expect(process.listenerCount("SIGINT")).toBe(before);
+  });
+});
+
+describe("signalExitCode", () => {
+  it("is 128 and the signal's number", () => {
+    expect((["SIGINT", "SIGTERM", "SIGHUP"] as const).map(signalExitCode)).toEqual([130, 143, 129]);
+  });
+});

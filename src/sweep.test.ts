@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { loadConfig, type Config } from "./config.js";
+import { watchForAbort } from "./abort.js";
 import { ceilingHit, createLimits, parseCeiling, type RunLimits } from "./limits.js";
 import { createLogger } from "./logger.js";
 import { newJournal, specFileHash, type RunJournal } from "./journal.js";
@@ -239,6 +240,49 @@ describe("sweepAll", () => {
       journal: "/repo/.covergen/runs/20260910T000000Z-abc123.json",
       prUrl: "https://github.com/example/repo/pull/1",
     });
+  });
+
+  it.each([
+    ["while the draft PR is opened", 1],
+    ["in a repo that then fails", 0],
+  ])("goes on to no other repo after a signal %s", async (_when, opened) => {
+    const config = await workspace();
+    let handler: ((signal: NodeJS.Signals) => void) | undefined;
+    const abort = watchForAbort({ on: (_signal, h) => (handler = h), off: () => undefined });
+    const runOne = vi.fn(async (a: { repo: { name: string } }) => {
+      if (opened) return summaryFor(a.repo.name, 1);
+      if (!abort.aborted()) handler?.("SIGINT");
+      throw new Error("the runner is gone");
+    });
+    const openPr = vi.fn(async () => {
+      if (!abort.aborted()) handler?.("SIGINT");
+      return ["https://github.com/example/repo/pull/1"];
+    });
+    const report = await sweepAll(args(config, { pr: true, abort, runOne: runOne as unknown as SweepAllArgs["runOne"], openPr: openPr as unknown as typeof openDraftPrs }));
+    expect(runOne).toHaveBeenCalledTimes(1);
+    expect(openPr).toHaveBeenCalledTimes(opened);
+    expect(report).toMatchObject({ abortedBy: "SIGINT", repos: [{ repo: "r1", status: opened ? "ran" : "failed" }] });
+  });
+
+  it("reports a signal that lands while the last repo's PR is opened", async () => {
+    const config = await workspace();
+    let handler: ((signal: NodeJS.Signals) => void) | undefined;
+    const abort = watchForAbort({ on: (_signal, h) => (handler = h), off: () => undefined });
+    const openPr = (async () => (handler?.("SIGINT"), ["u"])) as unknown as typeof openDraftPrs;
+    const report = await sweepAll(args({ ...config, repos: config.repos.slice(0, 1) }, { pr: true, abort, openPr }));
+    expect(report).toMatchObject({ abortedBy: "SIGINT", repos: [{ repo: "r1", status: "ran", prUrl: "u" }] });
+  });
+
+  it("runs nothing in a repo when the signal lands while its targets are ordered", async () => {
+    const config = await workspace();
+    let handler: ((signal: NodeJS.Signals) => void) | undefined;
+    const abort = watchForAbort({ on: (_signal, h) => (handler = h), off: () => undefined });
+    // Two files, so there is an order to find, which starts with a suite run.
+    await writeFile(join(config.repos[0]?.cwd ?? "", "src", "b.ts"), "export const b = 1;\n");
+    const a = args(config, { abort, order: "gap", pr: true, dirty: async () => (handler?.("SIGHUP"), []) });
+    const report = await sweepAll(a);
+    expect(a.runOne).not.toHaveBeenCalled();
+    expect(report).toMatchObject({ abortedBy: "SIGHUP", repos: [{ repo: "r1", status: "skipped", reason: "stopped by SIGHUP" }] });
   });
 
   it("writes a JSON report with a row per repo", async () => {
