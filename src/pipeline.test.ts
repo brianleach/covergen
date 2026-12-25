@@ -903,6 +903,8 @@ describe("runPipeline", () => {
     h.evaluate.mockResolvedValue(accepted);
     const summary = await run(repo, { abort: watch });
     expect(n).toBe(3);
+    // The rewritten segment is never gated.
+    expect(h.evaluate).toHaveBeenCalledTimes(1);
     expect(summary.accepted).toHaveLength(1);
     expect(await readFile(join(repo.cwd, SPEC), "utf8")).toBe(`${WHOLE_FILE_CODE}\n`);
   });

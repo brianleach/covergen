@@ -269,8 +269,8 @@ spec paths, their hashes and the tokens spent. SIGINT, SIGTERM and SIGHUP are ha
 candidate and any mutant still in a source file are rolled back synchronously, the run stops
 starting new work, writes its report, and exits 130.
 
-A signal is the only thing that leaves written tests behind. When a run reaches the end and the
-combined verification fails, every spec it wrote is rolled back, nothing is recorded as accepted,
+Only a signal or a crash leaves behind tests that were never proven together. When a run reaches the
+end and the combined verification fails, every spec it wrote is rolled back, nothing is recorded as accepted,
 and the reason goes into `last-run.md` under "Reverted" and into the journal as
 `status: reverted`. Tests that pass alone and fail together are not output worth keeping, and a
 dirty checkout no one asked for would stop the next unattended sweep on that repo (owner decision,

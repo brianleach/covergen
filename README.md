@@ -1238,63 +1238,47 @@ else excludes nothing, which is the behavior from before this existed.
 
 ### Killing a run
 
-A long sweep often outlives the patience of whatever launched it. In `run` and
-`sweep`, one SIGINT, SIGTERM or SIGHUP (a closed terminal) is handled rather than
-fatal:
+SIGINT, SIGTERM and SIGHUP (a closed terminal) are handled while `run` or `sweep` is
+writing and gating tests. After one signal there:
 
-- every test already accepted stays in its spec file, because each one is written
-  as it is accepted rather than in a batch at the end;
-- the candidate at the gate when the signal landed is dropped, whatever the gate
-  says about it afterwards. Its spec and the source are put back at once, it is not
-  written, not journaled as accepted and not put in a PR, and a later run may try it
-  again;
-- the gate still finishes the checks it had begun on that candidate, so the process
-  can take a while to exit and may plant and take back more bugs until it does;
-- no new work starts. The run writes `last-run.md`, its journal and the JSON report
-  if you asked for one, and exits `130`. With `--pr` it still opens the draft PR
-  when it had accepted something; `sweep --all` stops rather than starting the next
-  repo.
+- the source is put back byte for byte;
+- the test at the gate is dropped, whatever the gate says about it afterwards, so no
+  test is kept that the gate had not passed;
+- tests accepted before the signal stay in their spec files, and
+  `.covergen/runs/<id>.json` names them. They were proven one at a time but never
+  together, so review them before committing.
 
-That leaves the checkout with only the tests that passed the gate before the signal,
-and `.covergen/runs/<id>.json` naming exactly which files those are. They were
-proven one at a time but never together, so review them before committing.
+The process exits `130` once the checks in hand are done, which can take a while.
+Wait for it: a second signal kills it at once and can leave a planted bug in a source
+file or an unproven test in a spec.
 
-`audit --gaps` puts the source back at once, plants nothing more and exits `130`.
-`audit --fix`, once its rewrites begin, puts the files in hand back, keeps the
-rewrites already written, drops the one in hand and exits `130`. One case is not
-covered: a signal while it re-checks the tests it is about to remove, after the last
-rewrite, can leave a removal in the spec that the journal does not name. Run
-`git diff` after a signal there.
+Not handled yet:
 
-Plain `audit` does not handle signals at all, with `--deep` or `--pr` too, and
-neither does the audit `--fix` runs before its first rewrite. One Ctrl-C there can
-leave the planted bug in the source file, so run `git diff` after it.
+- A signal during the final combined check is ignored. The run finishes and exits as
+  usual, and `sweep --all` goes on to the next repo.
+- After a signal during a repair round, more model calls can follow before the run
+  stops. The test is still dropped.
+- A signal during the first whole-suite run ends the process at once, with no
+  journal. Nothing was written yet.
+- `audit --fix` puts the files in hand back on one signal and keeps the rewrites it
+  had accepted, but a signal while it re-checks the tests it is about to remove can
+  leave a removal the journal does not name.
+- Plain `audit`, with `--deep` or `--pr` too, and the audit that `--fix` runs first
+  do not handle signals. One can leave a planted bug in a source file.
 
-A second signal is taken literally and kills the process at once. Of the commands
-that plant bugs, that is safe only in `audit --gaps`, which plants nothing more after
-the first one. In `run`, `sweep` and `audit --fix` it can leave a planted bug in a
-source file or an unproven test in a spec. Send one signal and wait for the process
-to exit, or run `git diff` after a second.
+`audit --gaps` is safe on one signal and on two.
 
-A hard kill (`kill -9`, the out-of-memory killer, a power cut) cannot be caught, so
-nothing is put back. `run`, `sweep` and `audit` in every mode can then leave a
-planted bug in a source file, and `run`, `sweep` and `audit --fix` can leave an
-unproven test in a spec. To recover from this or from a signal above, look at
-`git status` and `git diff`: a planted bug is a change to one line that you did not
-make. `git checkout -- <file>` puts a committed file back. If the file also holds
-your own uncommitted work, undo only that line. Committing before a run keeps this
-simple.
+A hard kill (`kill -9`, the out-of-memory killer, a power cut) cannot be caught, so any
+command that plants bugs can leave one behind. To recover from that, or from a case
+above, look at `git status` and `git diff`: a planted bug is a change to one line that
+you did not make. `git checkout -- <file>` puts a committed file back. If the file also
+holds your own uncommitted work, undo only that line.
 
-A crash leaves the same thing behind, for the same reason: an unexpected error
-mid-run does not un-accept the tests already written, so the journal is closed
-as `status: aborted` with the error as its reason rather than left reading
-`running`.
-
-Only a signal or a crash leaves behind tests that were never proven together. A run
-that reaches the end and finds that its accepted specs pass alone but fail
-together rolls back every spec it wrote, leaving the checkout as it found it. It
-exits non-zero, records nothing as accepted, and writes the reason into
-`last-run.md` under "Reverted" and into the journal as `status: reverted`.
+A crash also keeps the tests already accepted, and closes the journal as
+`status: aborted` with the error as its reason. A run that reaches the end and finds
+that its accepted specs pass alone but fail together rolls back every spec it wrote,
+exits non-zero, records nothing as accepted, and writes the reason into `last-run.md`
+under "Reverted" and into the journal as `status: reverted`.
 
 ### Opening the PR a killed run never opened
 
