@@ -8,9 +8,6 @@ import { assertBranch, branchName, defaultBranch, dirtyPaths, openDraftPr, openD
 import { reverifyOnBase, type Reverify } from "./reverify.js";
 import type { RepoConfig, RunResult } from "./types.js";
 
-// Real git, many times per test: the default five seconds is short on a busy machine.
-vi.setConfig({ testTimeout: 60_000 });
-
 const originalPath = process.env.PATH;
 
 afterEach(() => {
