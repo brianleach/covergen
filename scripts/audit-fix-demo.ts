@@ -118,11 +118,13 @@ export interface RecordedCall {
  * ones a checkout with no remote and a working gh would give.
  */
 export function fakeExec(calls: RecordedCall[]): CmdExec {
+  let on = "main";
   return async (command, args) => {
     calls.push({ command, args: [...args] });
+    if (args[0] === "checkout") on = args[1] === "-b" ? (args[2] ?? "") : (args[1] ?? "");
     const ok = (stdout = ""): GitExecResult => ({ stdout, stderr: "", exitCode: 0 });
     if (command === "gh") return ok("https://example.invalid/demo/cart/pull/1\n");
-    if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return ok("main\n");
+    if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return ok(`${on}\n`);
     if (args[0] === "rev-parse" && args.includes("--verify")) return { stdout: "", stderr: "", exitCode: 1 };
     if (args[0] === "symbolic-ref") return { stdout: "", stderr: "not a symbolic ref", exitCode: 1 };
     if (args[0] === "rev-list") return ok("0\n");

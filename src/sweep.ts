@@ -8,8 +8,8 @@
  * three reasons.
  */
 
-import { mkdir, writeFile } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import { mkdir, readdir, writeFile } from "node:fs/promises";
+import { dirname, join, relative, resolve } from "node:path";
 import { Stopped, watched, type AbortWatch } from "./abort.js";
 import { coveredTargets, openPrCover, type OpenPrCover } from "./backlog.js";
 import { refreshBase } from "./base.js";
@@ -115,7 +115,7 @@ export interface RepoReport {
   reason?: string;
   /** The signal that stopped this repo's run, when one did. */
   aborted?: string;
-  /** Set when the accepted tests are still in the checkout because their PR did not open. `journal` opens it. */
+  /** Set when accepted tests are still in the checkout and in no PR, from this run or an earlier one. `journal` opens it. */
   unopened?: true;
   /** Journal path, which names the accepted specs an aborted run left in the checkout. */
   journal?: string;
@@ -214,6 +214,29 @@ export async function sweepAll(args: SweepAllArgs): Promise<SweepReport> {
   return watched(args.abort, (watch) => sweepRepos(args, watch));
 }
 
+/**
+ * The newest run whose files are what makes the checkout dirty, still as the run
+ * left them, so `pr --from` its journal is what cleans it.
+ */
+async function waitingJournal(config: Config, repo: RepoConfig, dirty: string[]): Promise<string | undefined> {
+  const dir = dirname(journalPath(stateDirFor(config, repo), ""));
+  const isDirty = (spec: string): boolean => {
+    const path = relative(repo.root, resolve(repo.cwd, spec));
+    // Git names a new directory, not the files in it.
+    return dirty.some((d) => d === path || (d.endsWith("/") && path.startsWith(d)));
+  };
+  for (const name of (await readdir(dir).catch(() => [])).sort().reverse()) {
+    const path = join(dir, name);
+    const journal = await readJournal(path).then(unopened, () => undefined);
+    if (journal?.repo !== repo.name || journal.status === "running") continue;
+    const audit = journal.kind === "audit";
+    const specs = audit ? Object.keys(journal.specHashes ?? {}) : journal.accepted.map((e) => e.spec);
+    if (specs.length === 0 || !specs.every(isDirty)) continue;
+    if ((await (audit ? driftedAuditSpecs : driftedSpecs)(repo.cwd, journal)).length === 0) return path;
+  }
+  return undefined;
+}
+
 async function sweepRepos(args: SweepAllArgs, watch: AbortWatch): Promise<SweepReport> {
   const { config, log, limits } = args;
   const runOne = args.runOne ?? runPipeline;
@@ -263,10 +286,12 @@ async function sweepRepos(args: SweepAllArgs, watch: AbortWatch): Promise<SweepR
       if (args.pr && !args.dryRun) {
         const already = await dirty(repo.root, [config.state_dir]);
         if (already.length > 0) {
+          const journal = await waitingJournal(config, repo, already);
           add({
             ...empty,
+            ...(journal ? { unopened: true, journal } : {}),
             status: "skipped",
-            reason: `checkout is dirty (${already.slice(0, 5).join(", ")}${already.length > 5 ? ", ..." : ""}), commit or stash before an unattended run`,
+            reason: `checkout is dirty (${already.slice(0, 5).join(", ")}${already.length > 5 ? ", ..." : ""}), ${journal ? "with tests of an earlier run that are in no pull request yet" : "commit or stash before an unattended run"}`,
           });
           continue;
         }

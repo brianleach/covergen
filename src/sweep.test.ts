@@ -202,6 +202,41 @@ describe("sweepAll", () => {
     expect(a.openPr).toHaveBeenCalledTimes(1);
   });
 
+  it("names the journal to open when what makes the checkout dirty is an earlier run nobody opened", async () => {
+    const config = await workspace();
+    const r1 = config.repos[0] as RepoConfig;
+    const save = async (id: string, spec: string, over: Partial<RunJournal> = {}) => {
+      const path = journalPath(stateDirFor(config, r1), id);
+      const accepted = [{ spec, hash: "h", specHash: await specFileHash(r1.cwd, spec), source: "src/a.ts", newlyCovered: 1 }];
+      await writeJournal(path, { ...newJournal("r1", id), status: "finished", accepted, ...over });
+      return path;
+    };
+    const skipped = async (dirty: string[]) =>
+      (await sweepAll(args({ ...config, repos: [r1] }, { pr: true, dirty: vi.fn(async () => dirty) }))).repos[0];
+    await writeFile(join(r1.cwd, "src", "a.test.ts"), "// a\n");
+    await writeFile(join(r1.cwd, "src", "b.test.ts"), "// b\n");
+    const older = await save("1", "src/a.test.ts");
+    const newer = await save("2", "src/a.test.ts");
+    await save("3", "src/a.test.ts", { status: "running" });
+    await save("4", "src/a.test.ts", { opened: ["src/a.test.ts"] });
+    await save("5", "src/a.test.ts", { repo: "other" });
+    await save("6", "src/b.test.ts");
+    await writeFile(join(stateDirFor(config, r1), "runs", "7.json"), "{");
+
+    const named = { status: "skipped", unopened: true, journal: newer, reason: "checkout is dirty (src/a.test.ts), with tests of an earlier run that are in no pull request yet" };
+    expect(await skipped(["src/a.test.ts"])).toMatchObject(named);
+    expect(await skipped(["src/"])).toMatchObject({ journal: expect.stringMatching(/6\.json$/) });
+    await rm(newer);
+    expect(await skipped(["src/a.test.ts", "notes.txt"])).toMatchObject({ journal: older });
+    const audit = await save("8", "src/a.test.ts", { kind: "audit", accepted: [], specHashes: { "src/a.test.ts": await specFileHash(r1.cwd, "src/a.test.ts") as string } });
+    expect(await skipped(["src/a.test.ts"])).toMatchObject({ journal: audit });
+    // Edited since, so pr --from would refuse it.
+    await writeFile(join(r1.cwd, "src", "a.test.ts"), "// edited\n");
+    const plain = await skipped(["src/a.test.ts"]);
+    expect(plain).toMatchObject({ reason: "checkout is dirty (src/a.test.ts), commit or stash before an unattended run" });
+    expect(plain?.journal).toBeUndefined();
+  });
+
   it("says --pr did nothing on a dry run, because a dry run writes no files", async () => {
     const config = await workspace();
     const a = args(config, { pr: true, dryRun: true });
@@ -507,11 +542,13 @@ describe("openPrFromJournal", () => {
 
   /** Stands in for git and for `gh`, which would otherwise need a remote and a login. */
   function fakeExec(calls: string[][]): CmdExec {
+    let on = "main";
     return async (command, args) => {
       calls.push([command, ...args]);
+      if (args[0] === "checkout") on = args[1] === "-b" ? (args[2] ?? "") : (args[1] ?? "");
       if (command === "gh") return { stdout: "https://github.com/example/repo/pull/7\n", stderr: "", exitCode: 0 };
       if (args[0] === "symbolic-ref") return { stdout: "refs/remotes/origin/main\n", stderr: "", exitCode: 0 };
-      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "main\n", stderr: "", exitCode: 0 };
+      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: `${on}\n`, stderr: "", exitCode: 0 };
       return { stdout: "", stderr: "", exitCode: 0 };
     };
   }

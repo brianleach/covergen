@@ -36,11 +36,13 @@ async function checkout(): Promise<RepoConfig> {
 
 /** Stands in for git and gh, recording every call. */
 function fakeExec(calls: string[][]): CmdExec {
+  let on = "main";
   return async (command, args) => {
     calls.push([command, ...args]);
+    if (args[0] === "checkout") on = args[1] === "-b" ? (args[2] ?? "") : (args[1] ?? "");
     if (command === "gh") return { stdout: "https://github.com/example/repo/pull/9\n", stderr: "", exitCode: 0 };
     if (args[0] === "symbolic-ref") return { stdout: "refs/remotes/origin/main\n", stderr: "", exitCode: 0 };
-    if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "main\n", stderr: "", exitCode: 0 };
+    if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: `${on}\n`, stderr: "", exitCode: 0 };
     if (args[0] === "rev-parse") return { stdout: `${"a".repeat(40)}\n`, stderr: "", exitCode: 0 };
     return { stdout: "", stderr: "", exitCode: 0 };
   };

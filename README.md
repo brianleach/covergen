@@ -1268,10 +1268,19 @@ Ctrl-C in the terminal does not cut them halfway. The step in hand is finished, 
 second signal ends it if it is a fetch, a commit, a push or `gh`. When no pull request
 opened, after a signal or a failure, the checkout is back on the branch it was on with the
 same index and files, the new branch is gone unless it was pushed, and one line says what
-exists.
+exists. The next `sweep --pr` skips that repo as dirty and names the journal and the
+`pr --from` line that opens the pull request.
+
+A spec you edit or stage while the pull request is being opened is left as you made it,
+and one line says so. Other work you stage meanwhile stays staged. While a commit hook runs
+covergen cannot tell your edit of a spec from the hook's own, so it puts the spec back and
+prints the `git show` command for the version it replaced.
 
 Every git and `gh` command covergen starts runs that way, the fetch before a sweep too, so
-they cannot ask for a password in the terminal: log in first.
+they cannot ask for a password in the terminal: load your key into the ssh agent, set up a
+git credential helper or run `gh auth login` first. A pull request that fails for that
+reason says so before the `pr --from` line. A git hook that ignores SIGTERM outlasts a
+second signal, and covergen waits for it.
 
 At any other time a second signal ends the process at once. It leaves no planted bug and
 no unproven test either, but the journal can be missing or still say `running`, and a

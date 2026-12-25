@@ -8,9 +8,13 @@ import { assertBranch, branchName, defaultBranch, dirtyPaths, openDraftPr, openD
 import { reverifyOnBase, type Reverify } from "./reverify.js";
 import type { RepoConfig, RunResult } from "./types.js";
 
+// Real git, many times per test: the default five seconds is short on a busy machine.
+vi.setConfig({ testTimeout: 60_000 });
+
 const originalPath = process.env.PATH;
 
 afterEach(() => {
+  vi.restoreAllMocks();
   process.env.PATH = originalPath;
 });
 
@@ -683,6 +687,17 @@ describe("a PR that does not open", () => {
     expect(await look()).toEqual(before);
   });
 
+  it("says so when a checkout that was on no branch could not go back to its commit", async () => {
+    const { work } = await checkout();
+    await git(work, "reset", "-q", "--hard");
+    await git(work, "checkout", "--detach");
+    const { abort, stop } = person();
+    const exec: CmdExec = async (command, args, cwd, cut) =>
+      args.join(" ").startsWith("checkout -q --detach ") ? { stdout: "", stderr: "disk full", exitCode: 1 } : during("git commit", stop)(command, args, cwd, cut);
+    const baseSha = (await git(work, "rev-parse", "HEAD~1")).trim();
+    await expect(open(work, { abort, files: ["src/a.test.ts"], baseSha, exec })).rejects.toThrow(/could not be put back.*disk full/s);
+  });
+
   it("goes back to the commit it was on after opening the PR, in a checkout that was on no branch", async () => {
     const { work, look } = await checkout();
     await git(work, "checkout", "--detach");
@@ -706,14 +721,198 @@ describe("a PR that does not open", () => {
     expect(await open(work)).toEqual(["https://github.com/example/repo/pull/1"]);
   });
 
+  /** Hooks of this checkout alone, whatever the machine has configured. */
+  async function hook(work: string, name: string, script: string): Promise<void> {
+    await git(work, "config", "core.hooksPath", join(work, ".git", "hooks"));
+    await mkdir(join(work, ".git", "hooks"), { recursive: true });
+    await writeFile(join(work, ".git", "hooks", name), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+  }
+  /** What covergen printed on stderr, one line per entry. */
+  function printed(): string[] {
+    const lines: string[] = [];
+    vi.spyOn(process.stderr, "write").mockImplementation((text) => (lines.push(String(text)), true));
+    return lines;
+  }
+
+  describe("while a person works in the checkout during a slow pre-push hook", () => {
+    const LEFT = "Changed meanwhile and left as it is now: src/a.test.ts.";
+
+    /** Opens the PR and does `work` while the hook of the push waits for it. */
+    async function meanwhile(edits: (work: string) => Promise<void>, end: "opened" | "one signal" | "push failed") {
+      const c = await checkout();
+      const [started, go] = [join(c.tmp, "started"), join(c.tmp, "go")];
+      await hook(c.work, "pre-push", `touch ${started}; while [ ! -f ${go} ]; do sleep 0.05; done; exit ${end === "push failed" ? 1 : 0}`);
+      const lines = printed();
+      const { abort, stop } = person();
+      const opening = open(c.work, { abort }).catch((e: unknown) => e as Error);
+      await vi.waitFor(() => expect(existsSync(started)).toBe(true), 20_000);
+      await edits(c.work);
+      if (end === "one signal") stop();
+      await writeFile(go, "");
+      const result = await opening;
+      return { ...c, said: result instanceof Error ? result.message : lines.join(""), index: await git(c.work, "ls-files", "-s") };
+    }
+    const edited = (work: string) => writeFile(join(work, "src", "a.test.ts"), "// mine\n");
+    const staged = async (work: string) => {
+      await writeFile(join(work, "new.txt"), "new\n");
+      await git(work, "add", "--", "new.txt");
+    };
+
+    for (const end of ["opened", "one signal", "push failed"] as const) {
+      it(`${end}: keeps an edit of a spec and says so, and staged work stays staged`, async () => {
+        const { work, said } = await meanwhile(async (w) => (await edited(w), await staged(w)), end);
+        expect(await readFile(join(work, "src", "a.test.ts"), "utf8")).toBe("// mine\n");
+        // The deleted spec was not touched: it is deleted as before, or back once a PR deletes it.
+        expect(await git(work, "status", "--porcelain")).toBe(`A  new.txt\nMM notes.txt\n${end === "opened" ? "" : " D src/old.test.ts\n"}?? src/a.test.ts\n`);
+        expect(await git(work, "rev-parse", "--abbrev-ref", "HEAD")).toBe("main\n");
+        expect(said).toContain(LEFT);
+      }, 30_000);
+
+      it(`${end}: keeps an edit of a spec that was staged`, async () => {
+        const { work, said } = await meanwhile(async (w) => (await edited(w), void (await git(w, "add", "--", "src/a.test.ts"))), end);
+        expect(await git(work, "show", ":src/a.test.ts")).toBe("// mine\n");
+        expect(await readFile(join(work, "src", "a.test.ts"), "utf8")).toBe("// mine\n");
+        expect(said).toContain(LEFT);
+      }, 30_000);
+
+      it(`${end}: keeps staged work and says nothing when no spec was touched`, async () => {
+        const { work, said } = await meanwhile(staged, end);
+        expect(await git(work, "status", "--porcelain")).toBe(end === "opened" ? "A  new.txt\nMM notes.txt\n" : "A  new.txt\nMM notes.txt\n D src/old.test.ts\n?? src/a.test.ts\n");
+        expect(said).not.toContain("meanwhile");
+      }, 30_000);
+    }
+  });
+
+  it.each([
+    ["the PR did not open", "update-index", "git commit"],
+    ["the PR opened", "reset", "nothing"],
+  ])("keeps an edit made while the files are put back after %s", async (_when, step, signalAt) => {
+    const { work } = await checkout();
+    const lines = printed();
+    const { abort, stop } = person();
+    const exec: CmdExec = async (command, args, cwd, cut) => {
+      // Something has to keep git from switching back by itself once the PR is open.
+      if (command === "gh") await writeFile(join(work, "src", "old.test.ts"), "// back\n");
+      if (args[0] === "--literal-pathspecs" && args[1] === step) await writeFile(join(work, "src", "a.test.ts"), "// mine\n");
+      return during(signalAt, stop)(command, args, cwd, cut);
+    };
+    const said = await open(work, { abort, exec }).then(() => lines.join(""), (e: Error) => e.message);
+    expect(await readFile(join(work, "src", "a.test.ts"), "utf8")).toBe("// mine\n");
+    expect(said).toContain("left as it is now: src/a.test.ts");
+  });
+
+  it("says so when a person took a spec out of the index and the PR did not open", async () => {
+    const { work } = await checkout();
+    const exec: CmdExec = async (command, args, cwd, cut) => {
+      if (command !== "gh") return runCmd(command, args, cwd, cut);
+      await git(work, "rm", "-q", "--cached", "--", "src/a.test.ts");
+      return { stdout: "", stderr: "no network", exitCode: 1 };
+    };
+    await expect(open(work, { exec })).rejects.toThrow(/left as it is now: src\/a\.test\.ts\.$/);
+    expect(existsSync(join(work, "src", "a.test.ts"))).toBe(true);
+  });
+
+  it("leaves a spec on disk that a person took out of the index meanwhile", async () => {
+    const { work } = await checkout();
+    const lines = printed();
+    const exec: CmdExec = async (command, args, cwd, cut) => {
+      if (command === "gh") {
+        await writeFile(join(work, "src", "old.test.ts"), "// back\n");
+        await git(work, "rm", "-q", "--cached", "--", "src/a.test.ts");
+      }
+      return runCmd(command, args, cwd, cut);
+    };
+    expect(await open(work, { exec })).toHaveLength(1);
+    expect(existsSync(join(work, "src", "a.test.ts"))).toBe(true);
+    expect(await readFile(join(work, "src", "old.test.ts"), "utf8")).toBe("// back\n");
+    expect(lines.join("")).toContain("left as it is now: src/a.test.ts, src/old.test.ts.");
+  });
+
+  it("keeps an edit made before the commit step when the PR does not open", async () => {
+    const { work } = await checkout();
+    const { abort, stop } = person();
+    const exec: CmdExec = async (command, args, cwd, cut) => {
+      if (args[0] === "fetch") await writeFile(join(work, "src", "a.test.ts"), "// mine\n");
+      return during("git commit", stop)(command, args, cwd, cut);
+    };
+    await expect(open(work, { abort, baseSha: (await git(work, "rev-parse", "HEAD")).trim(), exec })).rejects.toThrow("Nothing was pushed");
+    expect(await readFile(join(work, "src", "a.test.ts"), "utf8")).toBe("// mine\n");
+  });
+
+  it("puts a staged and an announced spec back in the index, from a package below the root", async () => {
+    const { work, look } = await checkout();
+    await writeFile(join(work, "src", "b.test.ts"), "// b1\n");
+    await git(work, "add", "--", "src/b.test.ts");
+    await writeFile(join(work, "src", "b.test.ts"), "// b2\n");
+    await git(work, "add", "-N", "--", "src/a.test.ts");
+    const before = await look();
+    const { abort, stop } = person();
+    const repo = { ...repoAt(work), cwd: join(work, "src") };
+    await expect(open(work, { repo, files: ["a.test.ts", "./b.test.ts"], abort, exec: during("git commit", stop) })).rejects.toThrow("Nothing was pushed");
+    expect(await look()).toEqual(before);
+    expect(before.status).toContain(" A src/a.test.ts\nAM src/b.test.ts\n");
+  });
+
+  describe("with a post-checkout hook that fails", () => {
+    it("opens the PR and goes back to the branch", async () => {
+      const { work, bodyLog } = await checkout();
+      await hook(work, "post-checkout", "exit 1");
+      const lines = printed();
+      expect(await open(work)).toEqual(["https://github.com/example/repo/pull/1"]);
+      expect(await git(work, "rev-parse", "--abbrev-ref", "HEAD")).toBe("main\n");
+      expect(await git(work, "status", "--porcelain")).toBe("MM notes.txt\n");
+      expect(lines).toEqual([]);
+      expect(await readFile(bodyLog, "utf8")).not.toContain("Branched from HEAD");
+    });
+
+    it("opens the PR from HEAD when the base cannot be checked out", async () => {
+      const { work, bodyLog } = await checkout();
+      await hook(work, "post-checkout", "exit 1");
+      expect(await open(work, { baseSha: "0".repeat(40) })).toHaveLength(1);
+      expect(await readFile(bodyLog, "utf8")).toContain("Branched from HEAD");
+    });
+
+    it("puts everything back after a signal", async () => {
+      const { work, look, branches } = await checkout();
+      await hook(work, "post-checkout", "exit 1");
+      const before = await look();
+      const { abort, stop } = person();
+      await expect(open(work, { abort, exec: during("git commit", stop) })).rejects.toThrow(/no pull request was opened\.$/);
+      expect(await look()).toEqual(before);
+      expect(await branches()).toEqual([false, false]);
+    });
+  });
+
+  it("says once a PR is open that the checkout could not be put back", async () => {
+    const { work } = await checkout();
+    const lines = printed();
+    const exec: CmdExec = async (command, args, cwd, cut) =>
+      args[0] === "checkout" && args.at(-1) === "main" ? { stdout: "", stderr: "disk full", exitCode: 1 } : runCmd(command, args, cwd, cut);
+    expect(await open(work, { exec })).toEqual(["https://github.com/example/repo/pull/1"]);
+    expect(lines.join("")).toMatch(/pull\/1 is open\. The checkout could not be put back: git checkout -q main failed .*disk full\n$/);
+  });
+
+  it.each([
+    ["push", "fatal: could not read Username for 'https://github.com': No such device or address"],
+    ["push", "git@github.com: Permission denied (publickey)."],
+    ["pr", "To get started with GitHub CLI, please run:  gh auth login"],
+  ])("says what to load first when %s cannot ask for a password: %s", async (step, stderr) => {
+    const { work } = await checkout();
+    const exec: CmdExec = async (command, args, cwd, cut) => (args[0] === step ? { stdout: "", stderr, exitCode: 1 } : runCmd(command, args, cwd, cut));
+    await expect(open(work, { exec })).rejects.toThrow(/cannot ask for a password here, so first load your key into the ssh agent \(ssh-add\), set up a git credential helper, or run gh auth login\.$/);
+  });
+
   it("puts back a spec that a commit hook rewrote", async () => {
     const { work, look } = await checkout();
     const before = await look();
     await git(work, "config", "core.hooksPath", join(work, ".git", "hooks"));
     await mkdir(join(work, ".git", "hooks"), { recursive: true });
     await writeFile(join(work, ".git", "hooks", "pre-commit"), "#!/bin/sh\necho changed > src/a.test.ts\nexit 1\n", { mode: 0o755 });
-    await expect(open(work)).rejects.toThrow("Nothing was pushed");
+    const err = (await open(work).catch((e: unknown) => e)) as Error;
     expect(await look()).toEqual(before);
+    // A person's edit during the hook looks the same, so the replaced version can be had back.
+    const object = /Rewritten during the commit and put back, that version is in git show (\w+) \(src\/a\.test\.ts\)\.$/.exec(err.message)?.[1] ?? "";
+    expect(await git(work, "show", object)).toBe("changed\n");
   });
 
   describe("with a hook that rewrites a spec once it is committed", () => {
@@ -729,16 +928,30 @@ describe("a PR that does not open", () => {
       const { work, look, branches } = await hooked();
       const before = await look();
       const { abort, stop } = person();
-      await expect(open(work, { abort, exec: during("git commit", stop) })).rejects.toThrow(/no pull request was opened\.$/);
+      await expect(open(work, { abort, exec: during("git commit", stop) })).rejects.toThrow(/no pull request was opened\. Rewritten during the commit/);
       expect(await look()).toEqual(before);
       expect(await branches()).toEqual([false, false]);
     });
 
+    it("keeps an edit made after the hook, and does not call it put back", async () => {
+      const { work } = await hooked();
+      const exec: CmdExec = async (command, args, cwd, cut) => {
+        if (command !== "gh") return runCmd(command, args, cwd, cut);
+        await writeFile(join(work, "src", "a.test.ts"), "// mine\n");
+        return { stdout: "", stderr: "no network", exitCode: 1 };
+      };
+      const err = (await open(work, { exec }).catch((e: unknown) => e)) as Error;
+      expect(err.message).toMatch(/left as it is now: src\/a\.test\.ts\.$/);
+      expect(await readFile(join(work, "src", "a.test.ts"), "utf8")).toBe("// mine\n");
+    });
+
     it("still goes back to the branch after opening the PR", async () => {
       const { work } = await hooked();
+      const lines = printed();
       expect(await open(work)).toEqual(["https://github.com/example/repo/pull/1"]);
       expect(await git(work, "rev-parse", "--abbrev-ref", "HEAD")).toBe("main\n");
       expect(await git(work, "status", "--porcelain")).toBe("MM notes.txt\n");
+      expect(lines.join("")).toMatch(/pull\/1 is open\. Rewritten during the commit and put back, that version is in git show \w+ \(src\/a\.test\.ts\)\.\n$/);
     });
   });
 
