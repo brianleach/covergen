@@ -1252,14 +1252,23 @@ and SIGHUP (a closed terminal) are handled rather than fatal:
 
 That leaves a dirty checkout of tests that each passed the gate, and
 `.covergen/runs/<id>.json` naming exactly which files those are. They were proven
-one at a time but never together, so review them before committing. A second
-signal is taken literally and kills the process at once; the files in flight were
-already put back by the first one.
+one at a time but never together, so review them before committing.
+
+A second signal is taken literally and kills the process at once. Of the commands
+that plant bugs, that is safe only in `audit --gaps`, which plants nothing more
+after the first one. `run`, `sweep` and `audit --fix` (once its rewrites begin)
+finish the test in hand first, and may plant more bugs while they do, so a second signal can leave a planted bug in a source file or
+an unproven test in a spec. Run `git diff` after a second signal there, or send one
+signal and wait.
+
+Plain `audit` does not handle signals at all, with `--deep` or `--pr` too, and
+neither does the audit `--fix` runs before its first rewrite. One Ctrl-C there can
+leave the planted bug in the source file, so run `git diff` after it.
 
 A hard kill (`kill -9`, the out-of-memory killer, a power cut) cannot be caught, so
 nothing is put back. `run`, `sweep` and `audit` in every mode can then leave a
 planted bug in a source file, and `run`, `sweep` and `audit --fix` can leave an
-unproven test in a spec. To recover, look at
+unproven test in a spec. To recover from this or from a signal above, look at
 `git status` and `git diff`: a planted bug is a change to one line that you did not
 make. `git checkout -- <file>` puts a committed file back. If the file also holds
 your own uncommitted work, undo only that line. Committing before a run keeps this
