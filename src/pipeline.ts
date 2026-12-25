@@ -255,7 +255,7 @@ async function writeCreatedSpec(cwd: string, specPath: string, code: string): Pr
 /** Restore touched specs to their pre-run contents. Best effort: a non-empty created dir is left alone. */
 async function restoreSpecs(
   cwd: string,
-  originals: Map<string, string | undefined>,
+  originals: Map<string, Buffer | undefined>,
   touched: Iterable<string>,
   dirs: string[],
   log: Logger,
@@ -266,18 +266,18 @@ async function restoreSpecs(
     if (original === undefined) {
       await rm(abs, { force: true }).catch(() => {});
     } else {
-      await writeFile(abs, original, "utf8");
+      await writeFile(abs, original);
     }
     log.info({ spec }, "restored spec file after run rollback");
   }
   for (const dir of [...new Set(dirs)].reverse()) await rmdir(dir).catch(() => {});
 }
 
-async function snapshotSpecs(cwd: string, specs: Iterable<string>): Promise<Map<string, string | undefined>> {
-  const originals = new Map<string, string | undefined>();
+async function snapshotSpecs(cwd: string, specs: Iterable<string>): Promise<Map<string, Buffer | undefined>> {
+  const originals = new Map<string, Buffer | undefined>();
   for (const spec of new Set(specs)) {
     const abs = resolve(cwd, spec);
-    originals.set(spec, existsSync(abs) ? await readFile(abs, "utf8") : undefined);
+    originals.set(spec, existsSync(abs) ? await readFile(abs) : undefined);
   }
   return originals;
 }

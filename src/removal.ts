@@ -282,7 +282,7 @@ export interface ProveRemovalArgs {
 /**
  * The re-check, the cut and the suite comparison, shared by `audit --pr` and
  * `audit --fix` so the two cannot judge a removal differently. A cut that is
- * not proven is put back to `texts` in a finally.
+ * not proven is put back in a finally.
  */
 export async function proveRemoval(args: ProveRemovalArgs): Promise<RemovalProof> {
   const { config, repo, log, runner, report, texts } = args;
@@ -298,11 +298,14 @@ export async function proveRemoval(args: ProveRemovalArgs): Promise<RemovalProof
   const specs = [...new Set(plan.remove.map((c) => c.spec))];
   let reason: string | undefined;
   let keep = false;
+  // Bytes, not `texts`: a file that is not UTF-8 does not survive being decoded and written back.
+  const originals = new Map<string, Buffer>();
   try {
     for (const spec of specs) {
       const cut = plan.remove.filter((c) => c.spec === spec);
       const all = report.repos.flatMap((r) => r.auditedCases).filter((c) => c.spec === spec);
       const abs = join(repo.cwd, spec);
+      originals.set(abs, await readFile(abs));
       // A file whose every case was cut has nothing left to run.
       if (cut.length === all.length) await rm(abs, { force: true });
       else await writeFile(abs, cutSpans(texts.get(spec) ?? "", cut), "utf8");
@@ -319,7 +322,7 @@ export async function proveRemoval(args: ProveRemovalArgs): Promise<RemovalProof
     }
     keep = reason === undefined;
   } finally {
-    if (!keep) for (const spec of specs) await writeFile(join(repo.cwd, spec), texts.get(spec) ?? "", "utf8");
+    if (!keep) for (const [abs, bytes] of originals) await writeFile(abs, bytes);
   }
   return reason === undefined ? { status: "proven", plan, specs } : { status: "reverted", reason, plan, specs };
 }

@@ -603,9 +603,10 @@ describe("runPipeline", () => {
 
   it("rolls back every spec it wrote when their combined verification fails", async () => {
     const repo = await fixtureRepo();
-    const original = "RSpec.describe Foo do\nend\n";
+    // Not UTF-8, so this fails when the restore goes through text.
+    const original = Buffer.from("# caf\xe9\nRSpec.describe Foo do\nend\n", "latin1");
     await mkdir(join(repo.cwd, "spec/services"), { recursive: true });
-    await writeFile(join(repo.cwd, SPEC), original, "utf8");
+    await writeFile(join(repo.cwd, SPEC), original);
     h.findNearestSpec.mockResolvedValue(SPEC);
     h.generate.mockResolvedValue(candidate({ wholeFile: false }));
     h.applyAccepted.mockImplementation(async (...args: unknown[]) => {
@@ -632,7 +633,7 @@ describe("runPipeline", () => {
     // Accepted tests are written as they are accepted, but tests that pass alone
     // and fail together are not output worth keeping: the checkout goes back to
     // what it was, and nothing is recorded as accepted.
-    expect(await readFile(join(repo.cwd, SPEC), "utf8")).toBe(original);
+    expect(await readFile(join(repo.cwd, SPEC))).toEqual(original);
     expect(h.saveState).not.toHaveBeenCalled();
 
     // The report and the journal still say what happened and why.
