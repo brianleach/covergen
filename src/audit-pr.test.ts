@@ -8,7 +8,7 @@ import { cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/pr
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { AuditedCase, AuditReport } from "./audit.js";
 import type { AuditFixSummary } from "./audit-fix.js";
 import { EXIT_ABORTED, watchForAbort } from "./abort.js";
@@ -16,7 +16,7 @@ import { auditCommand, EXIT_OK, type AuditOpts } from "./cli.js";
 import { loadConfig, stateDirFor } from "./config.js";
 import { auditFixBody, journalPath, journalTitle, newJournal, readJournal, specFileHash, writeJournal, type RunJournal } from "./journal.js";
 import { createLogger } from "./logger.js";
-import { openDraftPrs, type CmdExec } from "./pr.js";
+import { openDraftPrs, PrNotOpened, type CmdExec } from "./pr.js";
 import { runRemoval } from "./removal.js";
 import { openPrFromJournal } from "./sweep.js";
 import type { RepoConfig, Runner } from "./types.js";
@@ -167,6 +167,23 @@ describe("pr --from on an audit journal", () => {
     const branch = calls.find((c) => c[0] === "git" && c[1] === "checkout" && c[2] === "-b");
     expect(branch?.[3]).toMatch(/-audit$/);
     expect(branch?.[4]).toBe("b".repeat(40));
+
+    // A branch pushed without a PR keeps its name, so a second try needs another.
+    const again: string[][] = [];
+    await openPrFromJournal({ config, repo, journal, log, openPr: (a) => openDraftPrs({ ...a, exec: fakeExec(again) }) });
+    expect(again.find((c) => c[2] === "-b")?.[3]).not.toBe(branch?.[3]);
+  });
+
+  it("leaves out what already went into a PR, on both halves", async () => {
+    const repo = await checkout();
+    const journal = await fixedRun(repo);
+    const openPr = vi.fn(async (_args: Parameters<typeof openDraftPrs>[0]) => ["u"]);
+    await openPrFromJournal({ config, repo, journal: { ...journal, opened: [SPEC] }, log, openPr });
+    await openPrFromJournal({ config, repo, journal: { ...journal, opened: [GONE] }, log, openPr });
+    expect(openPr.mock.calls.map(([a]) => [a.files, a.title])).toEqual([
+      [[GONE], "covergen audit: 1 test removed in audit-vitest"],
+      [[SPEC], "covergen audit: 1 test rewritten in audit-vitest"],
+    ]);
   });
 
   it("refuses a spec changed since the run wrote it, and opens nothing", async () => {
@@ -290,6 +307,72 @@ describe("audit --fix --pr", () => {
     });
     expect(code).toBe(EXIT_ABORTED);
   });
+});
+
+describe("a signal at the PR step", () => {
+  const empty: AuditReport = {
+    startedAt: "2026-12-11T00:00:00.000Z",
+    endedAt: "2026-12-11T00:00:01.000Z",
+    durationMs: 1000,
+    deep: false,
+    totals: { cases: 0, keeps: 0, weakStatic: 0, weakDynamic: 0, redundant: 0, planted: 0, caught: 0, wastedMs: 0 },
+    repos: [],
+  };
+  async function command(over: Partial<AuditOpts>, when: "before" | "failing" | "opened") {
+    const repo = await checkout();
+    const journal = await fixedRun(repo);
+    const path = journalPath(stateDirFor(config, repo), journal.id);
+    await writeJournal(path, journal);
+    let handler: ((signal: NodeJS.Signals) => void) | undefined;
+    const abort = watchForAbort({ on: (_signal, h) => (handler = h), off: () => undefined });
+    const summary: AuditFixSummary = { journal: path, status: "finished", rewritten: journal.rewritten ?? [], removed: [], kept: [], untouched: [], capped: false, tokens: 0 };
+    const text: string[] = [];
+    let asked = 0;
+    const openPr = async (): Promise<string[]> => {
+      asked += 1;
+      handler?.("SIGTERM");
+      if (when === "opened") return ["https://example.test/pr/1"];
+      throw new PrNotOpened("git push failed", "Nothing was pushed.");
+    };
+    const code = await auditCommand({
+      config,
+      repo,
+      log,
+      opts: { repo: "audit-vitest", limit: "0", deep: false, pr: true, minSavingsMs: "0", ...over },
+      audit: async () => empty,
+      fix: async () => (when === "before" && handler?.("SIGTERM"), summary),
+      removal: async () => {
+        if (when === "before") handler?.("SIGTERM");
+        return { status: "opened", removed: [], repair: [], kept: [], urls: await openPrFromJournal({ config, repo, journal, log, abort, openPr }) };
+      },
+      openPr,
+      abort,
+      out: (t) => text.push(t),
+      err: (t) => text.push(t),
+    });
+    return { code, asked, text: text.join(""), later: `Open the draft PR later without running again:\n  covergen pr --from ${path}\n` };
+  }
+
+  for (const [name, over] of [["audit --pr", {}], ["audit --fix --pr", { fix: true }]] as const) {
+    it(`${name}: opens nothing when it lands before, says how to, and exits by the signal`, async () => {
+      const r = await command(over, "before");
+      expect(r).toMatchObject({ code: 143, asked: 0 });
+      expect(r.text).toContain(`stopped by SIGTERM. Nothing was pushed, and no pull request was opened.\n${r.later}`);
+    });
+
+    it(`${name}: exits by the signal when git fails after it`, async () => {
+      const r = await command(over, "failing");
+      expect(r).toMatchObject({ code: 143, asked: 1 });
+      expect(r.text).toContain(`git push failed. Nothing was pushed.\n${r.later}`);
+    });
+
+    it(`${name}: exits by the signal when the PR did open`, async () => {
+      const r = await command(over, "opened");
+      expect(r).toMatchObject({ code: 143, asked: 1 });
+      expect(r.text).toContain("https://example.test/pr/1");
+      expect(r.text).not.toContain("Open the draft PR later");
+    });
+  }
 });
 
 describe("audit --pr on the journal path", () => {

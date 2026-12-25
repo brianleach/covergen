@@ -10,35 +10,32 @@
  *    refspec so a misconfigured upstream cannot send it anywhere else.
  *  - the checkout is put back on the branch it started on, so the next night
  *    finds it clean and on the branch a human left it on.
+ *  - a PR that does not open, on a failure or a signal, leaves the checkout as it
+ *    was found: same branch, same index, same files, and no local branch unless it
+ *    is on the remote. `pr --from` can then open it later.
  *  - the branch is cut from `baseSha`, the commit the sweep ran against, so the
  *    PR holds tests that were proven on the commit they are based on. A branch
  *    that cannot be cut there is cut from HEAD rather than dropped.
  */
 
-import { execFile } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { putBack, snapshot, Stopped, type AbortWatch } from "./abort.js";
 import { countLines, packSpecFiles, partBody, partTitle, type SpecFile } from "./chunk.js";
-import type { GitExecResult } from "./git.js";
+import { runOwnGroup, type GitExecResult } from "./git.js";
 import { reverifyNote, reverifyOnBase, type Reverify, type ReverifyOptions } from "./reverify.js";
 import type { RepoConfig } from "./types.js";
 
 export const BRANCH_PREFIX = "covergen/";
 
-/** One command with an argv array, never a shell string. Injected in tests. */
-export type CmdExec = (command: string, args: string[], cwd: string) => Promise<GitExecResult>;
+/** One command with an argv array, never a shell string. `cut` ends it early. Injected in tests. */
+export type CmdExec = (command: string, args: string[], cwd: string, cut?: AbortSignal) => Promise<GitExecResult>;
 
-export const runCmd: CmdExec = (command, args, cwd) =>
-  new Promise((resolve) => {
-    execFile(command, args, { cwd, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
-      const code = (err as (NodeJS.ErrnoException & { code?: number }) | null)?.code;
-      resolve({ stdout: stdout ?? "", stderr: stderr ?? "", exitCode: typeof code === "number" ? code : err ? 1 : 0 });
-    });
-  });
+export const runCmd: CmdExec = runOwnGroup;
 
-async function must(exec: CmdExec, command: string, args: string[], cwd: string): Promise<string> {
-  const res = await exec(command, args, cwd);
+async function must(exec: CmdExec, command: string, args: string[], cwd: string, cut?: AbortSignal): Promise<string> {
+  const res = await exec(command, args, cwd, cut);
   if (res.exitCode !== 0) {
     const detail = (res.stderr || res.stdout).trim().split("\n").slice(-5).join("\n");
     throw new Error(`${command} ${args.join(" ")} failed in ${cwd}: ${detail || `exit ${res.exitCode}`}`);
@@ -87,6 +84,33 @@ export async function dirtyPaths(root: string, ignore: string[] = [], exec: CmdE
     .filter((path) => !ignore.some((prefix) => path === prefix || path.startsWith(`${prefix}/`)));
 }
 
+const pathsOf = (part: SpecFile[] | undefined): string[] => (part ?? []).map((f) => f.path);
+
+/** When to give up on opening a PR. Checked before each step that changes something. */
+interface Opening {
+  /** The signal to stop for, once the opening should end. */
+  over(): NodeJS.Signals | undefined;
+  /** Fires on a further signal, and ends the step in hand where that can be undone. */
+  cut?: AbortSignal;
+}
+
+/**
+ * A PR that did not open, after a failure or a signal. Its files are in the
+ * checkout as they were before, and the message says what does exist.
+ */
+export class PrNotOpened extends Error {
+  /** The PRs of this run that did open, and the files they hold. */
+  urls: string[] = [];
+  opened: string[] = [];
+  /** The journal `pr --from` finishes from. */
+  journal?: string;
+
+  constructor(reason: string, state: string) {
+    super(`${reason}. ${state}`);
+    this.name = "PrNotOpened";
+  }
+}
+
 export interface OpenDraftPrArgs {
   repo: RepoConfig;
   /** Spec paths relative to repo.cwd, exactly what the run wrote. */
@@ -111,6 +135,7 @@ export interface OpenDraftPrArgs {
   notes?: string[];
   /** Re-run the accepted specs on the default branch when it moved during the run. */
   reverify?: ReverifyOptions;
+  opening?: Opening;
 }
 
 /** Title prefix for a PR whose specs fail on the moved default branch. */
@@ -120,8 +145,8 @@ export const NEEDS_REBASE = "needs rebase: ";
  * Commits the default branch has gained since `sha`. Best effort: a fetch or a
  * rev-list that fails reports no drift rather than failing a PR that is ready.
  */
-async function driftFrom(exec: CmdExec, root: string, sha: string, ref: string): Promise<number> {
-  await exec("git", ["fetch", "--quiet", "origin"], root);
+async function driftFrom(exec: CmdExec, root: string, sha: string, ref: string, cut?: AbortSignal): Promise<number> {
+  await exec("git", ["fetch", "--quiet", "origin"], root, cut);
   const res = await exec("git", ["rev-list", "--count", `${sha}..${ref}`], root);
   if (res.exitCode !== 0) return 0;
   const moved = Number(res.stdout.trim());
@@ -154,17 +179,49 @@ export async function openDraftPr(args: OpenDraftPrArgs): Promise<string> {
   const { repo, files, body } = args;
   let title = args.title;
   const exec = args.exec ?? runCmd;
+  const { opening } = args;
+  const cut = opening?.cut;
+  const check = (): void => {
+    const signal = opening?.over();
+    if (signal) throw new Stopped(signal);
+  };
   if (files.length === 0) throw new Error(`nothing to commit for ${repo.name}`);
   const root = repo.root;
   const branch = branchName(args.now, args.suffix);
   assertBranch(branch);
 
-  const head = await exec("git", ["rev-parse", "--abbrev-ref", "HEAD"], root);
-  const startedOn = head.exitCode === 0 ? head.stdout.trim() : "";
+  const ask = async (...query: string[]): Promise<string> => {
+    const res = await exec("git", query, root);
+    return res.exitCode === 0 ? res.stdout.trim() : "";
+  };
+  const head = await ask("rev-parse", "--abbrev-ref", "HEAD");
+  // A detached checkout goes back to its commit.
+  const startedOn = head === "HEAD" ? ["--detach", await ask("rev-parse", "HEAD")] : [head];
+  const index = await ask("rev-parse", "--git-path", "index");
+  const specs = files.map((f) => snapshot(resolve(repo.cwd, f)));
+  const found = [...specs, ...(index ? [snapshot(resolve(root, index))] : [])];
   const base = await defaultBranch(root, exec);
   const scratch = await mkdtemp(join(tmpdir(), "covergen-pr-"));
   const messageFile = join(scratch, "message.txt");
   const bodyFile = join(scratch, "body.md");
+  /** The commit the branch was cut at, once there is a branch. */
+  let cutAt: string | undefined;
+  let push: "none" | "tried" | "done" = "none";
+  let asked = false;
+
+  /**
+   * HEAD leaves the branch and steps back over the commit with the files still in
+   * place, so the checkout back carries them along like any uncommitted change.
+   */
+  const undo = async (): Promise<void> => {
+    if (cutAt !== undefined) {
+      await exec("git", ["checkout", "-q", "--detach"], root);
+      await exec("git", ["reset", "-q", "--soft", cutAt], root);
+      await must(exec, "git", ["checkout", "-q", ...startedOn], root);
+    }
+    found.forEach(putBack);
+    if (cutAt !== undefined && push !== "done") await exec("git", ["branch", "-q", "-D", branch], root);
+  };
 
   try {
     // The branch starts at the commit the tests were proven on. Notes are what
@@ -173,7 +230,7 @@ export async function openDraftPr(args: OpenDraftPrArgs): Promise<string> {
     const notes = args.notes ?? [];
     const start = args.baseSha || base.ref;
     if (args.baseSha) {
-      const moved = await driftFrom(exec, root, args.baseSha, base.ref);
+      const moved = await driftFrom(exec, root, args.baseSha, base.ref, cut);
       if (moved > 0) {
         notes.push(
           `Base moved by ${moved} commit${moved === 1 ? "" : "s"} during the run. This branch is cut from ` +
@@ -181,7 +238,9 @@ export async function openDraftPr(args: OpenDraftPrArgs): Promise<string> {
             `It merges as it is; nothing here was rebased.`,
         );
         if (args.reverify) {
-          const outcome = await reverify(args.reverify, { root, cwd: repo.cwd, files, baseRef: base.ref, exec }, moved);
+          const { runSpec } = args.reverify;
+          const options = { ...args.reverify, runSpec: async (spec: string) => (check(), runSpec(spec)) };
+          const outcome = await reverify(options, { root, cwd: repo.cwd, files, baseRef: base.ref, exec }, moved);
           args.reverify.results.push(outcome);
           notes.push(reverifyNote(outcome));
           if (outcome.failed.length > 0) title = `${NEEDS_REBASE}${title}`;
@@ -189,37 +248,67 @@ export async function openDraftPr(args: OpenDraftPrArgs): Promise<string> {
       }
     }
     await writeFile(messageFile, `${title}\n\n${body}`, "utf8");
-    const cut = await exec("git", ["checkout", "-b", branch, start], root);
-    if (cut.exitCode !== 0) {
+    check();
+    const cutBranch = await exec("git", ["checkout", "-b", branch, start], root);
+    if (cutBranch.exitCode !== 0) {
       // Never lose proven work to a checkout. Branching from HEAD keeps the
       // working tree as it is, so the accepted specs reach a PR either way.
       notes.push(
         `Branched from HEAD rather than ${start}: \`git checkout -b\` refused that commit ` +
-          `(${(cut.stderr || cut.stdout).trim().split("\n").slice(-1)[0] ?? `exit ${cut.exitCode}`}). ` +
+          `(${(cutBranch.stderr || cutBranch.stdout).trim().split("\n").slice(-1)[0] ?? `exit ${cutBranch.exitCode}`}). ` +
           `The tests here each passed the gate. Check what this branch is based on before merging.`,
       );
       await must(exec, "git", ["checkout", "-b", branch], root);
     }
+    cutAt = await ask("rev-parse", "HEAD");
     await writeFile(bodyFile, [body, ...notes].join("\n\n"), "utf8");
+    check();
     // Named paths only. A sweep runs unattended in someone's checkout and must
     // never sweep up an unrelated edit that appeared while it was running.
     await must(exec, "git", ["add", "--", ...files], repo.cwd);
-    await must(exec, "git", ["commit", "-F", messageFile], repo.cwd);
+    // Named again: a plain commit takes what the person had staged along, and the checkout back then fails.
+    await must(exec, "git", ["commit", "-F", messageFile, "--", ...files], repo.cwd, cut);
     assertBranch(branch);
-    await must(exec, "git", ["push", "origin", `HEAD:refs/heads/${branch}`], root);
+    check();
+    push = "tried";
+    await must(exec, "git", ["push", "origin", `HEAD:refs/heads/${branch}`], root, cut);
+    push = "done";
+    check();
+    asked = true;
     const created = await must(
       exec,
       "gh",
       ["pr", "create", "--draft", "--base", base.name, "--head", branch, "--title", title, "--body-file", bodyFile],
       root,
+      cut,
     );
     const url = created.trim().split("\n").filter(Boolean).pop() ?? "";
     if (!url.startsWith("http")) throw new Error(`gh pr create printed no PR URL: ${created.trim().slice(0, 200)}`);
+    const back = await exec("git", ["checkout", ...startedOn], root);
+    if (back.exitCode !== 0) {
+      // A commit hook that rewrites a spec without committing it blocks the way.
+      // Best effort from here: a failure must not lose the PR URL the caller is waiting for.
+      specs.forEach(putBack);
+      await exec("git", ["checkout", ...startedOn], root);
+    }
     return url;
+  } catch (err) {
+    const state = [
+      push === "done"
+        ? `Branch ${branch} is pushed`
+        : push === "tried" && cut?.aborted
+          ? `The push was cut short, so branch ${branch} may be on the remote`
+          : "Nothing was pushed",
+      asked ? "but gh reported no pull request for it, so look for one before you open another" : "and no pull request was opened",
+    ].join(", ");
+    const reason = err instanceof Error ? err.message : String(err);
+    try {
+      await undo();
+    } catch (stuck) {
+      throw new PrNotOpened(reason, `${state}. The checkout could not be put back: ${stuck instanceof Error ? stuck.message : String(stuck)}`);
+    }
+    throw new PrNotOpened(reason, `${state}.`);
   } finally {
-    // Best effort: the commit is safe on the branch either way, and a failure
-    // here must not lose the PR URL the caller is waiting for.
-    if (startedOn && startedOn !== "HEAD") await exec("git", ["checkout", startedOn], root);
     await rm(scratch, { recursive: true, force: true });
   }
 }
@@ -244,6 +333,7 @@ export interface UpdatePrBodyArgs {
   url: string;
   body: string;
   exec?: CmdExec;
+  cut?: AbortSignal;
 }
 
 /** Replace an open PR's body. Used to give the earlier parts their sibling links. */
@@ -253,13 +343,17 @@ export async function updatePrBody(args: UpdatePrBodyArgs): Promise<void> {
   const bodyFile = join(scratch, "body.md");
   try {
     await writeFile(bodyFile, args.body, "utf8");
-    await must(exec, "gh", ["pr", "edit", args.url, "--body-file", bodyFile], args.repo.root);
+    await must(exec, "gh", ["pr", "edit", args.url, "--body-file", bodyFile], args.repo.root, args.cut);
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }
 }
 
-export interface OpenDraftPrsArgs extends Omit<OpenDraftPrArgs, "suffix"> {
+export interface OpenDraftPrsArgs extends Omit<OpenDraftPrArgs, "suffix" | "opening"> {
+  /** The command's signal watch. The checkout is put back whatever number of signals arrive. */
+  abort?: AbortWatch;
+  /** Open the PR all the same after one signal, and give up on a second. */
+  finishOnSignal?: boolean;
   /** sweep.pr_max_lines. 0 opens one PR however large the run was. */
   maxLines: number;
   /** Sizes of `files`, read from the checkout when absent. */
@@ -278,6 +372,21 @@ export interface OpenDraftPrsArgs extends Omit<OpenDraftPrArgs, "suffix"> {
  * sibling list once all the URLs exist.
  */
 export async function openDraftPrs(args: OpenDraftPrsArgs): Promise<string[]> {
+  const { abort, finishOnSignal } = args;
+  if (!abort) return openParts(args);
+  const again = new AbortController();
+  const lift = abort.hold(() => again.abort());
+  try {
+    return await openParts(args, {
+      over: () => (!finishOnSignal || again.signal.aborted ? abort.signal() : undefined),
+      cut: again.signal,
+    });
+  } finally {
+    lift();
+  }
+}
+
+async function openParts(args: OpenDraftPrsArgs, opening?: Opening): Promise<string[]> {
   const { repo, files, title, body } = args;
   const exec = args.exec ?? runCmd;
   if (files.length === 0) throw new Error(`nothing to commit for ${repo.name}`);
@@ -295,6 +404,7 @@ export async function openDraftPrs(args: OpenDraftPrsArgs): Promise<string[]> {
         suffix: args.suffixes?.[0],
         baseSha: args.baseSha,
         reverify: args.reverify,
+        opening,
       }),
     ];
   }
@@ -312,7 +422,7 @@ export async function openDraftPrs(args: OpenDraftPrsArgs): Promise<string[]> {
   for (let i = 0; i < parts.length; i += 1) {
     urls[i] = await openDraftPr({
       repo,
-      files: (parts[i] ?? []).map((f) => f.path),
+      files: pathsOf(parts[i]),
       title: partTitle(title, i + 1, parts.length),
       body: partBody(body, infoFor(i)),
       exec,
@@ -321,11 +431,21 @@ export async function openDraftPrs(args: OpenDraftPrsArgs): Promise<string[]> {
       baseSha: args.baseSha,
       notes: notes[i],
       reverify: args.reverify,
+      opening,
+    }).catch((err: unknown) => {
+      if (err instanceof PrNotOpened) {
+        err.urls = urls.slice(0, i) as string[];
+        err.opened = parts.slice(0, i).flatMap(pathsOf);
+        if (i > 0) err.message += ` Opened before that: ${err.urls.join(", ")}.`;
+      }
+      throw err;
     });
   }
   for (let i = 0; i < parts.length - 1; i += 1) {
     const url = urls[i];
-    if (url) await updatePrBody({ repo, url, body: [partBody(body, infoFor(i)), ...(notes[i] ?? [])].join("\n\n"), exec });
+    // Every PR is open by now. The sibling links are not worth holding up a person who wants to stop.
+    if (opening?.over()) break;
+    if (url) await updatePrBody({ repo, url, body: [partBody(body, infoFor(i)), ...(notes[i] ?? [])].join("\n\n"), exec, cut: opening?.cut });
   }
   return urls.filter((url): url is string => Boolean(url));
 }

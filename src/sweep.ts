@@ -13,7 +13,7 @@ import { dirname, resolve } from "node:path";
 import { Stopped, watched, type AbortWatch } from "./abort.js";
 import { coveredTargets, openPrCover, type OpenPrCover } from "./backlog.js";
 import { refreshBase } from "./base.js";
-import type { Config } from "./config.js";
+import { stateDirFor, type Config } from "./config.js";
 import { mutationScore, prBody, prTitle, specQuality, type MutationScore, type SpecQuality } from "./emit.js";
 import { changedFiles, listSources, matchesSources, toCwdRelative } from "./git.js";
 import {
@@ -23,15 +23,19 @@ import {
   driftedSpecs,
   exploreBody,
   journalBody,
+  journalPath,
   journalTitle,
   provenRemovals,
+  readJournal,
   unhashedSpecs,
+  unopened,
+  writeJournal,
   type RunJournal,
 } from "./journal.js";
 import { ceilingHit, limitNote, totalTokens, type RunLimits } from "./limits.js";
 import type { Logger } from "./logger.js";
 import { orderTargetsByGap, orderTargetsByValue, RunFailed, runPipeline } from "./pipeline.js";
-import { dirtyPaths, openDraftPrs, specSizes } from "./pr.js";
+import { dirtyPaths, openDraftPrs, PrNotOpened, specSizes } from "./pr.js";
 import type { Reverify } from "./reverify.js";
 import { getRunner } from "./runners/index.js";
 import { movementLine } from "./scope.js";
@@ -111,6 +115,8 @@ export interface RepoReport {
   reason?: string;
   /** The signal that stopped this repo's run, when one did. */
   aborted?: string;
+  /** Set when the accepted tests are still in the checkout because their PR did not open. `journal` opens it. */
+  unopened?: true;
   /** Journal path, which names the accepted specs an aborted run left in the checkout. */
   journal?: string;
   /**
@@ -157,7 +163,7 @@ export interface SweepReport {
   mutation: MutationScore;
   ceilingHit?: string;
   /** Set when a signal stopped the sweep. The repos after that one never started. */
-  abortedBy?: string;
+  abortedBy?: NodeJS.Signals;
   repos: RepoReport[];
 }
 
@@ -217,7 +223,7 @@ async function sweepRepos(args: SweepAllArgs, watch: AbortWatch): Promise<SweepR
   const started = Date.now();
   const repos: RepoReport[] = [];
   /** The signal that stopped a repo's run, which stops the sweep with it. */
-  let abortedBy: string | undefined;
+  let abortedBy: NodeJS.Signals | undefined;
 
   for (const repo of config.repos) {
     // A killed run ends the sweep: the process is going away, and starting the
@@ -342,21 +348,25 @@ async function sweepRepos(args: SweepAllArgs, watch: AbortWatch): Promise<SweepR
 
       const runner = getRunner(repo.runner);
       const results: Reverify[] = [];
-      const urls = await openPr({
-        repo,
-        files: [...new Set(summary.accepted.map((c) => c.specPath))],
-        title: prTitle(summary),
-        body: prBody(summary),
-        maxLines: prMaxLines,
-        baseSha,
-        reverify: {
-          runSpec: (spec) =>
-            runner.run(repo, { files: [spec], coverage: false, timeoutMs: config.gate.timeout_ms, gate: true }),
-          maxCommits: config.sweep.reverify_max_commits,
-          pastDeadline: () => limits.deadlineAt !== undefined && Date.now() >= limits.deadlineAt,
-          results,
-        },
-      });
+      const urls = await notingOpened(summary.journal, () =>
+        openPr({
+          repo,
+          files: [...new Set(summary.accepted.map((c) => c.specPath))],
+          title: prTitle(summary),
+          body: prBody(summary),
+          maxLines: prMaxLines,
+          baseSha,
+          abort: watch,
+          finishOnSignal: true,
+          reverify: {
+            runSpec: (spec) =>
+              runner.run(repo, { files: [spec], coverage: false, timeoutMs: config.gate.timeout_ms, gate: true }),
+            maxCommits: config.sweep.reverify_max_commits,
+            pastDeadline: () => limits.deadlineAt !== undefined && Date.now() >= limits.deadlineAt,
+            results,
+          },
+        }),
+      );
       log.info({ repo: repo.name, urls, parts: urls.length }, urls.length === 1 ? "draft PR opened" : "draft PRs opened");
       add({ ...base, status: "ran", prUrl: urls[0], prUrls: urls, reverify: mergeReverify(results) });
     } catch (err) {
@@ -377,6 +387,9 @@ async function sweepRepos(args: SweepAllArgs, watch: AbortWatch): Promise<SweepR
         ...empty,
         ...(gated
           ? { targetsAttempted: gated.targets.length, tokens: totalTokens(gated.tokens), rejected: countRejected(gated) }
+          : {}),
+        ...(err instanceof PrNotOpened
+          ? { unopened: true, journal: err.journal, aborted: watch.signal(), prUrl: err.urls[0], prUrls: err.urls }
           : {}),
         status: "failed",
         reason,
@@ -436,16 +449,39 @@ export async function writeReport(path: string, report: SweepReport): Promise<vo
   await writeFile(abs, `${JSON.stringify(report, null, 2)}\n`, "utf8");
 }
 
+/**
+ * Open the PRs of one run. When one does not open, the journal is told which files
+ * an earlier part did open, so `pr --from` opens the rest and nothing twice.
+ */
+async function notingOpened(path: string | undefined, open: () => Promise<string[]>): Promise<string[]> {
+  try {
+    return await open();
+  } catch (err) {
+    if (err instanceof PrNotOpened && path) {
+      err.journal = path;
+      if (err.opened.length > 0) {
+        const journal = await readJournal(path);
+        await writeJournal(path, { ...journal, opened: [...(journal.opened ?? []), ...err.opened] });
+      }
+    }
+    throw err;
+  }
+}
+
 export interface PrFromJournalArgs {
   config: Config;
   repo: RepoConfig;
   journal: RunJournal;
+  /** Where the journal was read from, when that is not the state directory. */
+  path?: string;
   log: Logger;
   /** Lines of accepted spec one PR may hold. Defaults to sweep.pr_max_lines. */
   prMaxLines?: number;
   /** Injected in tests so the path runs against a fixture checkout. */
   openPr?: typeof openDraftPrs;
   now?: Date;
+  /** The command's signal watch. A person who stopped the command gets no PR. */
+  abort?: AbortWatch;
 }
 
 /**
@@ -492,7 +528,9 @@ async function openAuditPrFromJournal(args: PrFromJournalArgs, openPr: typeof op
     sizes,
     baseSha: journal.baseSha,
     now: args.now,
-    suffixes: files.map((_, i) => (i === 0 ? "audit" : `audit-${i + 1}`)),
+    abort: args.abort,
+    // Random, since a branch of this journal may be on the remote already without a PR.
+    suffixes: files.map((_, i) => `${Math.random().toString(36).slice(2, 8)}-audit${i === 0 ? "" : `-${i + 1}`}`),
   });
   log.info({ repo: repo.name, journal: journal.id, urls, files: files.length }, "draft PR opened from an audit journal");
   return urls;
@@ -509,8 +547,19 @@ async function openAuditPrFromJournal(args: PrFromJournalArgs, openPr: typeof op
  * rather than quietly dropped from the file list.
  */
 export async function openPrFromJournal(args: PrFromJournalArgs): Promise<string[]> {
-  const { config, repo, journal, log } = args;
+  const { config, repo, abort } = args;
   const openPr = args.openPr ?? openDraftPrs;
+  const openUnlessStopped: typeof openDraftPrs = async (a) => {
+    const signal = abort?.signal();
+    if (signal) throw new PrNotOpened(`stopped by ${signal}`, "Nothing was pushed, and no pull request was opened.");
+    return openPr(a);
+  };
+  const path = args.path ?? journalPath(stateDirFor(config, repo), args.journal.id);
+  return notingOpened(path, () => openRest({ ...args, journal: unopened(args.journal) }, openUnlessStopped));
+}
+
+async function openRest(args: PrFromJournalArgs, openPr: typeof openDraftPrs): Promise<string[]> {
+  const { config, repo, journal, log } = args;
   if (journal.repo !== repo.name) {
     throw new Error(`journal ${journal.id} belongs to repo "${journal.repo}", not "${repo.name}".`);
   }
@@ -550,6 +599,7 @@ export async function openPrFromJournal(args: PrFromJournalArgs): Promise<string
     maxLines: args.prMaxLines ?? config.sweep.pr_max_lines,
     baseSha: journal.baseSha,
     now: args.now,
+    abort: args.abort,
   });
   log.info({ repo: repo.name, journal: journal.id, urls, files: files.length }, "draft PR opened from a run journal");
   return urls;

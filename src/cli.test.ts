@@ -121,6 +121,12 @@ describe("isEntryPoint", () => {
       expect(sweepAll.mock.lastCall?.[0]).toMatchObject({ config: { repos: [repo] }, pr: true });
       expect(process.exitCode).toBe(0);
 
+      out = "";
+      sweepAll.mockResolvedValueOnce({ abortedBy: "SIGTERM", repos: [{ repo: "app", accepted: 0, aborted: "SIGTERM", unopened: true, journal: "/runs/k.json" }] });
+      await main([...argv, "--repo", "app", "--pr"]);
+      expect(out).toBe("REPORT\nOpen the draft PR for app later without running again:\n  covergen pr --from /runs/k.json\n");
+      expect(process.exitCode).toBe(143);
+
       sweepTargets.mockResolvedValueOnce([]);
       await main([...argv, "--repo", "app", "--changed-since", "main"]);
       expect(sweepTargets).toHaveBeenLastCalledWith(expect.objectContaining({ repo, changedSince: "main" }));

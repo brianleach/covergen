@@ -4,6 +4,9 @@
  * byte and with the same mode. Both files are Latin-1 with CRLF line ends, so one
  * put back from decoded text, with its line ends changed or half written, shows. A
  * local server replays the model's answers.
+ *
+ * The second half does the same for the steps that open a pull request, against a
+ * bare repository on disk and a stand-in for `gh`.
  */
 
 import { execFileSync, spawn } from "node:child_process";
@@ -47,6 +50,8 @@ const SPEC = [
   "});",
 ];
 const WEAK = ['it("ships", () => {', "  ship(2001);", "  ship(1);", "});"];
+/** Checks nothing and covers nothing the first case does not, so `audit --pr` cuts it. */
+const REDUNDANT = ['it("again", () => {', "  fee(30);", "  fee(5);", "});"];
 const STRONG = `it("ships", () => {
   assert.equal(ship(2001), 800);
   assert.equal(ship(2000), 400);
@@ -58,11 +63,11 @@ async function until(done: () => boolean): Promise<void> {
   while (!done()) await new Promise((r) => setTimeout(r, 5));
 }
 
-/** Run the command, send the signals from the moment a bug is planted, and read what is left. */
-async function stopped(args: string[], signals: Signals, afterModelCall: boolean) {
+/** A committed repo with these cases added to its spec, a config for it, and a server that answers for the model. */
+async function workspace(cases: string[]) {
   const root = mkdtempSync(join(tmpdir(), "covergen-stop-"));
   const repo = join(root, "app");
-  const files = { "src/price.ts": SOURCE, "src/price.test.ts": latin1Crlf([...SPEC, ...(args[0] === "audit" ? WEAK : [])]) };
+  const files = { "src/price.ts": SOURCE, "src/price.test.ts": latin1Crlf([...SPEC, ...cases]) };
   mkdirSync(join(repo, "src"), { recursive: true });
   writeFileSync(join(repo, "package.json"), '{"name":"app","private":true,"type":"module"}\n');
   writeFileSync(join(repo, ".gitignore"), "node_modules\n.covergen/\n");
@@ -72,7 +77,7 @@ async function stopped(args: string[], signals: Signals, afterModelCall: boolean
     chmodSync(join(repo, rel), 0o640);
   }
   const git = (...a: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", ...a], { cwd: repo });
-  git("init", "-q");
+  git("init", "-q", "-b", "main");
   git("add", "-A");
   git("commit", "-q", "--no-verify", "-m", "start");
 
@@ -106,17 +111,38 @@ repos:
 `,
   );
   const { NODE_OPTIONS: _options, ...env } = process.env;
-  const child = spawn(process.execPath, ["--import", TSX, join(ROOT, "src/cli.ts"), "--config", config, "--log-level", "silent", ...args], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
-  let output = "";
-  child.stdout.on("data", (d: Buffer) => (output += d.toString()));
-  child.stderr.on("data", (d: Buffer) => (output += d.toString()));
-  let end: { code: number | null; signal: NodeJS.Signals | null } | undefined;
-  const closed = new Promise<void>((r) => child.on("exit", (code, signal) => ((end = { code, signal }), r())));
+  /** Start covergen as the leader of its own process group, as a shell does. */
+  const start = (args: string[], extra: Record<string, string> = {}) => {
+    const child = spawn(process.execPath, ["--import", TSX, join(ROOT, "src/cli.ts"), "--config", config, "--log-level", "silent", ...args], {
+      cwd: root,
+      env: { ...env, ...extra },
+      detached: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const seen = { output: "", end: undefined as { code: number | null; signal: NodeJS.Signals | null } | undefined };
+    child.stdout.on("data", (d: Buffer) => (seen.output += d.toString()));
+    child.stderr.on("data", (d: Buffer) => (seen.output += d.toString()));
+    const closed = new Promise<void>((r) => child.on("close", (code, signal) => ((seen.end = { code, signal }), r())));
+    return { child, seen, closed };
+  };
+  const close = (): void => {
+    server.closeAllConnections();
+    server.close();
+    killUnder(root);
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+  };
+  return { root, repo, files, git, start, close, calls: () => calls };
+}
+
+/** Run the command, send the signals from the moment a bug is planted, and read what is left. */
+async function stopped(args: string[], signals: Signals, afterModelCall: boolean) {
+  const { repo, files, git, start, close, calls } = await workspace(args[0] === "audit" ? WEAK : []);
+  const { child, seen, closed } = start(args);
   try {
     const source = join(repo, "src/price.ts");
-    await until(() => end !== undefined || ((!afterModelCall || calls > 0) && !readFileSync(source).equals(SOURCE)));
-    if (end) throw new Error(`the command ended before a bug was planted:\n${output}`);
-    const callsBefore = calls;
+    await until(() => seen.end !== undefined || ((!afterModelCall || calls() > 0) && !readFileSync(source).equals(SOURCE)));
+    if (seen.end) throw new Error(`the command ended before a bug was planted:\n${seen.output}`);
+    const callsBefore = calls();
     for (const [delay, signal] of signals) {
       await new Promise((r) => setTimeout(r, delay));
       child.kill(signal);
@@ -125,19 +151,16 @@ repos:
     const runs = join(repo, ".covergen/runs");
     const journals = existsSync(runs) ? readdirSync(runs).filter((f) => !f.endsWith(".audit.json")) : [];
     return {
-      end,
+      end: seen.end,
       exact: Object.fromEntries(Object.entries(files).map(([rel, bytes]) => [rel, readFileSync(join(repo, rel)).equals(bytes)])),
       modes: Object.keys(files).map((rel) => (statSync(join(repo, rel)).mode & 0o777).toString(8)),
       status: git("status", "--porcelain").toString(),
-      moreCalls: calls - callsBefore,
+      moreCalls: calls() - callsBefore,
       journals: journals.map((f) => (JSON.parse(readFileSync(join(runs, f), "utf8")) as { status: string }).status),
     };
   } finally {
     child.kill("SIGKILL");
-    server.closeAllConnections();
-    server.close();
-    killUnder(root);
-    rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+    close();
   }
 }
 
@@ -188,7 +211,118 @@ describe.concurrent("a signal while a bug is planted", () => {
   it.each([
     ["SIGTERM", 143],
     ["SIGHUP", 129],
+    ["SIGQUIT", 131],
   ] as const)("plain audit exits by the signal's own code on %s", { timeout: 180_000 }, async (signal, code) => {
     expect(await stopped(["audit", "--repo", "app"], [[0, signal]], false)).toMatchObject({ end: { code }, exact: { "src/price.ts": true }, status: "" });
+  });
+});
+
+/** The steps that change something, by how their command line starts. */
+const STEPS = { checkout: "git checkout -b", commit: "git commit -F", push: "git push origin", gh: "gh pr create", back: "git checkout main" } as const;
+type Step = keyof typeof STEPS;
+
+/**
+ * Stands in front of git and gh. The first command that starts with $STOP_AT sends
+ * the signal from inside the step, to covergen or to its whole group, and then goes
+ * on with the work, if it is still alive to do it.
+ */
+const SHIM = `#!/bin/sh
+name=$(basename "$0")
+case "$name $*" in
+"$STOP_AT"*)
+  if mkdir "$STOP_DIR/fired" 2>/dev/null; then
+    kill -INT "$STOP_WHO$PPID"
+    sleep 0.2
+    if [ -n "$STOP_AGAIN" ]; then
+      kill -INT "$STOP_WHO$PPID"
+      sleep 30
+    fi
+  fi ;;
+esac
+if [ "$name" = git ]; then exec "$REAL_GIT" "$@"; fi
+echo "$*" >> "$STOP_DIR/gh"
+if [ "$2" = create ]; then echo https://example.test/pr/1; else echo "[]"; fi
+`;
+
+const OPENERS = {
+  "audit --pr": { args: ["audit", "--repo", "app", "--pr"], cases: REDUNDANT },
+  "audit --fix --pr": { args: ["audit", "--repo", "app", "--fix", "--pr"], cases: WEAK },
+  "pr --from": { args: ["pr", "--from", "app/.covergen/runs/run.json"], cases: [] },
+  "sweep --pr": { args: ["sweep", "--repo", "app", "--pr"], cases: [] },
+} as const;
+
+async function openingStopped(command: keyof typeof OPENERS, step: Step, who: "covergen alone" | "its whole group", again = false) {
+  const { args, cases } = OPENERS[command];
+  const w = await workspace([...cases]);
+  const git = (...a: string[]): string => w.git(...a).toString().trim();
+  const remote = join(w.root, "remote.git");
+  git("init", "-q", "--bare", "-b", "main", remote);
+  git("remote", "add", "origin", remote);
+  git("push", "-q", "--no-verify", "origin", "main");
+  if (command === "pr --from") {
+    writeFileSync(join(w.repo, "src/price.test.ts"), latin1Crlf([...SPEC, ...WEAK]));
+    mkdirSync(join(w.repo, ".covergen/runs"), { recursive: true });
+    const accepted = [{ spec: "src/price.test.ts", hash: "h", source: "src/price.ts", newlyCovered: 1 }];
+    const at = "2026-01-01T00:00:00.000Z";
+    writeFileSync(join(w.repo, ".covergen/runs/run.json"), JSON.stringify({ version: 1, id: "run", repo: "app", startedAt: at, updatedAt: at, status: "finished", tokens: 0, accepted }));
+  }
+  const bin = join(w.root, "bin");
+  mkdirSync(bin);
+  for (const name of ["git", "gh"]) writeFileSync(join(bin, name), SHIM, { mode: 0o755 });
+  const identity = { GIT_CONFIG_GLOBAL: "/dev/null", GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" };
+  const env = { ...identity, PATH: `${bin}:${process.env.PATH}`, REAL_GIT: execFileSync("which", ["git"]).toString().trim(), STOP_DIR: w.root };
+  const run = async (args: readonly string[], extra: Record<string, string>) => {
+    const { seen, closed } = w.start([...args], { ...env, ...extra });
+    await closed;
+    return seen;
+  };
+  try {
+    const seen = await run(args, { STOP_AT: STEPS[step], STOP_WHO: who === "covergen alone" ? "" : "-", STOP_AGAIN: again ? "1" : "" });
+    if (!existsSync(join(w.root, "fired"))) throw new Error(`the command never got to ${step}:\n${seen.output}`);
+    const left = {
+      end: seen.end,
+      output: seen.output,
+      on: git("rev-parse", "--abbrev-ref", "HEAD"),
+      // Untrimmed: a leading space is what says the change is not staged.
+      status: w.git("status", "--porcelain").toString(),
+      branches: git("branch", "--list", "covergen/*").split("\n").filter(Boolean).length,
+      pushed: git("ls-remote", "--heads", remote, "covergen/*").split("\n").filter(Boolean).length,
+      opened: existsSync(join(w.root, "gh")) ? readFileSync(join(w.root, "gh"), "utf8").split("\n").filter((l) => l.startsWith("pr create")).length : 0,
+    };
+    const later = /covergen pr --from (\S+)/.exec(seen.output.slice(seen.output.lastIndexOf("Open the draft PR")))?.[1];
+    // Finishing is what the printed line promises, so it is run as printed.
+    const finished = left.opened === 0 && later ? await run(["pr", "--from", later], { STOP_AT: "nothing", STOP_WHO: "" }) : undefined;
+    return { ...left, finished: finished && { end: finished.end, output: finished.output, status: git("status", "--porcelain") } };
+  } finally {
+    w.close();
+  }
+}
+
+const CHANGED = " M src/price.test.ts\n";
+const NOT_PUSHED = { on: "main", status: CHANGED, branches: 0, pushed: 0, opened: 0, output: expect.stringContaining("Nothing was pushed, and no pull request was opened.") as string };
+const PUSHED = { on: "main", status: CHANGED, branches: 1, pushed: 1, opened: 0, output: expect.stringMatching(/Branch covergen\/\S+ is pushed, and no pull request was opened\./) as string };
+const OPENED = { on: "main", status: "", branches: 1, pushed: 1, opened: 1, output: expect.stringContaining("https://example.test/pr/1") as string };
+const FINISHED = { end: { code: 0, signal: null }, output: "https://example.test/pr/1\n", status: "" };
+const AFTER: Record<Step, object> = { checkout: NOT_PUSHED, commit: NOT_PUSHED, push: PUSHED, gh: OPENED, back: OPENED };
+
+describe.concurrent("a signal while a pull request is opened", () => {
+  for (const who of ["covergen alone", "its whole group"] as const) {
+    for (const step of Object.keys(STEPS) as Step[]) {
+      it.each(["audit --pr", "audit --fix --pr", "pr --from"] as const)(`%s, at ${step}, to ${who}: stops at the next safe point`, { timeout: 180_000 }, async (command) => {
+        const left = await openingStopped(command, step, who);
+        expect(left).toMatchObject({ end: { code: 130 }, ...AFTER[step] });
+        if (left.opened === 0) expect(left.finished).toEqual(FINISHED);
+      });
+
+      it(`sweep --pr, at ${step}, to ${who}: opens it all the same`, { timeout: 180_000 }, async () => {
+        expect(await openingStopped("sweep --pr", step, who)).toMatchObject({ end: { code: 130 }, ...OPENED });
+      });
+    }
+  }
+
+  it.each(["pr --from", "sweep --pr"] as const)("%s: a second signal ends a push that hangs, and the checkout still goes back", { timeout: 180_000 }, async (command) => {
+    const left = await openingStopped(command, "push", "its whole group", true);
+    expect(left).toMatchObject({ end: { code: 130 }, on: "main", status: CHANGED, branches: 0, pushed: 0, opened: 0, finished: FINISHED });
+    expect(left.output).toMatch(/The push was cut short, so branch covergen\/\S+ may be on the remote, and no pull request was opened\./);
   });
 });

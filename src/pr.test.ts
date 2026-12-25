@@ -1,8 +1,10 @@
-import { chmod, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { assertBranch, branchName, defaultBranch, dirtyPaths, openDraftPr, openDraftPrs, runCmd } from "./pr.js";
+import { watchForAbort } from "./abort.js";
+import { assertBranch, branchName, defaultBranch, dirtyPaths, openDraftPr, openDraftPrs, PrNotOpened, runCmd, type CmdExec } from "./pr.js";
 import { reverifyOnBase, type Reverify } from "./reverify.js";
 import type { RepoConfig, RunResult } from "./types.js";
 
@@ -539,5 +541,271 @@ describe("openDraftPr re-verifying on a moved base", () => {
     await expectSwept(work, proved);
     expect(await readFile(join(work, "src", "a.test.ts"), "utf8")).toBe("// generated\n");
     expect(await dirtyPaths(work)).toEqual(["src/a.test.ts"]);
+  });
+});
+
+describe("runCmd", () => {
+  it("runs in a process group of its own, which a cut ends as a whole", async () => {
+    const cut = new AbortController();
+    const started = Date.now();
+    const run = runCmd("sh", ["-c", "ps -o pgid= -p $$; echo $$; sleep 30 & wait"], tmpdir(), cut.signal);
+    setTimeout(() => cut.abort(), 300);
+    const res = await run;
+    const [group, pid] = res.stdout.trim().split(/\s+/);
+    expect(group).toBe(pid);
+    expect(res).toMatchObject({ exitCode: 1, stderr: "ended by SIGTERM" });
+    expect(Date.now() - started).toBeLessThan(20_000);
+  });
+
+  it("reports a command that is not there as a failure", async () => {
+    expect(await runCmd("covergen-no-such-command", [], tmpdir())).toMatchObject({ exitCode: 1, stderr: expect.stringContaining("ENOENT") });
+  });
+});
+
+/**
+ * A PR that does not open leaves the checkout as it was found: same branch, same
+ * index, same files, no local branch that is not on the remote.
+ */
+describe("a PR that does not open", () => {
+  /** Two specs to commit, one of them a deletion, beside an edit of the person's own that is half staged. */
+  async function checkout() {
+    const { tmp, work, bodyLog, ghLog } = await fixture();
+    await writeFile(join(work, "src", "old.test.ts"), "// old\n");
+    await writeFile(join(work, "notes.txt"), "one\n");
+    await git(work, "add", "--", "src/old.test.ts", "notes.txt");
+    await git(work, "commit", "-m", "more");
+    await git(work, "push", "origin", "main");
+    await writeFile(join(work, "notes.txt"), "two\n");
+    await git(work, "add", "--", "notes.txt");
+    await writeFile(join(work, "notes.txt"), "three\n");
+    await rm(join(work, "src", "old.test.ts"));
+    await writeFile(join(work, "src", "a.test.ts"), "// caf\xe9\r\n", "latin1");
+    await chmod(join(work, "src", "a.test.ts"), 0o640);
+    const look = async () => ({
+      head: await git(work, "rev-parse", "HEAD"),
+      on: await git(work, "rev-parse", "--abbrev-ref", "HEAD"),
+      index: await git(work, "ls-files", "-s"),
+      status: await git(work, "status", "--porcelain"),
+      spec: await readFile(join(work, "src", "a.test.ts"), "latin1"),
+      notes: await readFile(join(work, "notes.txt"), "utf8"),
+    });
+    const branches = async () => [await git(work, "branch", "--list", "covergen/*"), await git(work, "ls-remote", "--heads", "origin", "covergen/*")].map((s) => s.trim() !== "");
+    return { tmp, work, bodyLog, ghLog, look, branches };
+  }
+
+  const FILES = ["src/a.test.ts", "src/old.test.ts"];
+  const open = (work: string, over: Partial<Parameters<typeof openDraftPrs>[0]> = {}) =>
+    openDraftPrs({ repo: repoAt(work), files: FILES, title: "t", body: "# body\n", maxLines: 0, now: new Date(2026, 8, 9), suffixes: ["u1", "u2"], ...over });
+
+  /** A watch whose signals the test sends, counting how often the process would have ended. */
+  function person() {
+    let handler: ((signal: NodeJS.Signals) => void) | undefined;
+    const abort = watchForAbort({ on: (_signal, h) => (handler = h), off: () => undefined });
+    return { abort, stop: () => handler?.("SIGINT") };
+  }
+  /** The real commands, with something done as the one that starts like this runs. */
+  const during =
+    (step: string, then: () => void, times = 1): CmdExec =>
+    (command, args, cwd, cut) => {
+      const run = runCmd(command, args, cwd, cut);
+      if (times > 0 && [command, ...args].join(" ").startsWith(step)) {
+        times -= 1;
+        then();
+      }
+      return run;
+    };
+
+  for (const [step, next, pushed] of [
+    ["git fetch", "git checkout -b", false],
+    ["git checkout -b", "git commit", false],
+    ["git commit", "git push", false],
+    ["git push", "gh", true],
+  ] as const) {
+    it(`puts everything back after a signal during ${step}`, async () => {
+      const { work, look, branches } = await checkout();
+      const before = await look();
+      const { abort, stop } = person();
+      const baseSha = before.head.trim();
+      const ran: string[] = [];
+      const signalled = during(step, stop);
+      const exec: CmdExec = (command, args, cwd, cut) => (ran.push([command, ...args].join(" ")), signalled(command, args, cwd, cut));
+      const err = await open(work, { abort, baseSha, exec }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(PrNotOpened);
+      expect((err as Error).message).toBe(
+        pushed ? "stopped by SIGINT. Branch covergen/20260909-u1 is pushed, and no pull request was opened." : "stopped by SIGINT. Nothing was pushed, and no pull request was opened.",
+      );
+      expect(await look()).toEqual(before);
+      expect(await branches()).toEqual([pushed, pushed]);
+      expect(ran.filter((line) => line.startsWith(next))).toEqual([]);
+    });
+  }
+
+  it("ends a push that hangs on a second signal, and says the branch may be there", async () => {
+    const { work, look, branches } = await checkout();
+    const before = await look();
+    await git(work, "config", "core.hooksPath", join(work, ".git", "hooks"));
+    await mkdir(join(work, ".git", "hooks"), { recursive: true });
+    await writeFile(join(work, ".git", "hooks", "pre-push"), "#!/bin/sh\nsleep 60\n", { mode: 0o755 });
+    const { abort, stop } = person();
+    const twice = during("git push", () => {
+      stop();
+      setTimeout(stop, 300);
+    });
+    await expect(open(work, { abort, exec: twice })).rejects.toThrow(/The push was cut short, so branch covergen\/20260909-u1 may be on the remote, and no pull request was opened\.$/);
+    expect(await look()).toEqual(before);
+    expect(await branches()).toEqual([false, false]);
+  }, 20_000);
+
+  it("puts everything back in a checkout that was on no branch", async () => {
+    const { work, look } = await checkout();
+    await git(work, "checkout", "--detach");
+    const before = await look();
+    const { abort, stop } = person();
+    await expect(open(work, { abort, exec: during("git commit", stop) })).rejects.toThrow("stopped by SIGINT");
+    expect(await look()).toEqual(before);
+  });
+
+  it("goes back to the commit it was on after opening the PR, in a checkout that was on no branch", async () => {
+    const { work, look } = await checkout();
+    await git(work, "checkout", "--detach");
+    const before = await look();
+    expect(await open(work)).toEqual(["https://github.com/example/repo/pull/1"]);
+    expect(existsSync(join(work, "src", "a.test.ts"))).toBe(false);
+    expect(await git(work, "rev-parse", "--abbrev-ref", "HEAD")).toBe("HEAD\n");
+    expect(await git(work, "rev-parse", "HEAD")).toBe(before.head);
+  });
+
+  it("puts everything back when the push is refused, so the same PR can be opened later", async () => {
+    const { tmp, work, look, branches } = await checkout();
+    const before = await look();
+    const hook = join(tmp, "remote.git", "hooks", "pre-receive");
+    await git(join(tmp, "remote.git"), "config", "core.hooksPath", join(tmp, "remote.git", "hooks"));
+    await writeFile(hook, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    await expect(open(work)).rejects.toThrow(/git push origin .* failed .*\. Nothing was pushed, and no pull request was opened\.$/s);
+    expect(await look()).toEqual(before);
+    expect(await branches()).toEqual([false, false]);
+    await rm(hook);
+    expect(await open(work)).toEqual(["https://github.com/example/repo/pull/1"]);
+  });
+
+  it("puts back a spec that a commit hook rewrote", async () => {
+    const { work, look } = await checkout();
+    const before = await look();
+    await git(work, "config", "core.hooksPath", join(work, ".git", "hooks"));
+    await mkdir(join(work, ".git", "hooks"), { recursive: true });
+    await writeFile(join(work, ".git", "hooks", "pre-commit"), "#!/bin/sh\necho changed > src/a.test.ts\nexit 1\n", { mode: 0o755 });
+    await expect(open(work)).rejects.toThrow("Nothing was pushed");
+    expect(await look()).toEqual(before);
+  });
+
+  describe("with a hook that rewrites a spec once it is committed", () => {
+    async function hooked() {
+      const c = await checkout();
+      await git(c.work, "config", "core.hooksPath", join(c.work, ".git", "hooks"));
+      await mkdir(join(c.work, ".git", "hooks"), { recursive: true });
+      await writeFile(join(c.work, ".git", "hooks", "post-commit"), "#!/bin/sh\necho changed > src/a.test.ts\n", { mode: 0o755 });
+      return c;
+    }
+
+    it("still puts everything back after a signal", async () => {
+      const { work, look, branches } = await hooked();
+      const before = await look();
+      const { abort, stop } = person();
+      await expect(open(work, { abort, exec: during("git commit", stop) })).rejects.toThrow(/no pull request was opened\.$/);
+      expect(await look()).toEqual(before);
+      expect(await branches()).toEqual([false, false]);
+    });
+
+    it("still goes back to the branch after opening the PR", async () => {
+      const { work } = await hooked();
+      expect(await open(work)).toEqual(["https://github.com/example/repo/pull/1"]);
+      expect(await git(work, "rev-parse", "--abbrev-ref", "HEAD")).toBe("main\n");
+      expect(await git(work, "status", "--porcelain")).toBe("MM notes.txt\n");
+    });
+  });
+
+  it("keeps the pushed branch and says to look first when gh fails", async () => {
+    const { work, look, branches } = await checkout();
+    const before = await look();
+    const exec: CmdExec = async (command, args, cwd, cut) => (command === "gh" ? { stdout: "", stderr: "no network", exitCode: 1 } : runCmd(command, args, cwd, cut));
+    await expect(open(work, { exec })).rejects.toThrow(/no network\. Branch covergen\/20260909-u1 is pushed, but gh reported no pull request for it, so look for one before you open another\.$/);
+    expect(await look()).toEqual(before);
+    expect(await branches()).toEqual([true, true]);
+  });
+
+  it("says so when the checkout could not be put back", async () => {
+    const { work } = await checkout();
+    const { abort, stop } = person();
+    const exec: CmdExec = async (command, args, cwd, cut) =>
+      args.join(" ") === "checkout -q main" ? { stdout: "", stderr: "disk full", exitCode: 1 } : during("git commit", stop)(command, args, cwd, cut);
+    await expect(open(work, { abort, exec })).rejects.toThrow(/The checkout could not be put back: git checkout -q main failed .*disk full/s);
+  });
+
+  describe("when told to finish on a signal", () => {
+    it("opens the PR after one", async () => {
+      const { work } = await checkout();
+      const { abort, stop } = person();
+      expect(await open(work, { abort, finishOnSignal: true, exec: during("git commit", stop) })).toEqual(["https://github.com/example/repo/pull/1"]);
+      // The person's own edit is as it was, half staged, and not in the PR.
+      expect(await git(work, "rev-parse", "--abbrev-ref", "HEAD")).toBe("main\n");
+      expect(await git(work, "status", "--porcelain")).toBe("MM notes.txt\n");
+      expect(await git(work, "show", "--name-only", "--format=", "origin/covergen/20260909-u1")).toBe("src/a.test.ts\nsrc/old.test.ts\n");
+    });
+
+    it("stops after a second", async () => {
+      const { work, look, branches } = await checkout();
+      const before = await look();
+      const { abort, stop } = person();
+      stop();
+      await expect(open(work, { abort, finishOnSignal: true, exec: during("git checkout -b", stop) })).rejects.toThrow("stopped by SIGINT. Nothing was pushed");
+      expect(await look()).toEqual(before);
+      expect(await branches()).toEqual([false, false]);
+    });
+  });
+
+  it("starts no further spec on a moved base after a signal, and opens nothing", async () => {
+    const { tmp, work, look } = await checkout();
+    // A sweep starts clean and only adds specs.
+    await git(work, "checkout", "HEAD", "--", "notes.txt", "src/old.test.ts");
+    await writeFile(join(work, "src", "b.test.ts"), "// b\n");
+    const before = await look();
+    const other = join(tmp, "other");
+    await git(tmp, "clone", "--quiet", join(tmp, "remote.git"), other);
+    await writeFile(join(other, "theirs.txt"), "x\n");
+    await git(other, "add", "--", "theirs.txt");
+    await git(other, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-m", "theirs");
+    await git(other, "push", "origin", "main");
+    const { abort, stop } = person();
+    const runSpec = vi.fn(async (): Promise<RunResult> => (stop(), { ok: true, exitCode: 0, stdout: "", stderr: "", durationMs: 1 }));
+    const reverify = { runSpec, maxCommits: 9, pastDeadline: () => false, results: [] };
+    await expect(open(work, { abort, files: ["src/a.test.ts", "src/b.test.ts"], baseSha: before.head.trim(), reverify })).rejects.toThrow("Nothing was pushed");
+    expect(runSpec).toHaveBeenCalledTimes(1);
+    expect(await look()).toEqual(before);
+  });
+
+  describe("in a split run", () => {
+    const sizes = FILES.map((path) => ({ path, lines: 400 }));
+
+    it("names what did open, and leaves the rest in the checkout", async () => {
+      const { work } = await checkout();
+      const { abort, stop } = person();
+      const err = (await open(work, { abort, maxLines: 600, sizes, exec: during("gh pr create", stop) }).catch((e: unknown) => e)) as PrNotOpened;
+      expect(err).toMatchObject({ urls: ["https://github.com/example/repo/pull/1"], opened: [FILES[0]] });
+      expect(err.message).toBe("stopped by SIGINT. Nothing was pushed, and no pull request was opened. Opened before that: https://github.com/example/repo/pull/1.");
+      expect(existsSync(join(work, "src", "old.test.ts"))).toBe(false);
+      expect(await git(work, "status", "--porcelain", "--", ...FILES)).toBe(" D src/old.test.ts\n");
+    });
+
+    it("skips the sibling links once every PR is open", async () => {
+      const { work, ghLog } = await checkout();
+      const { abort, stop } = person();
+      let created = 0;
+      const exec: CmdExec = (command, args, cwd, cut) => {
+        if (command === "gh" && (created += 1) === 2) stop();
+        return runCmd(command, args, cwd, cut);
+      };
+      expect(await open(work, { abort, maxLines: 600, sizes, exec })).toHaveLength(2);
+      expect((await readFile(ghLog, "utf8")).split("\n")).not.toContain("edit");
+    });
   });
 });

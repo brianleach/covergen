@@ -10,7 +10,7 @@ import { createHash } from "node:crypto";
  * repo's source globs match.
  */
 
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import { glob, lstat, readFile, readlink } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
@@ -37,18 +37,40 @@ export interface FingerprintOptions extends GitDeps {
   readlink?: (absPath: string) => Promise<string>;
 }
 
-/** Default exec: `git <args>` with an argv array, never a shell string. */
-export const runGit: GitExec = (args, cwd) =>
-  new Promise((resolvePromise) => {
-    execFile("git", args, { cwd, maxBuffer: 32 * 1024 * 1024 }, (err, stdout, stderr) => {
-      const exitCode = err && typeof (err as NodeJS.ErrnoException & { code?: number }).code === "number"
-        ? Number((err as NodeJS.ErrnoException & { code?: number }).code)
-        : err
-          ? 1
-          : 0;
-      resolvePromise({ stdout: stdout ?? "", stderr: stderr ?? "", exitCode });
-    });
+/**
+ * Run a command with an argv array, never a shell string, in a process group of
+ * its own: a Ctrl-C in the terminal reaches every process in covergen's group, and
+ * a git cut halfway leaves a checkout nobody can reason about. `cut` ends the
+ * whole group early. Never rejects.
+ */
+export function runOwnGroup(command: string, args: string[], cwd: string, cut?: AbortSignal): Promise<GitExecResult> {
+  return new Promise((resolvePromise) => {
+    const grouped = process.platform !== "win32";
+    const child = spawn(command, args, { cwd, detached: grouped, stdio: ["ignore", "pipe", "pipe"] });
+    const out: Buffer[] = [];
+    const err: Buffer[] = [];
+    child.stdout.on("data", (c: Buffer) => out.push(c));
+    child.stderr.on("data", (c: Buffer) => err.push(c));
+    const end = (): void => {
+      if (child.pid === undefined) return;
+      try {
+        process.kill(grouped ? -child.pid : child.pid, "SIGTERM");
+      } catch {
+        // Gone already.
+      }
+    };
+    cut?.addEventListener("abort", end);
+    const finish = (exitCode: number, note = ""): void => {
+      cut?.removeEventListener("abort", end);
+      resolvePromise({ stdout: Buffer.concat(out).toString(), stderr: Buffer.concat(err).toString() + note, exitCode });
+    };
+    child.on("error", (e) => finish(1, e.message));
+    child.on("close", (code, signal) => finish(code ?? 1, signal ? `ended by ${signal}` : ""));
   });
+}
+
+/** Default exec: `git <args>`. */
+export const runGit: GitExec = (args, cwd) => runOwnGroup("git", args, cwd);
 
 function toPosix(p: string): string {
   return p.replaceAll("\\", "/");

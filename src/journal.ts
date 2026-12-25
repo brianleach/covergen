@@ -173,6 +173,8 @@ export interface RunJournal {
   reason?: string;
   /** Total tokens charged so far, across generator and repairer. */
   tokens: number;
+  /** Specs in a PR that did open, when a later part of the same run's PRs did not. */
+  opened?: string[];
   /** Absent means unit, which is every journal written before explore had one. */
   kind?: "unit" | "explore" | "audit";
   /** Audit only: the JSON audit report the run decided from, under the state directory. */
@@ -357,6 +359,20 @@ export function unhashedSpecs(journal: RunJournal): string[] {
   const latest = new Map<string, JournalEntry>();
   for (const entry of journal.accepted) latest.set(entry.spec, entry);
   return [...latest].filter(([, entry]) => !entry.specHash).map(([spec]) => spec);
+}
+
+/** The journal without the specs that already went into a PR. */
+export function unopened(journal: RunJournal): RunJournal {
+  const opened = journal.opened ?? [];
+  if (opened.length === 0) return journal;
+  const left = <T extends { spec: string }>(entries: T[]): T[] => entries.filter((e) => !opened.includes(e.spec));
+  return {
+    ...journal,
+    accepted: left(journal.accepted),
+    ...(journal.rewritten && { rewritten: left(journal.rewritten) }),
+    ...(journal.removed && { removed: left(journal.removed) }),
+    ...(journal.specHashes && { specHashes: Object.fromEntries(Object.entries(journal.specHashes).filter(([spec]) => !opened.includes(spec))) }),
+  };
 }
 
 /** Accepted rewrites in an audit journal. */

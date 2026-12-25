@@ -27,7 +27,7 @@ import { indexSpecs, loadSpecs } from "./explore-specs.js";
 import { gapsMarkdown, runGaps, writeGaps } from "./gaps.js";
 import { matchesSources } from "./git.js";
 import { readJournal } from "./journal.js";
-import type { openDraftPrs } from "./pr.js";
+import { PrNotOpened, type openDraftPrs } from "./pr.js";
 import { readLcov } from "./lcov.js";
 import { createLimits, limitNote, parseCeiling, totalTokens } from "./limits.js";
 import { createLogger, type Logger } from "./logger.js";
@@ -111,6 +111,21 @@ export function resumeNote(accepted: number, journal: string | undefined, signal
   return `${head}Open the draft PR for them without regenerating:\n  covergen pr --from ${journal}\n`;
 }
 
+/** What exists after a PR did not open, and the command that opens it. */
+function notOpenedNote(e: PrNotOpened): string {
+  return `${e.message}\n${e.journal ? `Open the draft PR later without running again:\n  covergen pr --from ${e.journal}\n` : ""}`;
+}
+
+/** Open a PR. One a signal stopped is said so and is not an error: the caller exits by the signal. */
+async function unlessStopped(abort: AbortWatch, err: (text: string) => void, open: () => Promise<void>): Promise<void> {
+  try {
+    await open();
+  } catch (e) {
+    if (!(e instanceof PrNotOpened) || !abort.aborted()) throw e;
+    err(notOpenedNote(e));
+  }
+}
+
 function finish(summary: RunSummary, dryRun: boolean): number {
   process.stdout.write(prBody(summary));
   if (summary.aborted) {
@@ -189,16 +204,21 @@ export interface AuditOpts {
  */
 export async function auditCommand(args: AuditCommandArgs): Promise<number> {
   const err = args.err ?? ((text: string) => process.stderr.write(text));
-  const fixing = args.opts.fix === true || args.opts.resume !== undefined;
   return watched(args.abort, async (watch) => {
     try {
       return await auditSteps(args, watch);
     } catch (e) {
       if (!(e instanceof Stopped)) throw e;
       err(`Stopped by ${e.signal}. Every file this command was changing was put back.\n`);
-      return fixing ? EXIT_ABORTED : signalExitCode(e.signal);
+      return auditStopCode(args.opts, e.signal);
     }
   });
+}
+
+/** `--fix` exits 130 on any signal, as `run` does. A plain audit, and any that may open a PR, says which signal it was. */
+function auditStopCode(opts: AuditOpts, signal: NodeJS.Signals): number {
+  const fixing = opts.fix === true || opts.resume !== undefined;
+  return fixing && !opts.pr ? EXIT_ABORTED : signalExitCode(signal);
 }
 
 interface AuditCommandArgs {
@@ -283,31 +303,38 @@ async function auditSteps(args: AuditCommandArgs, watch: AbortWatch): Promise<nu
       return EXIT_ERROR;
     }
     out(auditFixLines(summary));
-    // The watch, not only the summary: a signal after the last decision opens no PR.
-    const signal = summary.aborted ?? watch.signal();
-    if (signal) {
+    const signal = watch.signal();
+    const complete = summary.aborted === undefined && fixesMade(summary) > 0;
+    // A complete run with --pr goes on to the PR step, which says how to open it later.
+    if (signal && !(opts.pr && complete)) {
       const written = summary.rewritten.filter((e) => e.status === "accepted").length;
       out(resumeNote(written, summary.journal, signal));
       out(`Finish the run with: covergen audit --repo ${repo.name} --resume ${summary.journal}\n`);
-      return EXIT_ABORTED;
+      return auditStopCode(opts, signal);
     }
     if (fixesMade(summary) === 0) return EXIT_NONE_ACCEPTED;
     if (opts.pr) {
       // The same function and the same file pr --from uses, so the two cannot
       // open different PRs for one run.
       const journal = await readJournal(summary.journal);
-      const urls = await openPrFromJournal({ config, repo, journal, log, ...(args.openPr ? { openPr: args.openPr } : {}) });
-      out(`Audit fix PR: ${urls.join(", ")}\n`);
+      await unlessStopped(watch, err, async () => {
+        const urls = await openPrFromJournal({ config, repo, journal, log, abort: watch, ...(args.openPr ? { openPr: args.openPr } : {}) });
+        out(`Audit fix PR: ${urls.join(", ")}\n`);
+      });
     }
-    return EXIT_OK;
+    const late = watch.signal();
+    return late ? auditStopCode(opts, late) : EXIT_OK;
   }
 
   if (opts.pr && report) {
     const savings = Number.parseInt(opts.minSavingsMs, 10);
-    const outcome = await (args.removal ?? runRemoval)({ config, repo, log, report, minSavingsMs: Number.isFinite(savings) && savings > 0 ? savings : 0, abort: watch });
-    const said = outcome.status === "opened" ? outcome.urls.join(", ") : (outcome.reason ?? outcome.status);
-    out(`Removal PR: ${said}\n`);
-    for (const k of outcome.kept) out(`${k.reason}: ${k.candidate.spec}:${k.candidate.line} ${k.candidate.case}\n`);
+    const cases = report;
+    await unlessStopped(watch, err, async () => {
+      const outcome = await (args.removal ?? runRemoval)({ config, repo, log, report: cases, minSavingsMs: Number.isFinite(savings) && savings > 0 ? savings : 0, abort: watch });
+      const said = outcome.status === "opened" ? outcome.urls.join(", ") : (outcome.reason ?? outcome.status);
+      out(`Removal PR: ${said}\n`);
+      for (const k of outcome.kept) out(`${k.reason}: ${k.candidate.spec}:${k.candidate.line} ${k.candidate.case}\n`);
+    });
   }
   const signal = watch.signal();
   if (signal) return signalExitCode(signal);
@@ -450,14 +477,15 @@ export function buildProgram(): Command {
         const report = await sweepAll({ ...common, config: scoped, log, apiKey, dryRun: opts.dryRun, pr: opts.pr, prMaxLines, limits });
         if (opts.report) await writeReport(opts.report, report);
         process.stdout.write(reportLines(report));
+        for (const r of report.repos) if (r.unopened && r.journal) process.stdout.write(`Open the draft PR for ${r.repo} later without running again:\n  covergen pr --from ${r.journal}\n`);
         const opened = report.repos.some((r) => r.prUrl);
         const accepted = report.repos.reduce((sum, r) => sum + r.accepted, 0);
         if (report.abortedBy) {
           // The killed repo is the last one in the report. Its PR may already be
           // open, in which case there is nothing left to resume.
-          const killed = report.repos.find((r) => r.aborted && !r.prUrl);
+          const killed = report.repos.find((r) => r.aborted && !r.prUrl && !r.unopened);
           if (killed) process.stdout.write(resumeNote(killed.accepted, killed.journal, report.abortedBy, opts.dryRun));
-          process.exitCode = EXIT_ABORTED;
+          process.exitCode = opts.pr ? signalExitCode(report.abortedBy) : EXIT_ABORTED;
           return;
         }
         process.exitCode = opened || accepted > 0 ? EXIT_OK : EXIT_NONE_ACCEPTED;
@@ -630,20 +658,28 @@ export function buildProgram(): Command {
     .option("--pr-max-lines <n>", "override sweep.pr_max_lines for this PR")
     .action(async (opts: { from: string; prMaxLines?: string }) => {
       const { config, log } = context(program);
-      // The journal names its own repo, so the config entry is looked up rather
-      // than asked for: a --repo that disagreed with the journal would open a PR
-      // in the wrong checkout.
-      const journal = await readJournal(resolve(opts.from));
-      const repo = findRepo(config, journal.repo);
-      const urls = await openPrFromJournal({
-        config,
-        repo,
-        journal,
-        log,
-        prMaxLines: parseCeiling(opts.prMaxLines, "--pr-max-lines", config.sweep.pr_max_lines),
+      process.exitCode = await watched(undefined, async (abort) => {
+        // The journal names its own repo, so the config entry is looked up rather
+        // than asked for: a --repo that disagreed with the journal would open a PR
+        // in the wrong checkout.
+        const path = resolve(opts.from);
+        const journal = await readJournal(path);
+        const repo = findRepo(config, journal.repo);
+        await unlessStopped(abort, (text) => process.stderr.write(text), async () => {
+          const urls = await openPrFromJournal({
+            config,
+            repo,
+            journal,
+            path,
+            log,
+            prMaxLines: parseCeiling(opts.prMaxLines, "--pr-max-lines", config.sweep.pr_max_lines),
+            abort,
+          });
+          process.stdout.write(`${urls.join("\n")}\n`);
+        });
+        const signal = abort.signal();
+        return signal ? signalExitCode(signal) : EXIT_OK;
       });
-      process.stdout.write(`${urls.join("\n")}\n`);
-      process.exitCode = EXIT_OK;
     });
 
   program
@@ -736,7 +772,7 @@ export async function main(argv: string[] = process.argv): Promise<void> {
   try {
     await program.parseAsync(argv);
   } catch (err) {
-    process.stderr.write(`covergen: ${err instanceof Error ? err.message : String(err)}\n`);
+    process.stderr.write(`covergen: ${err instanceof PrNotOpened ? notOpenedNote(err) : `${err instanceof Error ? err.message : String(err)}\n`}`);
     process.exitCode = err instanceof Stopped ? EXIT_ABORTED : EXIT_ERROR;
   }
 }

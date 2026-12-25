@@ -1,8 +1,8 @@
 /**
  * Cooperative abort, so a killed run loses only the work that was in flight.
  *
- * SIGINT, SIGTERM and SIGHUP terminate the process by default: no finally block runs, so
- * the spec the gate had spliced in stays spliced, a mutant stays in the source
+ * SIGINT, SIGTERM, SIGHUP and SIGQUIT terminate the process by default: no finally
+ * block runs, so the spec the gate had spliced in stays spliced, a mutant stays in the source
  * file, and the run never writes its report. A sweep spends tens of minutes and
  * hundreds of thousands of tokens before that happens, and everything it has
  * already accepted is on disk and worth keeping. Installing a handler turns the
@@ -17,8 +17,10 @@
  * call by throwing `Stopped`, which unwinds through every put-back on the way.
  *
  * A second signal is taken literally: the handlers come off and the signal is
- * re-raised, so the default action applies. Tests drive this with a fake source
- * and must never send that second signal through the real process.
+ * re-raised, so the default action applies. The one exception is `hold`, for the
+ * git steps that open a pull request, which must end with the checkout back.
+ * Tests drive this with a fake source and must never send that second signal
+ * through the real process.
  */
 
 import { chmodSync, existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -29,10 +31,10 @@ import type { Runner } from "./types.js";
 /** POSIX convention: killed by a signal, 128 + SIGINT. */
 export const EXIT_ABORTED = 130;
 
-/** The same convention for each signal: 130 for SIGINT, 143 for SIGTERM, 129 for SIGHUP. */
+/** The same convention for each signal: 130 for SIGINT, 143 for SIGTERM, 129 for SIGHUP, 131 for SIGQUIT. */
 export const signalExitCode = (signal: NodeJS.Signals): number => 128 + constants.signals[signal];
 
-const SIGNALS: NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
+const SIGNALS: NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"];
 
 /** A file the run is in the middle of changing, with the bytes to put back. */
 export interface Guarded {
@@ -64,6 +66,8 @@ export interface AbortWatch {
   check(): void;
   /** Put files at risk until the returned function is called. On a signal the newest go back first. */
   guard(files: Guarded[]): () => void;
+  /** Until the returned function is called, a further signal calls `again` instead of ending the process. */
+  hold(again: () => void): () => void;
   /** Remove the handlers. Always call this, or every run leaves one behind. */
   release(): void;
 }
@@ -197,11 +201,13 @@ function stoppableGenerator<T extends AnyGenerator>(generator: T, watch: AbortWa
 export function watchForAbort(source: SignalSource = process): AbortWatch {
   let hit: NodeJS.Signals | undefined;
   let guarded: Guarded[][] = [];
+  let held: (() => void) | undefined;
   const release = (): void => {
     for (const signal of SIGNALS) source.off(signal, handler);
   };
   function handler(signal: NodeJS.Signals): void {
     if (hit) {
+      if (held) return held();
       release();
       process.kill(process.pid, signal);
       return;
@@ -223,6 +229,12 @@ export function watchForAbort(source: SignalSource = process): AbortWatch {
       guarded.push(files);
       return () => {
         guarded = guarded.filter((group) => group !== files);
+      };
+    },
+    hold: (again) => {
+      held = again;
+      return () => {
+        held = undefined;
       };
     },
     release,

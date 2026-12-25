@@ -390,7 +390,7 @@ async function removeAndOpen(args: RemovalArgs, abort: AbortWatch): Promise<Remo
   journal.status = "finished";
   await writeJournal(path, journal);
 
-  const urls = await openPrFromJournal({ config, repo, journal, log, now: args.now, openPr: (a) => openPr({ ...a, exec }) });
+  const urls = await openPrFromJournal({ config, repo, journal, log, now: args.now, abort, openPr: (a) => openPr({ ...a, exec }) });
   log.info({ repo: repo.name, urls, removed: plan.remove.length }, "removal PR opened");
   return { ...empty, status: "opened", urls, journal: path };
 }

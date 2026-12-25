@@ -95,10 +95,10 @@ describe("watchForAbort", () => {
     expect(host.installed()).toBe(0);
   });
 
-  it("listens for an interrupt, a termination and a closed terminal", () => {
+  it("listens for an interrupt, a termination, a closed terminal and a quit", () => {
     const heard: NodeJS.Signals[] = [];
     watchForAbort({ on: (signal) => heard.push(signal), off: () => undefined });
-    expect(heard).toEqual(["SIGINT", "SIGTERM", "SIGHUP"]);
+    expect(heard).toEqual(["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"]);
   });
 
   it("rolls nothing back when nothing is in flight", async () => {
@@ -136,6 +136,26 @@ describe("watchForAbort", () => {
     expect(kills).toEqual([[process.pid, "SIGTERM"]]);
     expect(host.installed()).toBe(0);
     expect(watch.signal()).toBe("SIGINT");
+  });
+
+  it("hands a second signal to whoever holds the process, until they let go", () => {
+    const host = fakeSource();
+    const watch = watchForAbort(host);
+    const seen: string[] = [];
+    const realKill = process.kill;
+    process.kill = (() => seen.push("killed")) as unknown as typeof process.kill;
+    try {
+      const lift = watch.hold(() => seen.push("again"));
+      host.raise("SIGINT");
+      expect(seen).toEqual([]);
+      host.raise("SIGINT");
+      expect(seen).toEqual(["again"]);
+      lift();
+      host.raise("SIGINT");
+    } finally {
+      process.kill = realKill;
+    }
+    expect(seen).toEqual(["again", "killed"]);
   });
 
 describe("plant", () => {
@@ -286,6 +306,6 @@ describe("watched", () => {
 
 describe("signalExitCode", () => {
   it("is 128 and the signal's number", () => {
-    expect((["SIGINT", "SIGTERM", "SIGHUP"] as const).map(signalExitCode)).toEqual([130, 143, 129]);
+    expect((["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"] as const).map(signalExitCode)).toEqual([130, 143, 129, 131]);
   });
 });

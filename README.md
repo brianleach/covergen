@@ -489,7 +489,7 @@ that row and the total vary and are not checked. `src/untested-demo.test.ts` run
 
 Exit codes: `0` at least one test was accepted, `2` nothing was accepted (a
 normal outcome, not an error), `1` something broke, `130` a signal stopped the run
-(see "Killing a run", which also lists the two other codes plain `audit` uses). `preflight` exits `0` on OK and `1` on FAIL. `audit` exits
+(see "Killing a run", which also says which commands use another code for another signal). `preflight` exits `0` on OK and `1` on FAIL. `audit` exits
 `0` when it flagged at least one case and `2` when it flagged none; with `--gaps`,
 `0` when it listed at least one bug, `2` when it listed none, and `1` when the
 suite started failing by itself or a source was edited during the run. `run` and
@@ -1238,9 +1238,9 @@ else excludes nothing, which is the behavior from before this existed.
 
 ### Killing a run
 
-SIGINT, SIGTERM and SIGHUP (a closed terminal) are handled by every command that
-plants bugs or tries out tests: `run`, `sweep`, `audit`, `compare` and `explore`.
-After one signal:
+SIGINT (Ctrl-C), SIGQUIT (Ctrl-\), SIGTERM and SIGHUP (a closed terminal) are handled
+by every command that plants bugs, tries out tests or opens a pull request: `run`,
+`sweep`, `audit`, `compare`, `explore` and `pr --from`. After one signal:
 
 - a planted bug comes out, the source is byte for byte what it was, and no other bug
   goes in;
@@ -1251,17 +1251,29 @@ After one signal:
   `.covergen/runs/<id>.json` names them. Unless the final combined check had finished,
   they were proven one at a time but never together, so review them before committing.
   A `--dry-run` leaves none;
-- `sweep --pr` still opens the draft PR for the tests it had accepted;
+- `audit --pr`, `audit --fix --pr` and `pr --from` open no pull request, unless `gh` was
+  already opening it. They print the `pr --from` line that opens it later;
+- `sweep --pr` still opens the draft PR for the tests it had accepted, also when the
+  signal lands while it commits, pushes or opens. A second signal then stops it;
 - `audit --fix` keeps the rewrites it had accepted and prints the `--resume` line. A
   removal it had not finished proving is put back.
 
 The process exits `130` once the work in hand is done, which can take a while. Plain
-`audit`, with `--deep` or `--pr` too, writes no report unless the audit was already
-done, and exits `130` on SIGINT, `143` on SIGTERM and `129` on SIGHUP.
+`audit`, `pr --from` and every command given `--pr` say which signal it was: `130` for
+SIGINT, `143` for SIGTERM, `129` for SIGHUP and `131` for SIGQUIT. An `audit` stopped
+before it was done writes no report.
 
-A second signal ends the process at once. It leaves no planted bug and no unproven test
-either, but the journal can be missing or still say `running`, and a test runner that
-was started can go on for a while by itself.
+Once a pull request is being opened, git and `gh` run in their own process group, so a
+Ctrl-C in the terminal does not cut them halfway. The step in hand is finished, and a
+second signal ends it if it is a fetch, a commit, a push or `gh`. When no pull request
+opened, after a signal or a failure, the checkout is back on the branch it was on with the
+same index and files, the new branch is gone unless it was pushed, and one line says what
+exists. Because of the process group, git and `gh` cannot ask for a password in the
+terminal: log in first.
+
+At any other time a second signal ends the process at once. It leaves no planted bug and
+no unproven test either, but the journal can be missing or still say `running`, and a
+test runner that was started can go on for a while by itself.
 
 A hard kill (`kill -9`, the out-of-memory killer, a power cut) cannot be caught, so any
 command that plants bugs can leave one behind. To recover, look at `git status` and
