@@ -6,7 +6,8 @@ A command line tool that raises line coverage in an existing repo by generating
 tests and discarding the ones that do not earn their place. It points at a
 sibling checkout, finds uncovered lines, asks Claude for a candidate test per
 chunk, and gates it. Supports RSpec, Vitest, bun test and Jest. Modeled on Uber
-AutoCover, Meta TestGen-LLM, and CoverUp. Details in the README.
+AutoCover, Meta TestGen-LLM, and CoverUp. Details in
+[what gets accepted](what-gets-accepted.md) and the [design notes](DESIGN.md).
 
 ## How a test earns acceptance
 

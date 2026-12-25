@@ -1,0 +1,304 @@
+# audit
+
+Part of the [covergen](../README.md) docs. Related: ["Killing a run"](unattended-sweeps.md#killing-a-run), [exit codes](commands.md#exit-codes), [configuration](configuration.md).
+
+`audit` points the same gate at the tests the repo already has. On its own it
+writes a report and changes nothing: no test is edited or deleted, no PR is
+opened, and no model is called. `--pr` is the go-ahead to open a draft PR, the
+same rule `sweep --pr` follows: alone it turns the report into a deletion
+proposal, and with `--fix` it opens the PR for everything the run changed.
+`--fix` is the one mode that edits the checkout and the one that calls a model
+(see below). Either way the PR is built from the run's journal by the same
+function `covergen pr --from` uses, and the journal is written before anything is
+pushed, so a push that fails leaves a journal `pr --from` can finish.
+
+| Flag | Meaning |
+|---|---|
+| `--repo <name>` | Required. A repo name from covergen.yaml |
+| `--limit <n>` | Audit at most this many spec files, cheapest-value first. `0` (the default) audits every one. With `--gaps`: plant bugs in at most this many source files, highest-value first |
+| `--report <path>` | Write the JSON report to this path. The markdown always goes to `<repo>/.covergen/audit.md`, or `gaps.md` there with `--gaps` |
+| `--deep` | Plant bugs against every case, not only the ones the static pass flagged |
+| `--gaps` | List the planted bugs on covered lines that no test in the suite catches, instead of judging cases (see below). Reports only: refused with `--fix`, `--resume`, `--pr` or `--deep` |
+| `--pr` | The go-ahead to open a draft PR. Alone: cut the cases that catch nothing and cover nothing unique, and open a PR proposing it. With `--fix`: open the PR for the rewrites and removals the run made |
+| `--min-savings-ms <n>` | Leave a case alone unless cutting it gives back at least this many ms per run |
+| `--fix` | Rewrite the weak cases and remove the redundant ones in the checkout. Calls the generator backend. Opens no PR unless `--pr` is given too |
+| `--max-fixes <n>` | With `--fix`, rewrite at most this many cases per run (default 10), counted across a resume |
+| `--resume <journal>` | Finish an `--fix` run a signal or a crash stopped, from its journal, without auditing again. Implies `--fix` |
+
+The unit of judgment is the test case (an `it`/`test` block, a Go `TestXxx`, a
+pytest function), not the file; file totals are derived from it. vitest, jest,
+node-test, go, pytest, bun, rspec and cargo can name a single case, so all
+eight are audited case by case. A cargo case is a `#[test]` fn named by its
+full libtest path (`fees::tests::adds_one`), selected with `--exact`. A case
+whose spec file is also one of the repo's sources, such as a Rust unit test in
+its own `#[cfg(test)]` module, is judged like any other but never rewritten or
+removed: `audit --fix` leaves it untouched with the reason "test inside its
+source file", and `audit --pr` never proposes it. An rspec case is a named `it`/`specify`/`example` block
+opened with `do`; a brace one-liner (`it("x") { ... }`) has no `end` of its own
+to bound it, so it is not listed and the audit never judges it. A pytest case
+is rewritten and removed like any other: its span runs from its first decorator
+to the last line indented deeper than its `def`, so a method stops at its next
+sibling in the class.
+
+Three passes, cheapest first:
+
+1. **Static**, free, over every case. The rules registry decides: a case with no
+   assertion, only assertions that pass whatever the code did, or only a pinned
+   declaration is flagged.
+2. **Dynamic**, bounded. Every case in a spec file that holds a flagged one runs
+   alone with coverage, bugs are planted on the source lines it covers
+   (`mutation.max_mutants` of them), and the case is re-run against each. `--deep`
+   widens this to every spec file. The whole run stops at `sweep.max_minutes`.
+3. **Cost**, from the wall time those runs already measured, per spec file.
+
+The verdicts:
+
+| Verdict | Means |
+|---|---|
+| `keeps` | Nothing fired. The case caught at least one planted bug, or nothing could be planted and it reads fine |
+| `weak_static` | It runs code and checks nothing: no assertion, a tautology, or a pinned declaration |
+| `weak_dynamic` | Bugs were planted on the lines it covers and it caught none of them |
+| `redundant` | `weak_dynamic`, and every line it covers is covered by something else in the suite too |
+
+A case no bug could be planted against is never judged dynamically, the same way
+the gate's spot-check has no opinion when no operator applies. Redundancy is
+measured by subtracting the whole spec file from the suite's coverage, which
+under-reports rather than over-reports it: a line two spec files both cover
+counts as this file's own.
+
+`--pr` removes only a case whose verdict is `redundant`, or one that is both
+`weak_static` and `weak_dynamic`. Two rules bound that, and neither has an
+override:
+
+- a case that catches even one planted bug is never proposed, whatever its
+  coverage.
+- a case that is the only coverage of any line is never proposed, whatever it
+  asserts. The PR lists it as a case to repair instead.
+
+The JSON report (`--report`) carries the evidence behind each case the dynamic
+pass ran: its covered lines as `path:line` keys, and the planted bugs that
+compiled, as `path#<mutant id>`, with the ones it caught. Mutant ids are
+deterministic per file, so the same bug can be planted again later, and an id
+the source no longer reproduces is reported as moved rather than guessed at. The
+markdown report is unchanged by this.
+
+Before anything is cut, each proposed case runs alone again against every bug
+that can be planted on the lines it covers, up to `mutation.max_mutants` times
+three that compile. A case that catches any of them is kept, and the PR lists it
+under "Kept after the re-check". A report without covered lines is measured
+again first, and a case that cannot be measured is kept, never cut on a guess.
+
+The cut is textual, at the block the case opens on, and a file left with no
+cases is deleted whole. The suite runs in full with coverage on the current
+checkout just before the cut and again after it, and unless the second run
+passes and covers every line the first one covered (compared as sets of lines,
+so losing one line and gaining another still fails), every file is put back
+and nothing is opened. The draft PR carries the evidence per case: the verdict,
+the planted bugs it did not catch in the audit and on the re-check, the lines
+nothing else covers (always zero), and the seconds each full run gets back. A
+human reviews it like any other code change.
+
+`--fix` acts on the report in the working tree, in report order. A weak case
+that is not removable, the "repair these instead" cases included, is rewritten
+when the report carries its evidence and its block can be bounded: Claude writes
+a replacement under the same name, and the rewrite gate keeps it only if it
+passes k times, keeps its spec file passing, covers every line the original
+covered, still catches every planted bug the original caught and catches
+strictly more. An accepted rewrite is written in place; a refused one leaves the
+file as it was. After the rewrites, the removable cases go through the same
+re-check, cut and suite comparison as `--pr`, on the tree the rewrites left, and
+a cut that is not proven is put back. Nothing is branched, pushed or opened
+unless `--pr` was given: the PR is an explicit step, `--pr` on the same command
+or `covergen pr --from <journal>` afterwards, and both open the same PR from the
+same journal. Its body is built from the journal alone: for each rewrite the
+flags before, planted bugs caught and lines covered before and after, and passes;
+for each removal the audit's and the re-check's evidence and the coverage set
+claim; and every case the run looked at and left as it was, with why.
+
+`--gaps` asks the opposite question: not which tests check nothing, but which bugs
+the whole suite lets through. A file can be fully covered and still have some.
+The suite has to pass first. Then every bug that can be planted on a covered
+source line is planted, one at a time. The source's own spec runs first, and only
+a bug it misses costs a run of the whole suite. The ones the suite still passes
+with are listed, in `<repo>/.covergen/gaps.md` and, with `--report`, as JSON with
+the id and line fingerprint that plant the same bug again:
+
+```
+- src/parking.ts:5 numeric: 20 to 21, in: if (fee > 20) return 20;
+```
+
+Things to know when reading it:
+
+- Some planted bugs change nothing a test could see, so an entry is a place to
+  look, not a failure.
+- A run that fails or times out counts as caught, so a test that fails now and
+  then can hide a missed bug and make the list too short. Each entry on the list
+  did pass the whole suite.
+- After each source, what failed on its bugs is run again with nothing planted. If
+  that fails too, those bugs are not counted, the run stops, the report is marked
+  unreliable and the exit code is `1`. A test that fails only now and then
+  can still get past this check.
+- There is no cap on bugs per file, so on a large repo use `--limit`: the run
+  stops at `sweep.max_minutes` and says how many bugs it did not judge.
+- A read-only source is skipped and named in the report.
+- Do not edit the sources while it runs. If one changes under it, the run stops
+  with exit code `1`, leaves that file as it is, and names the bug that may still
+  be in it. A signal and a hard kill are covered in "Killing a run".
+
+`npm run demo:gaps` shows it on `fixtures/audit-gaps`, with the real vitest and no
+model.
+
+What it spends: plain `audit`, `--gaps` and `--pr` call no model. `--fix` calls the
+generator backend once per rewrite plus up to `gate.max_repair_rounds` repairs,
+at most `--max-fixes` rewrites per run, under the run-wide ceilings
+`sweep.max_tokens_per_run` and `sweep.max_minutes`, checked between cases. A
+ceiling stops it cleanly, with the rewrites so far on disk and the removals
+skipped. The journal at `<state dir>/runs/<id>.json` is rewritten after every
+decision and names the JSON report the run decided from (written next to it as
+`<id>.audit.json`). On SIGINT, SIGTERM or SIGHUP the spec and sources in flight are put
+back, the rewrites already written stay, and the command prints the
+`--resume` line; a resume refuses a journal whose specs changed since the run
+wrote them, or whose sources changed since the fix run started: when the fix
+step starts, the run hashes the raw bytes of every source its planned cases
+cover or had bugs planted in, including a file that holds its own tests when
+the run leaves that file alone, and a resume against any other version of one,
+a whitespace-only edit included, is refused, naming the file. A journal
+written before sources were hashed resumes as before, and each rewrite still
+stops on its own when a line its planted bugs edit has moved. A journal from
+the release that hashed sources with whitespace collapsed is refused, naming
+each source and saying the journal predates raw source hashes, even when the
+source is byte-identical: that hash collapses newlines too, so it cannot tell
+an untouched file from one with blank lines inserted above a planted line, and
+the audit has to be run again. `--fix` exits `0` when it rewrote or removed at least one case, `2`
+when it made no change, `130` on a signal, and `1` on dirty specs or a refused
+resume.
+
+## Try it
+
+```bash
+npm run demo:audit-fix
+```
+
+No model, no key and no network: the generator replays canned replies from
+`fixtures/audit-fix/replies/`, the runner is the real vitest from this
+checkout, and everything happens in a temp copy of `fixtures/audit-fix` that is
+committed there with a synthetic identity and removed afterwards. It audits the
+fixture's five cases, runs `--fix`, audits again with `--deep`, builds the PR
+body from the journal, and runs the PR step against a fake executor that
+records the git and gh calls instead of running them. A second copy is stopped
+by a signal after its first decision and finished with `--resume`. The middle
+of the output reads:
+
+```
+rewritten src/cart.test.ts:26 "discounts a large cart": caught 0 of 5 -> 5 of 5, passes 3 of 3
+rewritten src/cart.test.ts:34 "ships a large cart for free": caught 1 of 5 -> 5 of 5, passes 3 of 3
+frozen src/cart.test.ts:41 "charges a flat rate on a small cart": weak_assertions after 2 rounds
+removed src/cart.test.ts:18 "keeps the items it was given": caught 0 of 2 on the re-check, no covered line lost
+...
+files the PR would commit: src/cart.test.ts
+```
+
+followed by the before and after audits, the kill and resume reaching the same
+spec text and journal entries, and the PR body preview. It ends with `audit fix
+demo: every expected outcome was produced`, or exits `1` naming what was
+missing. `src/audit-fix-demo.test.ts` runs the same thing under `npm test`.
+
+```bash
+npm run demo:audit-cases
+```
+
+The same loop on the other case-by-case runners, again with no model: each of
+`fixtures/audit-bun`, `fixtures/audit-pytest`, `fixtures/audit-rust` and
+`fixtures/audit-rspec` is audited in a temp copy with its real runner (bun,
+pytest with pytest-cov, cargo llvm-cov, rspec under bundler), and a fixture whose
+toolchain probe fails is printed with that probe and skipped. Then a committed
+bun copy and a committed pytest copy each get `--fix` with replies replayed from
+the fixture's `replies/`, and the audit again with `--deep`. A second bun copy
+is stopped after its first decision, one line of `src/fees.ts` is edited, the
+resume is refused, the line is put back and the resume finishes. It reads:
+
+```
+  audit-bun (bun): case granularity, 3 cases
+  keeps        src/fees.test.ts "adds the fee and rounds": 2 planted bugs, 2 caught
+  weak_static  src/fees.test.ts "bands a large amount": 4 planted bugs, 1 caught
+  redundant    src/fees.test.ts "leaves the amount alone": 2 planted bugs, 0 caught
+
+  audit-pytest (pytest): case granularity, 5 cases
+  keeps        tests/test_fees.py "test_adds_fee_and_rounds": 2 planted bugs, 2 caught
+  weak_dynamic tests/test_fees.py "test_bands_large_amount": 4 planted bugs, 0 caught
+  keeps        tests/test_fees.py "test_waives_member_fee": 0 planted bugs, 0 caught
+  redundant    tests/test_fees.py "test_leaves_amount_alone": 2 planted bugs, 0 caught
+  keeps        tests/test_fees.py "test_clamps_below_zero": 0 planted bugs, 0 caught
+...
+rewritten src/fees.test.ts:19 "bands a large amount": caught 1 of 4 -> 4 of 5, passes 3 of 3
+removed src/fees.test.ts:26 "leaves the amount alone": caught 0 of 2 on the re-check, no covered line lost
+...
+  keeps        src/fees.test.ts "bands a large amount": 5 planted bugs, 4 caught
+...
+edited one line of src/fees.ts, then --resume: refused: cannot resume <tmp>/bun-killed/.covergen/runs/<id>.json: src/fees.ts has changed since the fix run started
+put the line back, then --resume: finished, 1 rewrite decision, 1 removal
+same spec text as the uninterrupted run: true
+same journal entries as the uninterrupted run: true
+...
+rewritten tests/test_fees.py:18 "test_bands_large_amount": caught 0 of 4 -> 5 of 5, passes 3 of 3
+removed tests/test_fees.py:35 "test_leaves_amount_alone": caught 0 of 2 on the re-check, no covered line lost
+...
+  keeps        tests/test_fees.py "test_bands_large_amount": 5 planted bugs, 5 caught
+...
+audit cases demo: every expected outcome was produced
+```
+
+or exits `1` naming what was missing. `src/audit-cases-demo.test.ts` runs the
+same thing under `npm test`, one part per runner, each skipping on its own
+probe.
+
+```bash
+npm run demo:untested
+```
+
+This one is about generation rather than the audit: two node:test source files
+no test loads each get their first spec. Again there is no model, no key and no
+network. A committed temp copy of `fixtures/untested-node` is measured, its
+targets are ordered as `sweep --order gap` orders them, the canned specs in
+`replies/` go through the real gate, and it is measured again. It reads:
+
+```
+## Before: covergen baseline (real node:test)
+
+untested-node sources: 2/27 lines covered (7.4%) across 3 files
+
+   score  uncov    pct  branch  churn  imports  file
+    2.09      8    0.0    0.69      0        0  src/shipping.ts
+    1.86      6   25.0    0.58      0        2  src/rates.ts
+    1.37     11    0.0    0.36      0        0  src/ledger.ts
+
+## Targets, most uncovered lines first
+
+1. src/ledger.ts
+2. src/shipping.ts
+3. src/rates.ts
+
+## Generated specs (replayed generator), one line per verdict
+
+accepted src/ledger.test.ts: 8 lines newly covered, 5 of 5 planted bugs caught
+accepted src/shipping.test.ts: 8 lines newly covered, 5 of 5 planted bugs caught
+
+## After: covergen baseline
+
+untested-node sources: 18/27 lines covered (66.7%) across 3 files
+
+   score  uncov    pct  branch  churn  imports  file
+    1.86      6   25.0    0.58      0        2  src/rates.ts
+    1.24      3   72.7    0.67      0        0  src/ledger.ts
+    0.00      0  100.0    0.00      0        0  src/shipping.ts
+
+src/shipping.ts: 8 of 8 lines covered, uncovered: none
+src/ledger.ts: 8 of 11 lines covered, uncovered: 4, 5, 7
+
+untested file demo: every expected outcome was produced
+```
+
+or exits `1` naming what was missing. Node can count the opening
+line of `applyRate` in `src/rates.ts` as run or not from one run to the next, so
+that row and the total vary and are not checked. `src/untested-demo.test.ts` runs the same thing under
+`npm test`.

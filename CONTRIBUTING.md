@@ -24,7 +24,7 @@ No model is ever called in CI, and no test in this repository calls one.
 
 ## Adding a runner
 
-The full checklist is in the README under "Adding a runner". In short: add the
+The full checklist is in [docs/adding-a-runner.md](docs/adding-a-runner.md). In short: add the
 name to `RunnerName` in `src/types.ts` and `runnerNames` in `src/config.ts`,
 implement the `Runner` interface in `src/runners/<name>.ts`, register it in
 `src/runners/index.ts`, add `src/runners/<name>.test.ts` using the injectable
