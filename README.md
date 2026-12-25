@@ -85,6 +85,7 @@ covergen preflight --repo <name> [--deep]
 covergen baseline  --repo <name> [--top <n>] [--scope <sources|all>]
 covergen audit     --repo <name> [--limit <n>] [--report <path>] [--deep] [--pr]
                    [--min-savings-ms <n>] [--fix] [--max-fixes <n>] [--resume <journal>]
+covergen audit     --repo <name> --gaps [--limit <n>] [--report <path>]
 covergen pr        --from <journal> [--pr-max-lines <n>]
 covergen explore   --repo <name> [--dry-run] [--limit <n>] [--max-pages <n>] [--show-prompt]
 covergen compare   --repo <name> --file <rel...> [--generators <list>] [--seed <n>] [--out <path>] [--fast]
@@ -158,7 +159,7 @@ To watch the whole loop with no model and no live site, run `npm run demo:explor
 | `--show-prompt` | With `--dry-run`, print the prompt blocks for the top-ranked open flow |
 
 It stops between flows at `sweep.max_tokens_per_run` and `sweep.max_minutes`.
-SIGINT or SIGTERM marks the journal aborted and keeps the specs already written.
+SIGINT, SIGTERM or SIGHUP marks the journal aborted and keeps the specs already written.
 Exit 0 with a spec written, 2 with none, 130 on a signal, 1 when the session check
 fails.
 
@@ -198,9 +199,10 @@ pushed, so a push that fails leaves a journal `pr --from` can finish.
 | Flag | Meaning |
 |---|---|
 | `--repo <name>` | Required. A repo name from covergen.yaml |
-| `--limit <n>` | Audit at most this many spec files, cheapest-value first. `0` (the default) audits every one |
-| `--report <path>` | Write the JSON report to this path. The markdown always goes to `<repo>/.covergen/audit.md` |
+| `--limit <n>` | Audit at most this many spec files, cheapest-value first. `0` (the default) audits every one. With `--gaps`: plant bugs in at most this many source files, highest-value first |
+| `--report <path>` | Write the JSON report to this path. The markdown always goes to `<repo>/.covergen/audit.md`, or `gaps.md` there with `--gaps` |
 | `--deep` | Plant bugs against every case, not only the ones the static pass flagged |
+| `--gaps` | List the planted bugs on covered lines that no test in the suite catches, instead of judging cases (see below). Reports only: refused with `--fix`, `--resume`, `--pr` or `--deep` |
 | `--pr` | The go-ahead to open a draft PR. Alone: cut the cases that catch nothing and cover nothing unique, and open a PR proposing it. With `--fix`: open the PR for the rewrites and removals the run made |
 | `--min-savings-ms <n>` | Leave a case alone unless cutting it gives back at least this many ms per run |
 | `--fix` | Rewrite the weak cases and remove the redundant ones in the checkout. Calls the generator backend. Opens no PR unless `--pr` is given too |
@@ -297,14 +299,47 @@ flags before, planted bugs caught and lines covered before and after, and passes
 for each removal the audit's and the re-check's evidence and the coverage set
 claim; and every case the run looked at and left as it was, with why.
 
-What it spends: plain `audit` and `--pr` call no model. `--fix` calls the
+`--gaps` asks the opposite question: not which tests check nothing, but which bugs
+the whole suite lets through. A file can be fully covered and still have some.
+The suite has to pass first. Then every bug that can be planted on a covered
+source line is planted, one at a time. The source's own spec runs first, and only
+a bug it misses costs a run of the whole suite. The ones the suite still passes
+with are listed, in `<repo>/.covergen/gaps.md` and, with `--report`, as JSON with
+the id and line fingerprint that plant the same bug again:
+
+```
+- src/parking.ts:5 numeric: 20 to 21, in: if (fee > 20) return 20;
+```
+
+Things to know when reading it:
+
+- Some planted bugs change nothing a test could see, so an entry is a place to
+  look, not a failure.
+- A run that fails or times out counts as caught, so a test that fails now and
+  then can hide a missed bug and make the list too short. Each entry on the list
+  did pass the whole suite.
+- After each source, what failed on its bugs is run again with nothing planted. If
+  that fails too, those bugs are not counted, the run stops, the report is marked
+  unreliable and the exit code is `1`. A test that fails only now and then
+  can still get past this check.
+- There is no cap on bugs per file, so on a large repo use `--limit`: the run
+  stops at `sweep.max_minutes` and says how many bugs it did not judge.
+- A read-only source is skipped and named in the report.
+- Do not edit the sources while it runs. If one changes under it, the run stops
+  with exit code `1`, leaves that file as it is, and names the bug that may still
+  be in it. A signal and a hard kill are covered in "Killing a run".
+
+`npm run demo:gaps` shows it on `fixtures/audit-gaps`, with the real vitest and no
+model.
+
+What it spends: plain `audit`, `--gaps` and `--pr` call no model. `--fix` calls the
 generator backend once per rewrite plus up to `gate.max_repair_rounds` repairs,
 at most `--max-fixes` rewrites per run, under the run-wide ceilings
 `sweep.max_tokens_per_run` and `sweep.max_minutes`, checked between cases. A
 ceiling stops it cleanly, with the rewrites so far on disk and the removals
 skipped. The journal at `<state dir>/runs/<id>.json` is rewritten after every
 decision and names the JSON report the run decided from (written next to it as
-`<id>.audit.json`). On SIGINT or SIGTERM the spec and sources in flight are put
+`<id>.audit.json`). On SIGINT, SIGTERM or SIGHUP the spec and sources in flight are put
 back, the rewrites already written stay, and the command prints the
 `--resume` line; a resume refuses a journal whose specs changed since the run
 wrote them, or whose sources changed since the fix run started: when the fix
@@ -455,7 +490,9 @@ that row and the total vary and are not checked. `src/untested-demo.test.ts` run
 Exit codes: `0` at least one test was accepted, `2` nothing was accepted (a
 normal outcome, not an error), `1` something broke, `130` a signal stopped the run
 (see "Killing a run"). `preflight` exits `0` on OK and `1` on FAIL. `audit` exits
-`0` when it flagged at least one case and `2` when it flagged none. `run` and
+`0` when it flagged at least one case and `2` when it flagged none; with `--gaps`,
+`0` when it listed at least one bug, `2` when it listed none, and `1` when the
+suite started failing by itself or a source was edited during the run. `run` and
 `sweep` print a PR body to stdout and also write it to
 `<repo>/.covergen/last-run.md`.
 
@@ -1201,33 +1238,47 @@ else excludes nothing, which is the behavior from before this existed.
 
 ### Killing a run
 
-A long sweep often outlives the patience of whatever launched it. SIGINT and
-SIGTERM are handled rather than fatal:
+SIGINT, SIGTERM and SIGHUP (a closed terminal) are handled while `run` or `sweep` is
+writing and gating tests. After one signal there:
 
-- every test already accepted stays in its spec file, because each one is written
-  as it is accepted rather than in a batch at the end, and cleanup never takes an
-  accepted test back;
-- the candidate at the gate when the signal landed is rolled back, along with any
-  mutant the spot-check had written into a source file;
-- the run stops starting new work, writes `last-run.md`, the JSON report and its
-  journal, and exits `130`. With `--pr` it still opens the draft PR for what it
-  accepted; `sweep --all` stops rather than starting the next repo.
+- the source is put back byte for byte;
+- the test at the gate is dropped, whatever the gate says about it afterwards, so no
+  test is kept that the gate had not passed;
+- tests accepted before the signal stay in their spec files, and
+  `.covergen/runs/<id>.json` names them. They were proven one at a time but never
+  together, so review them before committing.
 
-That leaves a dirty checkout of tests that each passed the gate, and
-`.covergen/runs/<id>.json` naming exactly which files those are. They were proven
-one at a time but never together, so review them before committing. A second
-signal is taken literally and kills the process at once.
+The process exits `130` once the checks in hand are done, which can take a while.
+Wait for it: a second signal kills it at once and can leave a planted bug in a source
+file or an unproven test in a spec.
 
-A crash leaves the same thing behind, for the same reason: an unexpected error
-mid-run does not un-accept the tests already written, so the journal is closed
-as `status: aborted` with the error as its reason rather than left reading
-`running`.
+Not handled yet:
 
-A signal or a crash is the only thing that leaves written tests behind. A run
-that reaches the end and finds that its accepted specs pass alone but fail
-together rolls back every spec it wrote, leaving the checkout as it found it. It
-exits non-zero, records nothing as accepted, and writes the reason into
-`last-run.md` under "Reverted" and into the journal as `status: reverted`.
+- A signal during the final combined check is ignored. The run finishes and exits as
+  usual, and `sweep --all` goes on to the next repo.
+- After a signal during a repair round, more model calls can follow before the run
+  stops. The test is still dropped.
+- A signal during the first whole-suite run ends the process at once, with no
+  journal. Nothing was written yet.
+- `audit --fix` puts the files in hand back on one signal and keeps the rewrites it
+  had accepted, but a signal while it re-checks the tests it is about to remove can
+  leave a removal the journal does not name.
+- Plain `audit`, with `--deep` or `--pr` too, and the audit that `--fix` runs first
+  do not handle signals. One can leave a planted bug in a source file.
+
+`audit --gaps` is safe on one signal and on two.
+
+A hard kill (`kill -9`, the out-of-memory killer, a power cut) cannot be caught, so any
+command that plants bugs can leave one behind. To recover from that, or from a case
+above, look at `git status` and `git diff`: a planted bug is a change to one line that
+you did not make. `git checkout -- <file>` puts a committed file back. If the file also
+holds your own uncommitted work, undo only that line.
+
+A crash also keeps the tests already accepted, and closes the journal as
+`status: aborted` with the error as its reason. A run that reaches the end and finds
+that its accepted specs pass alone but fail together rolls back every spec it wrote,
+exits non-zero, records nothing as accepted, and writes the reason into `last-run.md`
+under "Reverted" and into the journal as `status: reverted`.
 
 ### Opening the PR a killed run never opened
 

@@ -91,7 +91,7 @@ export interface PipelineArgs {
    */
   limits?: RunLimits;
   /**
-   * Signal watch. Defaults to one listening on SIGINT and SIGTERM; injected in
+   * Signal watch. Defaults to one listening on SIGINT, SIGTERM and SIGHUP; injected in
    * tests, which must never install a real handler.
    */
   abort?: AbortWatch;
@@ -255,7 +255,7 @@ async function writeCreatedSpec(cwd: string, specPath: string, code: string): Pr
 /** Restore touched specs to their pre-run contents. Best effort: a non-empty created dir is left alone. */
 async function restoreSpecs(
   cwd: string,
-  originals: Map<string, string | undefined>,
+  originals: Map<string, Buffer | undefined>,
   touched: Iterable<string>,
   dirs: string[],
   log: Logger,
@@ -266,18 +266,18 @@ async function restoreSpecs(
     if (original === undefined) {
       await rm(abs, { force: true }).catch(() => {});
     } else {
-      await writeFile(abs, original, "utf8");
+      await writeFile(abs, original);
     }
     log.info({ spec }, "restored spec file after run rollback");
   }
   for (const dir of [...new Set(dirs)].reverse()) await rmdir(dir).catch(() => {});
 }
 
-async function snapshotSpecs(cwd: string, specs: Iterable<string>): Promise<Map<string, string | undefined>> {
-  const originals = new Map<string, string | undefined>();
+async function snapshotSpecs(cwd: string, specs: Iterable<string>): Promise<Map<string, Buffer | undefined>> {
+  const originals = new Map<string, Buffer | undefined>();
   for (const spec of new Set(specs)) {
     const abs = resolve(cwd, spec);
-    originals.set(spec, existsSync(abs) ? await readFile(abs, "utf8") : undefined);
+    originals.set(spec, existsSync(abs) ? await readFile(abs) : undefined);
   }
   return originals;
 }
@@ -855,17 +855,18 @@ export async function runPipeline(args: PipelineArgs): Promise<RunSummary> {
 
         // Everything the gate is about to change, so a signal can put it back
         // synchronously: the spec it splices into and the source it mutates for
-        // the spot-check. Cleared once the candidate is decided and persisted.
+        // the spot-check.
         const absSpec = resolve(repo.cwd, candidate.specPath);
         watch.guard([
-          { path: absSpec, original: existsSync(absSpec) ? await readFile(absSpec, "utf8") : undefined },
-          { path: resolve(repo.cwd, target), original: source },
+          { path: absSpec, original: existsSync(absSpec) ? await readFile(absSpec) : undefined },
+          { path: resolve(repo.cwd, target), original: await readFile(resolve(repo.cwd, target)) },
         ]);
 
         let result = await gate(candidate);
         let finalCandidate = candidate;
 
-        if (result.status !== "accepted" && result.status !== "rule_violation" && config.gate.max_repair_rounds > 0) {
+        // After a signal the candidate is dropped below, so a repair would be paid for and thrown away.
+        if (!watch.aborted() && result.status !== "accepted" && result.status !== "rule_violation" && config.gate.max_repair_rounds > 0) {
           const repaired = await repairLoop({
             candidate,
             gateResult: result,
@@ -875,6 +876,18 @@ export async function runPipeline(args: PipelineArgs): Promise<RunSummary> {
           });
           finalCandidate = repaired.candidate;
           result = repaired.result;
+        }
+
+        // The gate restored what it touched. A signal from here on must not take
+        // back the test that is about to be written.
+        watch.guard([]);
+        // The signal took the spec away while the gate was still running, and a
+        // run without its spec fails, which reads as a planted bug caught. No
+        // verdict from here can be trusted, so the candidate is neither kept nor
+        // recorded as rejected.
+        if (watch.aborted()) {
+          log.info({ spec: finalCandidate.specPath, hash: finalCandidate.hash.slice(0, 12), signal: watch.signal() }, "signal during the gate, candidate dropped");
+          break;
         }
 
         finalCandidate.status = result.status;
@@ -943,7 +956,6 @@ export async function runPipeline(args: PipelineArgs): Promise<RunSummary> {
           });
         }
 
-        watch.guard([]);
         await noteJournal();
 
         log.info(

@@ -6,7 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { rollback, type AbortWatch, type Guarded } from "./abort.js";
 import { specFileHash } from "./journal.js";
 import type { RuleViolation } from "./rules.js";
-import type { Candidate, CoverageDelta, GateResult, RepoConfig, RunResult, Segment } from "./types.js";
+import type { Candidate, CoverageDelta, GateResult, RepoConfig, RunResult, RunSummary, Segment } from "./types.js";
 import type { Config } from "./config.js";
 
 const h = vi.hoisted(() => {
@@ -603,9 +603,10 @@ describe("runPipeline", () => {
 
   it("rolls back every spec it wrote when their combined verification fails", async () => {
     const repo = await fixtureRepo();
-    const original = "RSpec.describe Foo do\nend\n";
+    // Not UTF-8, so this fails when the restore goes through text.
+    const original = Buffer.from("# caf\xe9\nRSpec.describe Foo do\nend\n", "latin1");
     await mkdir(join(repo.cwd, "spec/services"), { recursive: true });
-    await writeFile(join(repo.cwd, SPEC), original, "utf8");
+    await writeFile(join(repo.cwd, SPEC), original);
     h.findNearestSpec.mockResolvedValue(SPEC);
     h.generate.mockResolvedValue(candidate({ wholeFile: false }));
     h.applyAccepted.mockImplementation(async (...args: unknown[]) => {
@@ -632,7 +633,7 @@ describe("runPipeline", () => {
     // Accepted tests are written as they are accepted, but tests that pass alone
     // and fail together are not output worth keeping: the checkout goes back to
     // what it was, and nothing is recorded as accepted.
-    expect(await readFile(join(repo.cwd, SPEC), "utf8")).toBe(original);
+    expect(await readFile(join(repo.cwd, SPEC))).toEqual(original);
     expect(h.saveState).not.toHaveBeenCalled();
 
     // The report and the journal still say what happened and why.
@@ -808,10 +809,10 @@ describe("runPipeline", () => {
     const summary = await run(repo, { targets: [TARGET, TARGET2, TARGET3], abort: watch });
 
     expect(summary.aborted).toBe("SIGTERM");
-    expect(summary.accepted).toHaveLength(2);
-    // Both accepted specs are still there, and the third target was never started.
+    expect(summary.accepted).toHaveLength(1);
+    // The first is still there, the one at the gate is not, and the third target was never started.
     expect(await readFile(join(repo.cwd, SPEC), "utf8")).toContain("# 1");
-    expect(await readFile(join(repo.cwd, SPEC2), "utf8")).toContain("# 2");
+    expect(existsSync(join(repo.cwd, SPEC2))).toBe(false);
     expect(h.generate).toHaveBeenCalledTimes(2);
     // No combined verification: every runner call was a coverage baseline.
     expect(h.runnerRun.mock.calls.filter((c) => !(c[1] as { coverage: boolean }).coverage)).toHaveLength(0);
@@ -821,12 +822,103 @@ describe("runPipeline", () => {
       accepted: { spec: string; hash: string }[];
     };
     expect(journal.status).toBe("aborted");
-    expect(journal.accepted.map((e) => e.spec)).toEqual([SPEC, SPEC2]);
-    expect(journal.accepted.map((e) => e.hash)).toEqual(["h1", "h2"]);
+    expect(journal.accepted.map((e) => e.spec)).toEqual([SPEC]);
+    expect(journal.accepted.map((e) => e.hash)).toEqual(["h1"]);
     // The gate's in-flight files are guarded before it runs: the spec it splices
     // into and the source the mutation spot-check rewrites.
     expect(watch.guards[0]?.map((g) => g.path)).toEqual([join(repo.cwd, SPEC), join(repo.cwd, TARGET)]);
-    expect(watch.guards[0]?.[1]?.original).toBe(SOURCE_TEXT);
+    expect(watch.guards[0]?.[1]?.original).toEqual(Buffer.from(SOURCE_TEXT));
+  });
+
+  describe("a signal while a candidate is at the gate", () => {
+    const EXISTING = "RSpec.describe Foo do\nend\n";
+    const weak: GateResult = { status: "weak_assertions", runs: [], error: "0 of 5 planted bugs caught" };
+
+    async function killed(existing: boolean, over: Record<string, unknown> = {}) {
+      const repo = await fixtureRepo();
+      if (existing) {
+        await mkdir(join(repo.cwd, "spec/services"), { recursive: true });
+        await writeFile(join(repo.cwd, SPEC), EXISTING, "utf8");
+        h.findNearestSpec.mockResolvedValue(SPEC);
+      }
+      h.generate.mockResolvedValue(candidate({ wholeFile: !existing, code: existing ? "block" : WHOLE_FILE_CODE }));
+      const watch = fakeWatch();
+      return { repo, watch, go: () => run(repo, { abort: watch, ...over }) };
+    }
+
+    async function expectDropped(repo: RepoConfig, summary: RunSummary, existing: boolean): Promise<void> {
+      expect(summary).toMatchObject({ aborted: "SIGINT", accepted: [], candidates: [] });
+      const journal = JSON.parse(await readFile(String(summary.journal), "utf8")) as { status: string; accepted: unknown[] };
+      expect(journal).toMatchObject({ status: "aborted", accepted: [] });
+      // Not remembered as rejected either, so the next run may try it again.
+      expect(h.recordRun.mock.calls.at(-1)?.[2]).toMatchObject({ frozen: [] });
+      expect(h.applyAccepted).not.toHaveBeenCalled();
+      expect(await readFile(join(repo.cwd, SPEC), "utf8").catch(() => undefined)).toBe(existing ? EXISTING : undefined);
+    }
+
+    it.each([
+      ["a new spec file", false],
+      ["a block added to a spec", true],
+    ])("drops %s the gate then accepted", async (_what, existing) => {
+      const { repo, watch, go } = await killed(existing);
+      h.evaluate.mockImplementation(async () => {
+        watch.trip("SIGINT");
+        return accepted;
+      });
+      await expectDropped(repo, await go(), existing);
+    });
+
+    it("drops one the gate then rejected, and pays for no repair", async () => {
+      const { repo, watch, go } = await killed(true);
+      h.evaluate.mockImplementation(async () => {
+        watch.trip("SIGINT");
+        return { ...weak, status: "test_failed" };
+      });
+      await expectDropped(repo, await go(), true);
+      expect(h.repairLoop).not.toHaveBeenCalled();
+    });
+
+    it("drops one a repair round then got accepted", async () => {
+      const { repo, watch, go } = await killed(true);
+      h.evaluate.mockResolvedValue(weak);
+      h.repairLoop.mockImplementation(async ({ candidate: c }: { candidate: Candidate }) => {
+        watch.trip("SIGINT");
+        return { candidate: { ...c, status: "accepted" }, result: accepted };
+      });
+      await expectDropped(repo, await go(), true);
+      expect(h.repairLoop).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("keeps an accepted spec when the signal lands while the segments after it are written again", async () => {
+    const repo = await fixtureRepo();
+    const watch = fakeWatch();
+    h.buildSegments.mockReturnValue([segment(1), segment(10)]);
+    let n = 0;
+    h.generate.mockImplementation(async (...args: unknown[]) => {
+      n += 1;
+      if (n === 3) watch.trip("SIGINT");
+      return candidate({ id: `c${n}`, hash: `h${n}`, wholeFile: Boolean(args[3]), code: WHOLE_FILE_CODE });
+    });
+    h.evaluate.mockResolvedValue(accepted);
+    const summary = await run(repo, { abort: watch });
+    expect(n).toBe(3);
+    // The rewritten segment is never gated.
+    expect(h.evaluate).toHaveBeenCalledTimes(1);
+    expect(summary.accepted).toHaveLength(1);
+    expect(await readFile(join(repo.cwd, SPEC), "utf8")).toBe(`${WHOLE_FILE_CODE}\n`);
+  });
+
+  it("guards the exact bytes of an existing spec that is not UTF-8", async () => {
+    const repo = await fixtureRepo();
+    const bytes = Buffer.from("# caf\xe9\nRSpec.describe Foo do\nend\n", "latin1");
+    await mkdir(join(repo.cwd, "spec/services"), { recursive: true });
+    await writeFile(join(repo.cwd, SPEC), bytes);
+    h.findNearestSpec.mockResolvedValue(SPEC);
+    h.generate.mockResolvedValue(candidate({ wholeFile: false }));
+    const watch = fakeWatch();
+    await run(repo, { dryRun: true, abort: watch });
+    expect(watch.guards[0]?.[0]).toEqual({ path: join(repo.cwd, SPEC), original: bytes });
   });
 
   it("journals an unexpected crash as aborted, with the error as the reason", async () => {

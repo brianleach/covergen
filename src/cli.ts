@@ -24,6 +24,7 @@ import { openBrowserReader } from "./explore-browser.js";
 import { crawlTarget, runExplore, SessionCheckFailed, verdictLine, type ExploreSummary } from "./explore-run.js";
 import { showFlowPrompt } from "./explore-prompt.js";
 import { indexSpecs, loadSpecs } from "./explore-specs.js";
+import { gapsMarkdown, runGaps, writeGaps } from "./gaps.js";
 import { matchesSources } from "./git.js";
 import { readJournal } from "./journal.js";
 import type { openDraftPrs } from "./pr.js";
@@ -174,10 +175,12 @@ export interface AuditOpts {
   fix?: boolean;
   maxFixes?: string;
   resume?: string;
+  gaps?: boolean;
 }
 
 /**
- * `covergen audit`. Plain reports only and --pr opens a removal PR; --fix (or
+ * `covergen audit`. Plain reports only, as does --gaps, which judges the suite
+ * instead of its cases. --pr opens a removal PR; --fix (or
  * --resume) is the only mode that calls a model, and with --pr it opens the PR
  * from its journal exactly as `covergen pr --from` would.
  */
@@ -190,6 +193,7 @@ export async function auditCommand(args: {
   audit?: typeof runAudit;
   removal?: typeof runRemoval;
   fix?: typeof runAuditFix;
+  gaps?: typeof runGaps;
   /** Injected in tests so --fix --pr opens no real PR. */
   openPr?: typeof openDraftPrs;
   out?: (text: string) => void;
@@ -200,6 +204,23 @@ export async function auditCommand(args: {
   const err = args.err ?? ((text: string) => process.stderr.write(text));
   const fixing = opts.fix === true || opts.resume !== undefined;
   const maxFixes = parseCeiling(opts.maxFixes, "--max-fixes", DEFAULT_MAX_FIXES);
+
+  if (opts.gaps) {
+    if (fixing || opts.pr || opts.deep) throw new Error("--gaps only reports: it cannot be combined with --fix, --resume, --pr or --deep.");
+    const found = await (args.gaps ?? runGaps)({
+      config,
+      repo,
+      log,
+      limit: parseCeiling(opts.limit, "--limit", 0),
+      limits: createLimits({ maxMinutes: config.sweep.max_minutes }),
+    });
+    const path = await writeGaps(config, repo, found, opts.report);
+    out(gapsMarkdown(found));
+    out(`\nWritten to ${path}\n`);
+    if (found.unreliable || found.edited) return EXIT_ERROR;
+    if (found.aborted) return EXIT_ABORTED;
+    return found.gaps.length > 0 ? EXIT_OK : EXIT_NONE_ACCEPTED;
+  }
 
   let report: AuditReport | undefined;
   if (opts.resume === undefined) {
@@ -555,9 +576,10 @@ export function buildProgram(): Command {
     .command("audit")
     .description("Judge the tests this repo already has: which ones run code without checking it, and what they cost")
     .requiredOption("--repo <name>", "repo name from covergen.yaml")
-    .option("--limit <n>", "audit at most this many spec files, cheapest-value first", "0")
+    .option("--limit <n>", "audit at most this many spec files, cheapest-value first; with --gaps, this many source files, highest-value first", "0")
     .option("--report <path>", "write the JSON report to this path")
     .option("--deep", "plant bugs against every case, not only the ones the static pass flagged", false)
+    .option("--gaps", "list the planted bugs on covered lines that no test in the suite catches, instead of judging cases; calls no model", false)
     .option("--pr", "the go-ahead to open a draft PR: alone, for removing the cases that catch nothing and cover nothing unique; with --fix, for everything the run changed", false)
     .option("--min-savings-ms <n>", "leave a case alone unless cutting it gives back at least this many ms per run", "0")
     .option("--fix", "rewrite the weak cases and remove the redundant ones in the checkout; calls the generator backend. With --pr, opens the draft PR from the run's journal", false)

@@ -306,12 +306,14 @@ export async function plantBugs(repo: RepoConfig, runner: Runner, spec: string, 
   for (const [path, lines] of byFile(new Set(covered))) {
     if (out.planted >= opts.max || attempted >= opts.attempts) break;
     const abs = join(repo.cwd, path);
-    let original: string;
+    // Kept as bytes: a file that is not UTF-8 does not survive being decoded and written back.
+    let bytes: Buffer;
     try {
-      original = await readFile(abs, "utf8");
+      bytes = await readFile(abs);
     } catch {
       continue;
     }
+    const original = bytes.toString("utf8");
     const bugs = generateMutants({ path, language: repo.language, source: original, lines, max: opts.attempts - attempted });
     if (bugs.length === 0) continue;
     const originalLines = original.split("\n");
@@ -333,7 +335,7 @@ export async function plantBugs(repo: RepoConfig, runner: Runner, spec: string, 
         }
       }
     } finally {
-      await writeFile(abs, original, "utf8");
+      await writeFile(abs, bytes);
     }
   }
   return out;

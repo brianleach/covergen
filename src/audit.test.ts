@@ -193,6 +193,16 @@ describe("plantBugs", () => {
     expect(await readFile(join(repo.cwd, SOURCE), "utf8")).toBe(pristine);
   });
 
+  it("puts back the exact bytes of a source that is not UTF-8", async () => {
+    const repo = await checkout();
+    const abs = join(repo.cwd, SOURCE);
+    const bytes = Buffer.concat([await readFile(abs), Buffer.from("// caf\xe9\n", "latin1")]);
+    await writeFile(abs, bytes);
+    const bugs = await plantBugs(repo, bugRunner(() => ({})).runner, "src/rates.test.ts", undefined, ALL_LINES, { max: 1, attempts: 1 }, 1000);
+    expect(bugs.planted).toBe(1);
+    expect((await readFile(abs)).equals(bytes)).toBe(true);
+  });
+
   it("refills a slot a bug that did not compile wasted, the way the gate does", async () => {
     const repo = await checkout();
     // The first three bugs fail to parse. Before the refill, a max of 2 stopped

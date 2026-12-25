@@ -42,6 +42,25 @@ describe("rollback", () => {
     expect(existsSync(created)).toBe(false);
   });
 
+  it("puts back the exact bytes of a file that is not UTF-8", async () => {
+    const path = join(await scratch(), "foo.rb");
+    const original = Buffer.from("# caf\xe9\n", "latin1");
+    await writeFile(path, "mutant\n", "utf8");
+    rollback([{ path, original }]);
+    expect((await readFile(path)).equals(original)).toBe(true);
+  });
+
+  it("leaves a file alone when it no longer holds what the run planted", async () => {
+    const path = join(await scratch(), "foo.rb");
+    const file = { path, original: Buffer.from("before\n"), planted: Buffer.from("bug\n") };
+    await writeFile(path, "someone's edit\n", "utf8");
+    rollback([file]);
+    expect(await readFile(path, "utf8")).toBe("someone's edit\n");
+    await writeFile(path, "bug\n", "utf8");
+    rollback([file]);
+    expect(await readFile(path, "utf8")).toBe("before\n");
+  });
+
   it("does not throw on a file that is already gone", () => {
     expect(() => rollback([{ path: join(tmpdir(), "covergen-not-here.rb"), original: undefined }])).not.toThrow();
   });
@@ -73,6 +92,12 @@ describe("watchForAbort", () => {
     expect(existsSync(spec)).toBe(false);
     watch.release();
     expect(host.installed()).toBe(0);
+  });
+
+  it("listens for an interrupt, a termination and a closed terminal", () => {
+    const heard: NodeJS.Signals[] = [];
+    watchForAbort({ on: (signal) => heard.push(signal), off: () => undefined });
+    expect(heard).toEqual(["SIGINT", "SIGTERM", "SIGHUP"]);
   });
 
   it("rolls nothing back when nothing is in flight", async () => {

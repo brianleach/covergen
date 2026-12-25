@@ -265,12 +265,12 @@ that run paid for survived.
 
 **Decision.** Each accepted test is written into its spec file as soon as it is accepted. A run
 journal at `.covergen/runs/<id>.json` is rewritten after every gate decision with the accepted
-spec paths, their hashes and the tokens spent. SIGINT and SIGTERM are handled: the in-flight
+spec paths, their hashes and the tokens spent. SIGINT, SIGTERM and SIGHUP are handled: the in-flight
 candidate and any mutant still in a source file are rolled back synchronously, the run stops
 starting new work, writes its report, and exits 130.
 
-A signal is the only thing that leaves written tests behind. When a run reaches the end and the
-combined verification fails, every spec it wrote is rolled back, nothing is recorded as accepted,
+Only a signal or a crash leaves behind tests that were never proven together. When a run reaches the
+end and the combined verification fails, every spec it wrote is rolled back, nothing is recorded as accepted,
 and the reason goes into `last-run.md` under "Reverted" and into the journal as
 `status: reverted`. Tests that pass alone and fail together are not output worth keeping, and a
 dirty checkout no one asked for would stop the next unattended sweep on that repo (owner decision,
@@ -468,6 +468,11 @@ whoever reads the diff: the tool proposes, a human deletes. The lost-line check 
 report, and before the cut each case is re-run alone against every bug that can be planted on the
 lines it covers (up to three times the audit's sample), so a case that catches one of them is kept
 rather than cut on the audit's bounded sample.
+
+Update 2026-12-25: `audit --gaps` turns the question round and lists the planted bugs on covered lines
+that the whole suite passes with. It is an overnight job on a large repo, as said above, so it is asked
+for by name, stops at the same ceiling, and reports how many bugs it left unjudged. Some planted bugs
+change nothing a test could see, so the list is a report and never a failure.
 
 ## 24. The audit fixes what it finds, behind the same gate
 

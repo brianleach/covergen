@@ -135,6 +135,14 @@ repos:
     runner: vitest
     sources: ["src/**/*.ts"]
     sweep: false
+  # The gaps demo's suite, driven by scripts/gaps-demo.ts against a temp copy:
+  # every line covered, and one planted bug no test catches.
+  - name: audit-gaps
+    root: ..
+    cwd: fixtures/audit-gaps
+    runner: vitest
+    sources: ["src/**/*.ts"]
+    sweep: false
   # Explore mode's demo target, driven by scripts/explore-demo.ts against a
   # temp copy. Only the explore: block is read; runner and sources satisfy the
   # schema, and sweep: false keeps it out of `sweep --all`.

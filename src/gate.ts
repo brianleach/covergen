@@ -214,7 +214,9 @@ export async function evaluate(args: EvaluateArgs): Promise<GateResult> {
     };
   }
 
-  const original = existed ? await readFile(absSpec, "utf8") : undefined;
+  // Kept as bytes: a file that is not UTF-8 does not survive being decoded and written back.
+  const originalBytes = existed ? await readFile(absSpec) : undefined;
+  const original = originalBytes?.toString("utf8");
   const runs: RunResult[] = [];
 
   try {
@@ -306,9 +308,9 @@ export async function evaluate(args: EvaluateArgs): Promise<GateResult> {
     if (!mutation?.enabled) return { status: "accepted", runs, delta };
 
     const absSource = join(repo.cwd, sourceRel);
-    let originalSource: string;
+    let originalSource: Buffer;
     try {
-      originalSource = await readFile(absSource, "utf8");
+      originalSource = await readFile(absSource);
     } catch {
       // No readable source means nothing to mutate. Do not fail an otherwise
       // good candidate over it.
@@ -322,7 +324,7 @@ export async function evaluate(args: EvaluateArgs): Promise<GateResult> {
     const mutants = generateMutants({
       path: sourceRel,
       language: repo.language,
-      source: originalSource,
+      source: originalSource.toString("utf8"),
       lines: delta.newlyCovered,
       max: mutation.maxMutants * MUTANT_ATTEMPT_FACTOR,
     });
@@ -353,7 +355,7 @@ export async function evaluate(args: EvaluateArgs): Promise<GateResult> {
     } finally {
       // Restore the source before the outer finally restores the spec, so the
       // tree is never left with a mutant in it.
-      await writeFile(absSource, originalSource, "utf8");
+      await writeFile(absSource, originalSource);
     }
 
     const summary: MutationSummary = { tried, killed, survivors };
@@ -381,10 +383,10 @@ export async function evaluate(args: EvaluateArgs): Promise<GateResult> {
     }
     return { status: "accepted", runs, delta, mutation: summary };
   } finally {
-    if (original === undefined) {
+    if (originalBytes === undefined) {
       await unlink(absSpec).catch(() => {});
     } else {
-      await writeFile(absSpec, original, "utf8");
+      await writeFile(absSpec, originalBytes);
     }
   }
 }

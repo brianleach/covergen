@@ -257,6 +257,17 @@ describe("runRemoval", () => {
     expect(await readFile(join(repo.cwd, SPEC), "utf8")).toBe(before);
   });
 
+  it("puts back the exact bytes of a spec that is not UTF-8", async () => {
+    const repo = await checkout();
+    const abs = join(repo.cwd, SPEC);
+    const before = Buffer.concat([await readFile(abs), Buffer.from("// caf\xe9\n", "latin1")]);
+    await writeFile(abs, before);
+    const { runner } = scripted(repo.cwd, { suite: [ALL, []] });
+    const outcome = await runRemoval({ config, repo, log, report: report(), minSavingsMs: 0, runner, exec: noExec, openPr: refuse });
+    expect(outcome.status).toBe("reverted");
+    expect((await readFile(abs)).equals(before)).toBe(true);
+  });
+
   it("cuts nothing when the suite already fails before the cut", async () => {
     const repo = await checkout();
     const before = await readFile(join(repo.cwd, SPEC), "utf8");

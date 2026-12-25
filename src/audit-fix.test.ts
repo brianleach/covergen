@@ -375,6 +375,15 @@ describe("runAuditFix", () => {
     expect(r.spec).toBe(await fixtureSpec());
   });
 
+  it("on a signal puts back the exact bytes of a source that is not UTF-8", async () => {
+    const repo = await checkout();
+    const abs = join(repo.cwd, SOURCE);
+    const bytes = Buffer.concat([await readFile(abs), Buffer.from("// caf\xe9\n", "latin1")]);
+    await writeFile(abs, bytes);
+    expect((await fix({ repo, abortOnCall: 1 })).summary.aborted).toBe("SIGINT");
+    expect((await readFile(abs)).equals(bytes)).toBe(true);
+  });
+
   it("on a signal keeps the first rewrite, restores the guarded files, and a resume reaches the uninterrupted end state", async () => {
     const whole = await fix();
     const wholeJournal = await journalOf(whole.summary);
