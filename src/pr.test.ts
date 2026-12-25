@@ -741,7 +741,7 @@ describe("a PR that does not open", () => {
     async function meanwhile(edits: (work: string) => Promise<void>, end: "opened" | "one signal" | "push failed") {
       const c = await checkout();
       const [started, go] = [join(c.tmp, "started"), join(c.tmp, "go")];
-      await hook(c.work, "pre-push", `touch ${started}; while [ ! -f ${go} ]; do sleep 0.05; done; exit ${end === "push failed" ? 1 : 0}`);
+      await hook(c.work, "pre-push", `touch ${started}; while [ -d ${c.tmp} ] && [ ! -f ${go} ]; do sleep 0.05; done; exit ${end === "push failed" ? 1 : 0}`);
       const lines = printed();
       const { abort, stop } = person();
       const opening = open(c.work, { abort }).catch((e: unknown) => e as Error);
@@ -822,7 +822,7 @@ describe("a PR that does not open", () => {
         const { tmp, work } = await checkout();
         const started = join(tmp, "started");
         const go = join(tmp, "go");
-        await hook(work, "post-checkout", `touch ${started}; while [ ! -f ${go} ]; do sleep 0.05; done`);
+        await hook(work, "post-checkout", `touch ${started}; while [ -d ${tmp} ] && [ ! -f ${go} ]; do sleep 0.05; done`);
         const { abort, stop } = person();
         const opening = open(work, { abort, exec: during(step, stop) }).catch((e: unknown) => e as Error);
         await vi.waitFor(() => expect(existsSync(started)).toBe(true), 20_000);
@@ -860,11 +860,11 @@ describe("a PR that does not open", () => {
   });
 
   describe("while a person's own commit has its editor open and holds the index", () => {
-    /** A real `git commit` of notes.txt that waits in its editor, holding .git/index.lock, until `finish`. */
+    /** A real `git commit` of notes.txt that waits in its editor, holding .git/index.lock, until `finish` or until the folder is gone. */
     async function editing(tmp: string, work: string) {
       const saved = join(tmp, "saved");
       const editor = join(tmp, "editor.sh");
-      await writeFile(editor, `#!/bin/sh\nwhile [ ! -f ${saved} ]; do sleep 0.05; done\necho mine > "$1"\n`, { mode: 0o755 });
+      await writeFile(editor, `#!/bin/sh\nwhile [ -d ${tmp} ] && [ ! -f ${saved} ]; do sleep 0.05; done\necho mine > "$1"\n`, { mode: 0o755 });
       const done = runCmd("env", [`GIT_EDITOR=${editor}`, "git", "commit", "-q", "notes.txt"], work);
       await vi.waitFor(() => expect(existsSync(join(work, ".git", "index.lock"))).toBe(true), 20_000);
       return async () => (await writeFile(saved, ""), expect(await done).toMatchObject({ exitCode: 0 }));
