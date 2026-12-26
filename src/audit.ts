@@ -26,6 +26,7 @@
 import { existsSync } from "node:fs";
 import { glob, mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import { plant, snapshot, stoppable, watched, type AbortWatch } from "./abort.js";
 import { stateDirFor, type Config } from "./config.js";
 import { MUTANT_ATTEMPT_FACTOR, mutantCompiled } from "./gate.js";
 import { listSources, matchesSources } from "./git.js";
@@ -36,7 +37,7 @@ import { generateMutants } from "./mutate.js";
 import { lineFingerprint, qualifiedMutantId } from "./replant.js";
 import { ruleViolations } from "./rules.js";
 import { getRunner } from "./runners/index.js";
-import type { CoverageMap, RepoConfig, RunnerName, Runner, TestCase } from "./types.js";
+import type { CoverageMap, RepoConfig, RunnerName, Runner, RunResult, TestCase } from "./types.js";
 import { rankByValue } from "./value.js";
 
 export type AuditVerdict = "keeps" | "weak_static" | "weak_dynamic" | "redundant";
@@ -252,6 +253,8 @@ export interface AuditArgs {
   limits?: RunLimits;
   /** Injected in tests so the audit runs with no toolchain. */
   runner?: Runner;
+  /** The command's signal watch. A signal puts the planted bug back and ends the audit with `Stopped`. */
+  abort?: AbortWatch;
 }
 
 /** One case run alone, with coverage. */
@@ -293,12 +296,12 @@ export interface PlantOptions {
    * rejects does not use a slot, and this is where refilling stops.
    */
   attempts: number;
+  abort: AbortWatch;
 }
 
 /**
  * Plant bugs on the lines this case covers and re-run the case against each one.
- * Every source file is restored in a finally, so a killed audit cannot leave a
- * planted bug in the tree.
+ * Each bug is taken out again before the next one goes in.
  */
 export async function plantBugs(repo: RepoConfig, runner: Runner, spec: string, filter: string | undefined, covered: Iterable<string>, opts: PlantOptions, timeoutMs: number): Promise<PlantedBugs> {
   const out: PlantedBugs = { planted: 0, caught: 0, plantedIds: [], caughtIds: [], plantedLines: {} };
@@ -307,44 +310,50 @@ export async function plantBugs(repo: RepoConfig, runner: Runner, spec: string, 
     if (out.planted >= opts.max || attempted >= opts.attempts) break;
     const abs = join(repo.cwd, path);
     // Kept as bytes: a file that is not UTF-8 does not survive being decoded and written back.
-    let bytes: Buffer;
+    let source: ReturnType<typeof snapshot>;
     try {
-      bytes = await readFile(abs);
+      source = snapshot(abs);
     } catch {
       continue;
     }
-    const original = bytes.toString("utf8");
+    if (source.original === undefined) continue;
+    const original = source.original.toString("utf8");
     const bugs = generateMutants({ path, language: repo.language, source: original, lines, max: opts.attempts - attempted });
     if (bugs.length === 0) continue;
     const originalLines = original.split("\n");
-    try {
-      for (const bug of bugs) {
-        if (out.planted >= opts.max || attempted >= opts.attempts) break;
-        attempted += 1;
-        await writeFile(abs, bug.source, "utf8");
-        const run = await runner.run(repo, { files: [spec], coverage: false, timeoutMs, caseFilter: filter });
-        // A bug the parser rejected says nothing about the test, exactly as in the gate.
-        if (!mutantCompiled(run)) continue;
-        const id = qualifiedMutantId(path, bug.id);
-        out.planted += 1;
-        out.plantedIds.push(id);
-        out.plantedLines[id] = lineFingerprint(originalLines[bug.line - 1] ?? "");
-        if (!run.ok) {
-          out.caught += 1;
-          out.caughtIds.push(id);
-        }
+    for (const bug of bugs) {
+      if (out.planted >= opts.max || attempted >= opts.attempts) break;
+      attempted += 1;
+      const planted = plant(opts.abort, source, bug.source);
+      let run: RunResult;
+      try {
+        run = await runner.run(repo, { files: [spec], coverage: false, timeoutMs, caseFilter: filter });
+      } finally {
+        planted.undo();
       }
-    } finally {
-      await writeFile(abs, bytes);
+      // A bug the parser rejected says nothing about the test, exactly as in the gate.
+      if (!mutantCompiled(run)) continue;
+      const id = qualifiedMutantId(path, bug.id);
+      out.planted += 1;
+      out.plantedIds.push(id);
+      out.plantedLines[id] = lineFingerprint(originalLines[bug.line - 1] ?? "");
+      if (!run.ok) {
+        out.caught += 1;
+        out.caughtIds.push(id);
+      }
     }
   }
   return out;
 }
 
 export async function runAudit(args: AuditArgs): Promise<AuditReport> {
+  return watched(args.abort, (watch) => auditRepo(args, watch));
+}
+
+async function auditRepo(args: AuditArgs, watch: AbortWatch): Promise<AuditReport> {
   const { config, repo, log, deep } = args;
   const started = Date.now();
-  const runner = args.runner ?? getRunner(repo.runner);
+  const runner = stoppable(args.runner ?? getRunner(repo.runner), watch);
   await runner.preflight(repo);
 
   // One whole-suite run: what every other test already reaches, which is the
@@ -408,7 +417,7 @@ export async function runAudit(args: AuditArgs): Promise<AuditReport> {
       // file whose edits mostly fail to compile still fills its slots.
       const max = config.mutation.max_mutants;
       const bugs = judge
-        ? await plantBugs(repo, runner, spec, named ? one.name : undefined, covered, { max, attempts: max * MUTANT_ATTEMPT_FACTOR }, config.mutation.timeout_ms)
+        ? await plantBugs(repo, runner, spec, named ? one.name : undefined, covered, { max, attempts: max * MUTANT_ATTEMPT_FACTOR, abort: watch }, config.mutation.timeout_ms)
         : undefined;
       const caught = bugs?.caught ?? 0;
       const planted = bugs?.planted ?? 0;

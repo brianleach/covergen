@@ -460,7 +460,7 @@ export interface RunSummary {
   /** Set when a run-wide ceiling stopped the run before every target was tried. */
   limitHit?: "tokens" | "minutes";
   /** The signal that stopped the run, when one did. The accepted specs are still on disk. */
-  aborted?: string;
+  aborted?: NodeJS.Signals;
   /** This run's journal path. Absent on a dry run, which leaves nothing on disk to journal. */
   journal?: string;
   /** What those tokens cost, per model, when a price is known for the model. Never set on a subscription run. */

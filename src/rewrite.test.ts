@@ -12,6 +12,7 @@ import { cp, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { watchForAbort } from "./abort.js";
 import type { AuditedCase } from "./audit.js";
 import { loadConfig, type Config } from "./config.js";
 import { rewriteRepairMessage } from "./repair.js";
@@ -176,6 +177,7 @@ async function run(replies: string[], opts: { maxRounds?: number; target?: Audit
     target: opts.target ?? weakCase,
     generator,
     repairer: generator,
+    abort: watchForAbort({ on: () => undefined, off: () => undefined }),
   });
   const unchanged =
     (await readFile(join(repo.cwd, SPEC))).equals(specBefore) && (await readFile(join(repo.cwd, SOURCE))).equals(sourceBefore);

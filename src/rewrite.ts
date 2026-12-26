@@ -11,6 +11,7 @@
 
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import type { AbortWatch } from "./abort.js";
 import type { AuditedCase } from "./audit.js";
 import type { Config } from "./config.js";
 import type { Generator } from "./generate.js";
@@ -32,6 +33,8 @@ export interface RewriteCaseArgs {
   target: AuditedCase;
   generator: Pick<Generator, "continueChat"> & { usage?: () => unknown };
   repairer: Pick<Generator, "continueChat"> & { usage?: () => unknown };
+  /** Handed to the gate. A signal ends the case with `Stopped` or an unaccepted result. */
+  abort: AbortWatch;
   /** Injected in tests. Runs repo.validate commands. */
   exec?: typeof runCommand;
 }
@@ -49,7 +52,7 @@ async function bugsFor(repo: RepoConfig, ids: readonly string[], lines: AuditedC
   return mutants.map((m) => ({ id: m.id, line: m.mutant.line, description: m.mutant.description }));
 }
 
-function tokensOf(generator: RewriteCaseArgs["generator"], repairer: RewriteCaseArgs["repairer"]): RunSummary["tokens"] {
+export function tokensOf(generator: RewriteCaseArgs["generator"], repairer: RewriteCaseArgs["repairer"]): RunSummary["tokens"] {
   const a = readUsage(generator);
   if (repairer === generator) return a;
   const b = readUsage(repairer);
@@ -127,6 +130,7 @@ export async function rewriteCase(args: RewriteCaseArgs): Promise<RewriteCaseOut
         minKilledRatio: config.mutation.min_killed_ratio,
         timeoutMs: config.mutation.timeout_ms,
       },
+      abort: args.abort,
       exec: args.exec,
     });
 

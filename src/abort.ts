@@ -1,8 +1,8 @@
 /**
  * Cooperative abort, so a killed run loses only the work that was in flight.
  *
- * SIGINT, SIGTERM and SIGHUP terminate the process by default: no finally block runs, so
- * the spec the gate had spliced in stays spliced, a mutant stays in the source
+ * SIGINT, SIGTERM, SIGHUP and SIGQUIT terminate the process by default: no finally
+ * block runs, so the spec the gate had spliced in stays spliced, a mutant stays in the source
  * file, and the run never writes its report. A sweep spends tens of minutes and
  * hundreds of thousands of tokens before that happens, and everything it has
  * already accepted is on disk and worth keeping. Installing a handler turns the
@@ -10,17 +10,31 @@
  * guarded files back synchronously, which is the only kind of write that can be
  * trusted inside a signal handler.
  *
+ * Every temporary change to the checkout goes through `plant`: the check for a
+ * signal, the guard and the write are one synchronous step, so a file is either
+ * guarded or untouched, and nothing is planted once a signal has arrived.
+ * `stoppable` and `stoppableGenerators` end the run at the next test run or model
+ * call by throwing `Stopped`, which unwinds through every put-back on the way.
+ *
  * A second signal is taken literally: the handlers come off and the signal is
- * re-raised, so the default action applies. Tests drive this with a fake source
- * and must never send that second signal through the real process.
+ * re-raised, so the default action applies. The one exception is `hold`, for the
+ * git steps that open a pull request, which must end with the checkout back.
+ * Tests drive this with a fake source and must never send that second signal
+ * through the real process.
  */
 
-import { readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { constants } from "node:os";
+import type { Generator } from "./generate.js";
+import type { Runner } from "./types.js";
 
 /** POSIX convention: killed by a signal, 128 + SIGINT. */
 export const EXIT_ABORTED = 130;
 
-const SIGNALS: NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
+/** The same convention for each signal: 130 for SIGINT, 143 for SIGTERM, 129 for SIGHUP, 131 for SIGQUIT. */
+export const signalExitCode = (signal: NodeJS.Signals): number => 128 + constants.signals[signal];
+
+const SIGNALS: NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"];
 
 /** A file the run is in the middle of changing, with the bytes to put back. */
 export interface Guarded {
@@ -31,6 +45,8 @@ export interface Guarded {
    * UTF-8 loses what it held.
    */
   original: string | Buffer | undefined;
+  /** Permission bits, for a file that has to be created again. */
+  mode?: number;
   /** What the run wrote there. When set, a file that holds anything else was edited by someone and is left alone. */
   planted?: Buffer;
 }
@@ -46,18 +62,58 @@ export interface AbortWatch {
   aborted(): boolean;
   /** The signal that arrived, for the report. */
   signal(): NodeJS.Signals | undefined;
-  /** Replace the in-flight file set. Passing [] means nothing is at risk. */
-  guard(files: Guarded[]): void;
+  /** Throw `Stopped` once a signal has arrived. */
+  check(): void;
+  /** Put files at risk until the returned function is called. On a signal the newest go back first. */
+  guard(files: Guarded[]): () => void;
+  /** Until the returned function is called, a further signal calls `again` instead of ending the process. */
+  hold(again: () => void): () => void;
   /** Remove the handlers. Always call this, or every run leaves one behind. */
   release(): void;
+}
+
+/** A signal asked the run to stop. */
+export class Stopped extends Error {
+  readonly signal: NodeJS.Signals;
+
+  constructor(signal: NodeJS.Signals) {
+    super(`stopped by ${signal}`);
+    this.name = "Stopped";
+    this.signal = signal;
+  }
+}
+
+/** True when the file holds exactly `content`, or is absent when that is undefined. */
+export function holds(path: string, content: string | Buffer | undefined): boolean {
+  if (content === undefined) return !existsSync(path);
+  try {
+    return readFileSync(path).equals(Buffer.from(content));
+  } catch {
+    return false;
+  }
+}
+
+/** A file as it is now, ready to guard. `original` is undefined when there is none. */
+export function snapshot(path: string): Guarded & { original: Buffer | undefined } {
+  if (!existsSync(path)) return { path, original: undefined };
+  return { path, original: readFileSync(path), mode: statSync(path).mode & 0o7777 };
+}
+
+/** Synchronous, so a second signal cannot end the process halfway through the write. */
+export function putBack(file: Guarded): void {
+  if (file.planted !== undefined && !holds(file.path, file.planted)) return;
+  if (file.original === undefined) {
+    rmSync(file.path, { force: true });
+    return;
+  }
+  writeFileSync(file.path, file.original);
+  if (file.mode !== undefined && (statSync(file.path).mode & 0o7777) !== file.mode) chmodSync(file.path, file.mode);
 }
 
 export function rollback(files: Guarded[]): void {
   for (const file of files) {
     try {
-      if (file.planted !== undefined && !readFileSync(file.path).equals(file.planted)) continue;
-      if (file.original === undefined) unlinkSync(file.path);
-      else writeFileSync(file.path, file.original);
+      putBack(file);
     } catch {
       // Best effort by definition: the process is on its way out and there is
       // nowhere useful to report to.
@@ -65,29 +121,133 @@ export function rollback(files: Guarded[]): void {
   }
 }
 
+export interface Planted {
+  /** Put the file back as it was. */
+  undo(): void;
+  /** Leave the change in place, no longer guarded. */
+  keep(): void;
+}
+
+/**
+ * Change a file for a while: `content` goes in, or the file goes away when that is
+ * undefined. Throws `Stopped` instead once a signal has arrived.
+ */
+export function plant(watch: AbortWatch, file: Guarded, content: string | Buffer | undefined): Planted {
+  watch.check();
+  const keep = watch.guard([file]);
+  const undo = (): void => {
+    try {
+      // After a signal the handler has already put the file back, so anything but
+      // the planted content is an edit made since.
+      if (!watch.aborted() || holds(file.path, content)) putBack(file);
+    } finally {
+      keep();
+    }
+  };
+  try {
+    if (content === undefined) rmSync(file.path);
+    else writeFileSync(file.path, content);
+  } catch (err) {
+    undo();
+    throw err;
+  }
+  return { undo, keep };
+}
+
+/** A runner that starts nothing after a signal, and never returns a result a signal may have spoiled. */
+export function stoppable(runner: Runner, watch: AbortWatch): Runner {
+  const around = async <T>(work: () => Promise<T>): Promise<T> => {
+    watch.check();
+    try {
+      return await work();
+    } finally {
+      // A failure too: the file the signal took away may be why the run failed.
+      watch.check();
+    }
+  };
+  return {
+    ...runner,
+    preflight: (...args) => around(() => runner.preflight(...args)),
+    run: (...args) => around(() => runner.run(...args)),
+  };
+}
+
+type AnyGenerator = Pick<Generator, "continueChat"> & Partial<Pick<Generator, "generate">>;
+
+/** Both generators of a run, making no model call after a signal. One used for both jobs stays one, since its tokens are counted once. */
+export function stoppableGenerators<T extends AnyGenerator, G extends { generator: T; repairer: T }>(gens: G, watch: AbortWatch): G {
+  const generator = stoppableGenerator(gens.generator, watch);
+  return { ...gens, generator, repairer: gens.repairer === gens.generator ? generator : stoppableGenerator(gens.repairer, watch) };
+}
+
+function stoppableGenerator<T extends AnyGenerator>(generator: T, watch: AbortWatch): T {
+  const generate = generator.generate?.bind(generator);
+  const continueChat = generator.continueChat.bind(generator);
+  return {
+    ...generator,
+    ...(generate && {
+      generate: async (...args: Parameters<typeof generate>) => {
+        watch.check();
+        return generate(...args);
+      },
+    }),
+    continueChat: async (...args: Parameters<typeof continueChat>) => {
+      watch.check();
+      return continueChat(...args);
+    },
+  };
+}
+
 export function watchForAbort(source: SignalSource = process): AbortWatch {
   let hit: NodeJS.Signals | undefined;
-  let guarded: Guarded[] = [];
+  let guarded: Guarded[][] = [];
+  let held: (() => void) | undefined;
   const release = (): void => {
     for (const signal of SIGNALS) source.off(signal, handler);
   };
   function handler(signal: NodeJS.Signals): void {
     if (hit) {
+      if (held) return held();
       release();
       process.kill(process.pid, signal);
       return;
     }
     hit = signal;
-    rollback(guarded);
+    // Newest first: a bug planted in a file that already holds a candidate goes
+    // back to the candidate, and then the file goes back to how it was found.
+    rollback(guarded.reverse().flat());
     guarded = [];
   }
   for (const signal of SIGNALS) source.on(signal, handler);
   return {
     aborted: () => hit !== undefined,
     signal: () => hit,
+    check: () => {
+      if (hit) throw new Stopped(hit);
+    },
     guard: (files) => {
-      guarded = files;
+      guarded.push(files);
+      return () => {
+        guarded = guarded.filter((group) => group !== files);
+      };
+    },
+    hold: (again) => {
+      held = again;
+      return () => {
+        held = undefined;
+      };
     },
     release,
   };
+}
+
+/** Run under the caller's watch, or under one of its own that comes off at the end. */
+export async function watched<T>(given: AbortWatch | undefined, run: (watch: AbortWatch) => Promise<T>): Promise<T> {
+  if (given) return run(given);
+  const watch = watchForAbort();
+  try {
+    return await run(watch);
+  } finally {
+    watch.release();
+  }
 }

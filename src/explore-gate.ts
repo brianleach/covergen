@@ -19,8 +19,10 @@
  * any output tail kept in `error` has both values replaced by `${NAME}`.
  */
 
-import { mkdir, rmdir, unlink, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, rmdir } from "node:fs/promises";
 import { dirname, isAbsolute, join, normalize } from "node:path";
+import { plant, type AbortWatch, type Planted } from "./abort.js";
 import type { Flow } from "./explore.js";
 import { checkFlowShape } from "./explore-generate.js";
 import { exploreRules, staticRuleOrder } from "./explore-rules.js";
@@ -67,6 +69,8 @@ export interface FlowGateArgs {
   acceptedThisRun: readonly SpecFile[];
   baseUrl: string;
   storageStatePath?: string;
+  /** Takes the spec away on a signal, and ends the gate with `Stopped`. */
+  abort: AbortWatch;
   /** Runs the test command. Tests inject a fake; the default is runCommand. */
   exec?: ExecFn;
   /** One line per verdict: status, rule id and line number, never spec text or env values. */
@@ -120,19 +124,26 @@ async function judge(args: FlowGateArgs): Promise<FlowGateResult> {
   }
   const absSpec = join(args.cwd, specPath);
   const made = await mkdir(dirname(absSpec), { recursive: true });
+  const newSpec = { path: absSpec, original: undefined };
+  let written: Planted;
   try {
-    // wx refuses an existing file, so a hand-written spec is never overwritten.
-    await writeFile(absSpec, candidate.code, { encoding: "utf8", flag: "wx" });
+    if (existsSync(absSpec)) throw new Error(`evaluateFlow: ${specPath} already exists; a spec is never overwritten`);
+    written = plant(args.abort, newSpec, candidate.code);
   } catch (err) {
     await removeMadeDirs(dirname(absSpec), made);
-    if ((err as NodeJS.ErrnoException).code === "EEXIST") throw new Error(`evaluateFlow: ${specPath} already exists; a spec is never overwritten`);
     throw err;
   }
 
   const values = { [explore.baseUrlEnv]: args.baseUrl, [explore.storageStateEnv]: args.storageStatePath };
   const env: Record<string, string> = { [explore.baseUrlEnv]: args.baseUrl };
   if (args.storageStatePath) env[explore.storageStateEnv] = args.storageStatePath;
-  const exec = args.exec ?? runCommand;
+  const exec: ExecFn = async (...call) => {
+    try {
+      return await (args.exec ?? runCommand)(...call);
+    } finally {
+      args.abort.check();
+    }
+  };
   const runs: ExecResult[] = [];
   const tail = (run: ExecResult): string | undefined => {
     const text = tailOf({ ...run, ok: run.exitCode === 0 });
@@ -152,7 +163,8 @@ async function judge(args: FlowGateArgs): Promise<FlowGateResult> {
     const action = mainAction(scanSteps(candidate.code));
     if (!action) return { status: "no_assertion", runs, error: "no main action to remove", rule: "no_assertion", line: 1 };
     const found = { rule: "action_removable" as const, line: action.startLine, verb: action.verb };
-    await writeFile(absSpec, withoutLines(candidate.code, action.startLine, action.endLine), "utf8");
+    written.undo();
+    written = plant(args.abort, newSpec, withoutLines(candidate.code, action.startLine, action.endLine));
     const run = await exec([...explore.testCommand, specPath], { cwd: args.cwd, timeoutMs: explore.timeoutMs, env });
     runs.push(run);
     if (run.exitCode === 0) {
@@ -163,7 +175,7 @@ async function judge(args: FlowGateArgs): Promise<FlowGateResult> {
     }
     return { status: "accepted", runs, actionRemoval: { line: action.startLine, verb: action.verb, broke: true } };
   } finally {
-    await unlink(absSpec).catch(() => {});
+    written.undo();
     await removeMadeDirs(dirname(absSpec), made);
   }
 }

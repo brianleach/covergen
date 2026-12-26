@@ -2,6 +2,7 @@ import { cp, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { Stopped, watchForAbort } from "./abort.js";
 import { auditMarkdown, caseBody, plantBugs, runAudit, sortedKeys, sourceLines, staticReason, totalsOf, verdictFor, type AuditedCase, type AuditReport } from "./audit.js";
 import { lineFingerprint } from "./replant.js";
 import { loadConfig } from "./config.js";
@@ -174,11 +175,13 @@ const ALL_LINES = [2, 3, 8, 9, 11].map((n) => `${SOURCE}:${n}`);
 const UNCOMPILED = { ok: false, exitCode: 1, stderr: "SyntaxError: Unexpected token" };
 
 describe("plantBugs", () => {
+  const abort = watchForAbort({ on: () => undefined, off: () => undefined });
+
   it("records which bugs compiled and which of them the case failed on, by file-qualified id", async () => {
     const repo = await checkout();
     const pristine = await readFile(join(repo.cwd, SOURCE), "utf8");
     const { runner } = bugRunner((n) => (n === 2 ? { ok: false, exitCode: 1, stderr: "AssertionError" } : {}));
-    const bugs = await plantBugs(repo, runner, "src/rates.test.ts", "a case", ALL_LINES, { max: 3, attempts: 9 }, 1000);
+    const bugs = await plantBugs(repo, runner, "src/rates.test.ts", "a case", ALL_LINES, { max: 3, attempts: 9, abort }, 1000);
     expect(bugs).toEqual({
       planted: 3,
       caught: 1,
@@ -198,9 +201,41 @@ describe("plantBugs", () => {
     const abs = join(repo.cwd, SOURCE);
     const bytes = Buffer.concat([await readFile(abs), Buffer.from("// caf\xe9\n", "latin1")]);
     await writeFile(abs, bytes);
-    const bugs = await plantBugs(repo, bugRunner(() => ({})).runner, "src/rates.test.ts", undefined, ALL_LINES, { max: 1, attempts: 1 }, 1000);
+    const bugs = await plantBugs(repo, bugRunner(() => ({})).runner, "src/rates.test.ts", undefined, ALL_LINES, { max: 1, attempts: 1, abort }, 1000);
     expect(bugs.planted).toBe(1);
     expect((await readFile(abs)).equals(bytes)).toBe(true);
+  });
+
+  it("takes the bug out at once on a signal, and plants no other", async () => {
+    const repo = await checkout();
+    const abs = join(repo.cwd, SOURCE);
+    const pristine = await readFile(abs);
+    let handler: ((signal: NodeJS.Signals) => void) | undefined;
+    const watch = watchForAbort({ on: (_signal, h) => (handler = h), off: () => undefined });
+    const inner = bugRunner(() => ({}));
+    let after: Buffer | undefined;
+    const runner: Runner = {
+      ...inner.runner,
+      run: async (r, o) => {
+        const out = await inner.runner.run(r, o);
+        handler?.("SIGTERM");
+        after = await readFile(abs);
+        return out;
+      },
+    };
+    await expect(plantBugs(repo, runner, "src/rates.test.ts", undefined, ALL_LINES, { max: 3, attempts: 9, abort: watch }, 1000)).rejects.toThrow(Stopped);
+    expect(inner.runs).toHaveLength(1);
+    expect(after).toEqual(pristine);
+    expect(await readFile(abs)).toEqual(pristine);
+  });
+
+  it("ends the whole audit on a signal in its first run, with no other run and no report", async () => {
+    const repo = await checkout();
+    let handler: ((signal: NodeJS.Signals) => void) | undefined;
+    const abort = watchForAbort({ on: (_signal, h) => (handler = h), off: () => undefined });
+    const { runner, runs } = bugRunner(() => (handler?.("SIGINT"), {}));
+    await expect(runAudit({ config, repo, log, deep: false, limit: 0, runner, abort })).rejects.toThrow(Stopped);
+    expect(runs).toHaveLength(1);
   });
 
   it("refills a slot a bug that did not compile wasted, the way the gate does", async () => {
@@ -208,7 +243,7 @@ describe("plantBugs", () => {
     // The first three bugs fail to parse. Before the refill, a max of 2 stopped
     // after two attempts and planted nothing.
     const { runner, runs } = bugRunner((n) => (n <= 3 ? UNCOMPILED : {}));
-    const bugs = await plantBugs(repo, runner, "src/rates.test.ts", undefined, ALL_LINES, { max: 2, attempts: 6 }, 1000);
+    const bugs = await plantBugs(repo, runner, "src/rates.test.ts", undefined, ALL_LINES, { max: 2, attempts: 6, abort }, 1000);
     expect(bugs.planted).toBe(2);
     expect(bugs.plantedIds).toEqual(["src/rates.ts#m8-condition", "src/rates.ts#m8-numeric"]);
     expect(bugs.plantedIds).not.toContain("src/rates.ts#m3-numeric");
@@ -221,7 +256,7 @@ describe("plantBugs", () => {
   it("stops refilling at the attempt bound when nothing compiles", async () => {
     const repo = await checkout();
     const { runner, runs } = bugRunner(() => UNCOMPILED);
-    const bugs = await plantBugs(repo, runner, "src/rates.test.ts", undefined, ALL_LINES, { max: 2, attempts: 4 }, 1000);
+    const bugs = await plantBugs(repo, runner, "src/rates.test.ts", undefined, ALL_LINES, { max: 2, attempts: 4, abort }, 1000);
     expect(bugs).toEqual({ planted: 0, caught: 0, plantedIds: [], caughtIds: [], plantedLines: {} });
     expect(runs).toHaveLength(4);
   });

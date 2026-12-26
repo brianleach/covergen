@@ -131,6 +131,17 @@ describe("isEntryPoint", () => {
       expect(sweepAll.mock.lastCall?.[0]).toMatchObject({ config: { repos: [repo] }, pr: true });
       expect(process.exitCode).toBe(0);
 
+      out = "";
+      sweepAll.mockResolvedValueOnce({ abortedBy: "SIGTERM", repos: [{ repo: "app", accepted: 0, aborted: "SIGTERM", unopened: true, journal: "/runs/k.json" }] });
+      await main([...argv, "--repo", "app", "--pr"]);
+      expect(out).toBe("REPORT\nOpen the draft PR for app later without running again:\n  covergen pr --from /runs/k.json\n");
+      expect(process.exitCode).toBe(143);
+
+      out = "";
+      sweepAll.mockResolvedValueOnce({ repos: [{ repo: "app", accepted: 1, unopened: true, journal: "/runs/k.json", steps: ["git one", "git two"] }] });
+      await main([...argv, "--repo", "app", "--pr"]);
+      expect(out).toBe("REPORT\nFirst bring the tests back into the checkout, which replaces those files there:\n  git one\n  git two\nOpen the draft PR for app later without running again:\n  covergen pr --from /runs/k.json\n");
+
       sweepTargets.mockResolvedValueOnce([]);
       await main([...argv, "--repo", "app", "--changed-since", "main"]);
       expect(sweepTargets).toHaveBeenLastCalledWith(expect.objectContaining({ repo, changedSince: "main" }));
@@ -147,6 +158,9 @@ describe("isEntryPoint", () => {
       expect(runPipeline).toHaveBeenCalledWith(
         expect.objectContaining({ repo, targets: ["a.ts", "b.ts"], dryRun: true, fast: false, apiKey: "sk-from-dotenv" }),
       );
+      const { abort } = sweepTargets.mock.lastCall?.[0] as { abort: unknown };
+      expect(abort).toBeDefined();
+      expect(runPipeline.mock.lastCall?.[0].abort).toBe(abort);
       expect(writeReport).toHaveBeenLastCalledWith(
         "one.json",
         expect.objectContaining({
@@ -212,8 +226,9 @@ describe("isEntryPoint", () => {
       expect(process.exitCode).toBe(EXIT_ABORTED);
       const written = out.mock.calls.map((c) => String(c[0])).join("");
       expect(written).toContain("PR BODY");
-      expect(written).toContain("1 accepted test is on disk, not rolled back.");
-      expect(written).toContain("covergen pr --from /tmp/j.json");
+      // A dry run took its accepted test back, so there is none to open a PR for.
+      expect(written).toContain("This was a dry run, so no test was left on disk.");
+      expect(written).not.toContain("covergen pr --from");
       expect(runPipeline).toHaveBeenCalledWith(
         expect.objectContaining({ repo, targets: ["src/a.ts"], dryRun: true, fast: false, refreshBaseline: false }),
       );

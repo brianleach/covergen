@@ -228,7 +228,8 @@ used to be loaded into the environment, the runners inherit `process.env`, and o
 calls the real API when it sees a key, which timed out 18 tests and produced no lcov. Runners inherit the
 environment minus the key.
 
-The working tree is always restored. The gate captures the spec file's original bytes before writing and
+The working tree is restored after each candidate, and on a signal. A hard kill (`kill -9`) can leave a
+planted bug behind. The gate captures the spec file's original bytes before writing and
 puts them back in a `finally`; a file the gate created is deleted outright. Mutants are written to the
 source file inside an inner `try` with its own `finally`, so the source is restored before the spec is.
 `emit.ts` never overwrites an existing file with a whole-file candidate, because a generated file

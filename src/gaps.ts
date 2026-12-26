@@ -21,10 +21,10 @@
  * a suite that broke halfway would otherwise read as one that catches everything.
  */
 
-import { accessSync, constants, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
-import { watchForAbort, type AbortWatch } from "./abort.js";
+import { holds, plant, watched, type AbortWatch } from "./abort.js";
 import { stateDirFor, type Config } from "./config.js";
 import { mutantCompiled, tailOf } from "./gate.js";
 import { matchesSources } from "./git.js";
@@ -119,14 +119,6 @@ async function coveredFiles(repo: RepoConfig, suite: CoverageMap): Promise<{ pat
   return ranked.map(({ path }) => ({ path, lines: covered.get(path) ?? [] }));
 }
 
-const holds = (abs: string, bytes: Buffer): boolean => {
-  try {
-    return readFileSync(abs).equals(bytes);
-  } catch {
-    return false;
-  }
-};
-
 const writable = (abs: string): boolean => {
   try {
     accessSync(abs, constants.W_OK);
@@ -137,12 +129,7 @@ const writable = (abs: string): boolean => {
 };
 
 export async function runGaps(args: GapsArgs): Promise<GapsReport> {
-  const watch = args.abort ?? watchForAbort();
-  try {
-    return await findGaps(args, watch);
-  } finally {
-    watch.release();
-  }
+  return watched(args.abort, (watch) => findGaps(args, watch));
 }
 
 async function findGaps(args: GapsArgs, watch: AbortWatch): Promise<GapsReport> {
@@ -249,23 +236,19 @@ async function findGaps(args: GapsArgs, watch: AbortWatch): Promise<GapsReport> 
       const planted = Buffer.from(bug.source, encoding);
       let verdict: RunResult | undefined;
       let own = false;
-      watch.guard([{ path: abs, original: bytes, planted }]);
+      const change = plant(watch, { path: abs, original: bytes, planted }, planted);
       try {
-        // Synchronous, so no signal can land halfway through the write or
-        // between it and the start of the run.
-        writeFileSync(abs, planted);
         if (ownPatience !== undefined) {
           verdict = await run([spec], false, ownPatience);
           own = !verdict.ok;
         }
         if (!own && !watch.aborted()) verdict = await run([], false, suitePatience);
       } finally {
-        if (holds(abs, planted)) writeFileSync(abs, bytes);
-        else if (!holds(abs, bytes)) {
+        change.undo();
+        if (!holds(abs, bytes)) {
           report.edited = { path, planted: `line ${bug.line}, ${bug.description}` };
           log.error({ path, bug: report.edited.planted }, "the source was edited while a bug was planted in it, so it was left as it is");
         }
-        watch.guard([]);
       }
       // A signal or an edit changed the source while the tests ran, so their result is about neither version.
       if (verdict === undefined || watch.aborted() || report.edited) {

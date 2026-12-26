@@ -100,9 +100,12 @@ export async function refreshBase(args: RefreshBaseArgs): Promise<BaseRefresh> {
     return stay(`${branch} has ${ahead} commit${ahead === 1 ? "" : "s"} not on ${base.ref}`, base.name);
   }
 
-  const reset = await exec("git", ["reset", "--hard", base.ref], root);
-  if (reset.exitCode !== 0) {
-    return stay(`git reset --hard ${base.ref} failed: ${firstLine(reset.stderr || reset.stdout)}`, base.name);
+  // Not a hard reset: an edit made since the check above makes this refuse instead of wiping it.
+  // Flags, not config, for the rest: `branch.<name>.mergeOptions` outranks config.
+  const quiet = ["-c", "core.hooksPath=/dev/null"];
+  const forward = await exec("git", [...quiet, "merge", "-q", "--ff-only", "--no-squash", "--no-autostash", "--no-overwrite-ignore", base.ref], root);
+  if (forward.exitCode !== 0) {
+    return stay(`git merge --ff-only ${base.ref} failed: ${firstLine(forward.stderr || forward.stdout)}`, base.name);
   }
   return { before, after: target, refreshed: true, branch, base: base.name };
 }

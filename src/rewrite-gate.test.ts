@@ -11,6 +11,7 @@ import { cp, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { Stopped, watchForAbort } from "./abort.js";
 import type { AuditedCase } from "./audit.js";
 import { loadConfig } from "./config.js";
 import { lineFingerprint, parseMutantId } from "./replant.js";
@@ -216,13 +217,39 @@ async function gate(over: Partial<RewriteArgs> & { script?: Script } = {}) {
   const source = await readFile(join(repo.cwd, SOURCE));
   const { runner, calls } = scripted(repo, over.script ?? {});
   const run = () =>
-    evaluateRewrite({ repo, runner: over.runner ?? runner, target: weakCase, code: bothSides, opts: { k: 3, timeoutMs: 1000 }, mutation, ...over });
+    evaluateRewrite({ repo, runner: over.runner ?? runner, target: weakCase, code: bothSides, opts: { k: 3, timeoutMs: 1000 }, mutation, abort: watchForAbort({ on: () => undefined, off: () => undefined }), ...over });
   const restored = async (): Promise<boolean> =>
     (await readFile(join(repo.cwd, SPEC))).equals(spec) && (await readFile(join(repo.cwd, SOURCE))).equals(source);
   return { repo, calls, run, restored };
 }
 
 describe("evaluateRewrite", () => {
+  it("puts the source and the spec back at once on a signal, and plants no further bug", async () => {
+    const repo = await checkout();
+    const pristine = [await readFile(join(repo.cwd, SOURCE)), await readFile(join(repo.cwd, SPEC))];
+    const inner = scripted(repo, {});
+    let handler: ((signal: NodeJS.Signals) => void) | undefined;
+    const abort = watchForAbort({ on: (_signal, h) => (handler = h), off: () => undefined });
+    let planted = 0;
+    let after: Buffer[] = [];
+    const runner: Runner = {
+      ...inner.runner,
+      run: async (r, opts) => {
+        if (!(await readFile(join(repo.cwd, SOURCE))).equals(pristine[0] as Buffer)) {
+          planted += 1;
+          handler?.("SIGINT");
+          after = [await readFile(join(repo.cwd, SOURCE)), await readFile(join(repo.cwd, SPEC))];
+        }
+        return inner.runner.run(r, opts);
+      },
+    };
+    const g = await gate({ repo, runner, abort });
+    await expect(g.run()).rejects.toThrow(Stopped);
+    expect(planted).toBe(1);
+    expect(after).toEqual(pristine);
+    expect(await g.restored()).toBe(true);
+  });
+
   it("accepts a rewrite of the weak case that catches the tierFor comparison bug the original missed", async () => {
     const g = await gate();
     const result = await g.run();
