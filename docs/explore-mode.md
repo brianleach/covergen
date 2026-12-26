@@ -362,9 +362,10 @@ map capped at `max_pages` (with the clicks that reached a page, in words), each 
 passes and removed action, and each rejected flow with its verdict. It is
 rewritten after every gate decision and holds routes, never the base URL or
 the session path. The run stops between flows at `sweep.max_tokens_per_run` and
-`sweep.max_minutes`; SIGINT, SIGTERM or SIGHUP marks the journal aborted and keeps the
-specs already written. Exit 0 with a spec written, 2 with none, 130 on a signal
-and 1 when the session check fails.
+`sweep.max_minutes`; SIGINT, SIGTERM, SIGHUP or SIGQUIT marks the journal aborted and
+keeps the specs already written. Exit 0 with a spec written, 2 with none, 130 on a signal
+and 1 when the session check fails. During the crawl, which is all `--dry-run` does,
+there is no journal yet, SIGTERM and SIGHUP exit 1 and SIGQUIT exits 131.
 
 ```
 covergen explore --repo <name> --dry-run

@@ -10,9 +10,11 @@ uncovered before, loses none, passes the repo's typecheck and lint, and fails wh
 to the lines it covers. Everything else is discarded or sent back for repair. The output is test code on
 disk plus a markdown report.
 
-It is not a CI check. No model runs in CI; CI runs the committed tests like any other test. It does not
-open pull requests: the nightly job commits accepted tests to a local dated branch and stops, and a human
-opens the PR. There is no IDE surface, no editor extension, and no background precompute.
+It is not a CI check. No model runs in CI; CI runs the committed tests like any other test. It opens
+a pull request only on an explicit go-ahead: `sweep --pr`, `audit --pr` and `pr --from` are the only paths
+that push a branch or open a PR, always as a draft. The nightly job uses none of them: it commits accepted
+tests to a local dated branch and stops, and a human opens the PR. There is no IDE surface, no editor
+extension, and no background precompute.
 
 ## 2. Lineage
 

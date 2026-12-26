@@ -77,6 +77,11 @@ load. Here it would mean unreviewed generated tests landing in six repos.
 capped by review appetite, not by generation throughput. Repos with a dirty working tree are
 skipped rather than committed into.
 
+**Update.** This no longer holds as written. `sweep --pr`, `audit --pr` and `pr --from` push a
+branch and open a draft PR, and only when that flag is given. Every other command still leaves
+its work in the checkout, and the nightly job still only commits locally. A person still reads
+every generated test before it merges.
+
 ## 6. The Anthropic key never enters process.env
 
 2026-09-02
@@ -265,9 +270,9 @@ that run paid for survived.
 
 **Decision.** Each accepted test is written into its spec file as soon as it is accepted. A run
 journal at `.covergen/runs/<id>.json` is rewritten after every gate decision with the accepted
-spec paths, their hashes and the tokens spent. SIGINT, SIGTERM and SIGHUP are handled: the in-flight
-candidate and any mutant still in a source file are rolled back synchronously, the run stops
-starting new work, writes its report, and exits 130.
+spec paths, their hashes and the tokens spent. SIGINT, SIGTERM, SIGHUP and SIGQUIT are handled: the
+in-flight candidate and any mutant still in a source file are rolled back synchronously, the run
+stops starting new work, writes its report, and exits 130, or with `--pr` the code of that signal.
 
 Only a signal or a crash leaves behind tests that were never proven together. When a run reaches the
 end and the combined verification fails, every spec it wrote is rolled back, nothing is recorded as accepted,
