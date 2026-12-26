@@ -53,9 +53,20 @@ read "Breaking or changed" before you upgrade an unattended job.
 - A sweep starts from an up to date checkout, and its PR is cut from the commit the
   tests were proven on. If the default branch moves during the run, the accepted
   specs are run again on the newer commit and the PR says how they did.
+- That second run keeps clear of your own work. It is skipped if another tracked file
+  is changed or staged, or if the new base adds a file where you have an untracked or
+  ignored one. The PR then says to run the tests on the default branch
+  before merging. If you commit or switch branches during the second run, or git
+  cannot go back without losing an edit, no PR opens. The checkout stays where it is
+  and the way back is printed.
 - `sweep --pr` leaves alone any file an open covergen PR already writes.
 - `covergen pr --from <journal>` opens the draft PR for a run that ended without one,
-  without generating anything again.
+  without generating anything again. When only some parts of a large run opened, it
+  opens the missing ones.
+- Full paths under the repository, your home folder and the temporary folder are taken
+  out of PR text and commit messages. Of your other uncommitted files, a PR can still
+  name the source a test was written for, and a file your test runner prints with a
+  relative path.
 
 ### See more in the reports
 
@@ -67,7 +78,16 @@ read "Breaking or changed" before you upgrade an unattended job.
 
 ### Fixed
 
-- One signal during `run` or `sweep` no longer keeps a test the gate had not passed.
+- Stopping `run` or `sweep` with Ctrl-C, SIGTERM, a closed terminal or Ctrl-\, once or
+  twice, no longer leaves a planted bug in your source or a test the gate had not
+  passed. Only a hard kill (`kill -9`, out of memory, a power cut) still can. The new
+  commands stop the same way. See
+  ["Killing a run"](docs/unattended-sweeps.md#killing-a-run).
+- A signal during the final combined check now stops the command. It was ignored, and
+  `sweep --all` went on to the next repo.
+- No new model call starts after a signal.
+- covergen's commit holds only its own test files. Other work you staged during a
+  `sweep --pr` used to go along.
 - With bun, lines covered in other files no longer count toward the target file.
 - Files that are not valid UTF-8 are put back byte for byte after a run.
 - A run that crashes closes its journal as `aborted` instead of leaving it
@@ -79,10 +99,15 @@ Changed defaults and behavior. Each of these can affect a config you did not edi
 
 - **Unattended sweeps move your checkout.** `sweep --all` and `sweep --pr` now fetch
   and fast-forward a clean checkout to its default branch first. A checkout that is
-  dirty or has commits of its own is left alone. Set `refresh_base: false` for the
-  old behavior.
-- **PR branches start from the commit the run used**, not from the default branch.
-  If you sweep from a branch with commits of its own, the PR includes them.
+  dirty or has commits of its own is left alone, and git refuses the move when it would
+  lose an edit you make meanwhile. Set `refresh_base: false` for the old behavior.
+- **PR branches start from the commit the run used**, not from the default branch. The
+  PR holds covergen's commit and every commit under it that is not on the default
+  branch yet. Commits you had not pushed when the run started go along, so push them or
+  move them to another branch first. If git refuses that commit, the branch is cut from
+  HEAD, commits you made during the run go along too, and the PR says it was cut from
+  HEAD. `audit --pr` also takes commits you make until it starts to open the PR, and
+  `audit --fix --pr` those you make until the audit is done and the fixes start.
 - **Large runs open several PRs.** More than 600 lines of accepted spec is split. Set
   `sweep.pr_max_lines: 0` or pass `--pr-max-lines 0` for one PR.
 - **Long spec files are skipped.** `run` and `sweep` add nothing to a spec file that
@@ -99,9 +124,34 @@ Changed defaults and behavior. Each of these can affect a config you did not edi
   status `os_specific`. Turn it off with `disable_rules: [no-os-specific]`.
 - **A long untested file can produce more candidates**, and so use more tokens,
   because it is now split by function. `segments.max_per_file` still caps it.
-- **SIGHUP is handled like SIGINT.** Closing the terminal during `run` or `sweep` puts
-  the files in hand back and exits `130`. A second signal still kills the process at
-  once.
+- **A closed terminal and Ctrl-\ are handled too.** SIGHUP and SIGQUIT now stop a
+  command the way SIGINT and SIGTERM do. The work in hand is finished first, which can
+  take a while. A second signal ends the process at once, except while a PR is being
+  opened: there it ends the fetch, commit, push or `gh` step in hand.
+- **Exit codes after a signal changed.** In 0.1.0 `run` and `sweep` gave `130`, or their
+  usual code when the signal came during the final check.
+
+  | Command | Exit code after a signal |
+  |---|---|
+  | `run`, `sweep`, `explore`, `audit --gaps`, `audit --fix` | `130` on any signal |
+  | `compare` | `130` and no report. Between two generators, the signal itself can end it |
+  | `sweep --pr`, `pr --from`, `audit`, `audit --deep`, `audit --pr`, `audit --fix --pr` | `130` SIGINT, `143` SIGTERM, `129` SIGHUP, `131` SIGQUIT |
+
+- **git and `gh` can no longer ask for a password in the terminal**, the fetch before a
+  sweep included. Load your key into the ssh agent, set up a git credential helper or
+  run `gh auth login` first. A PR that fails for this reason says so, as long as git's
+  messages are in English.
+- **A signal while a PR is being opened no longer cuts it halfway.** `sweep --pr` still
+  opens its PR after one signal, and a second one stops it. The new `audit --pr`,
+  `audit --fix --pr` and `pr --from` open none after one signal, unless `gh` had already
+  started. They print the `pr --from` line that opens it later.
+- **When no PR opens, the tests come back to your checkout.** You are on the branch you
+  started on, with the tests uncommitted and your index and files as they were, except
+  files git ignores. Before, the tests could be left only on a local `covergen/` branch.
+  That branch is still kept, and the message names it and the command that removes it.
+  If the checkout cannot go back, or you switched branches meanwhile, the commands that
+  bring the tests back are printed.
+  The next `sweep --pr` skips that repo as dirty and names the `pr --from` line to run.
 
 Changed output, for anything that parses it:
 
@@ -113,10 +163,10 @@ Changed output, for anything that parses it:
   did not change.
 - PR bodies and the sweep summary have a new coverage line. A PR title can now end in
   `(part k of n)` or start with `needs rebase:`.
-- The JSON report adds `prUrls`, `coverage`, `baseSha`, `baseRefresh`, `openPrBacklog`
-  and `reverify` per repo. `prUrl` is still there and holds the first PR. A failed repo
-  now reports its real targets, tokens and rejections instead of zeros. A skipped repo
-  can have a reason that starts with `open_pr_backlog`.
+- The JSON report adds `prUrls`, `coverage`, `baseSha`, `baseRefresh`, `openPrBacklog`,
+  `reverify`, `unopened` and `steps` per repo. `prUrl` is still there and holds the
+  first PR. A failed repo now reports its real targets, tokens and rejections instead
+  of zeros. A skipped repo can have a reason that starts with `open_pr_backlog`.
 - Run journals gain fields such as `baseSha`, `specHash` and `kind`. Journals written
   by 0.1.0 can still be read.
 - Cached baselines from 0.1.0 are not reused, so the first run on each repo measures
@@ -127,8 +177,8 @@ Install:
 - `playwright-core` is a new dependency, used by `explore`. It does not download a
   browser.
 
-No command, flag or config key was removed. Exit codes for the 0.1.0 commands mean
-what they did before.
+No command, flag or config key was removed. Without a signal, exit codes for the 0.1.0
+commands mean what they did before.
 
 ## 0.1.0
 

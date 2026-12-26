@@ -92,9 +92,9 @@ To watch the whole loop with no model and no live site, run `npm run demo:explor
 | `--show-prompt` | With `--dry-run`, print the prompt blocks for the top-ranked open flow |
 
 It stops between flows at `sweep.max_tokens_per_run` and `sweep.max_minutes`.
-SIGINT, SIGTERM or SIGHUP marks the journal aborted and keeps the specs already written.
-Exit 0 with a spec written, 2 with none, 130 on a signal, 1 when the session check
-fails.
+SIGINT, SIGTERM, SIGHUP or SIGQUIT marks the journal aborted and keeps the specs already
+written. Exit 0 with a spec written, 2 with none, 130 on a signal, 1 when the session
+check fails.
 
 ## Which files a percentage is measured over
 
@@ -121,9 +121,10 @@ the `sweep` stdout summary and the JSON report's `repos[].coverage` all carry.
 
 Exit codes: `0` at least one test was accepted, `2` nothing was accepted (a
 normal outcome, not an error), `1` something broke, `130` a signal stopped the run
-(see "Killing a run"). `preflight` exits `0` on OK and `1` on FAIL. `audit` exits
-`0` when it flagged at least one case and `2` when it flagged none; with `--gaps`,
-`0` when it listed at least one bug, `2` when it listed none, and `1` when the
-suite started failing by itself or a source was edited during the run. `run` and
+(see ["Killing a run"](unattended-sweeps.md#killing-a-run), which also says which
+commands use another code for another signal). `preflight` exits `0` on OK and `1` on
+FAIL. `audit` exits `0` when it flagged at least one case and `2` when it flagged none;
+with `--gaps`, `0` when it listed at least one bug, `2` when it listed none, and `1` when
+the suite started failing by itself or a source was edited during the run. `run` and
 `sweep` print a PR body to stdout and also write it to
 `<repo>/.covergen/last-run.md`.

@@ -155,7 +155,7 @@ at most `--max-fixes` rewrites per run, under the run-wide ceilings
 ceiling stops it cleanly, with the rewrites so far on disk and the removals
 skipped. The journal at `<state dir>/runs/<id>.json` is rewritten after every
 decision and names the JSON report the run decided from (written next to it as
-`<id>.audit.json`). On SIGINT, SIGTERM or SIGHUP the spec and sources in flight are put
+`<id>.audit.json`). On SIGINT, SIGTERM, SIGHUP or SIGQUIT the spec and sources in flight are put
 back, the rewrites already written stay, and the command prints the
 `--resume` line; a resume refuses a journal whose specs changed since the run
 wrote them, or whose sources changed since the fix run started: when the fix
@@ -170,8 +170,9 @@ each source and saying the journal predates raw source hashes, even when the
 source is byte-identical: that hash collapses newlines too, so it cannot tell
 an untouched file from one with blank lines inserted above a planted line, and
 the audit has to be run again. `--fix` exits `0` when it rewrote or removed at least one case, `2`
-when it made no change, `130` on a signal, and `1` on dirty specs or a refused
-resume.
+when it made no change, `130` on a signal (with `--pr` the code says which signal, see
+["Killing a run"](unattended-sweeps.md#killing-a-run)), and `1` on dirty specs or a
+refused resume.
 
 ## Try it
 

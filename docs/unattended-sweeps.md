@@ -42,13 +42,15 @@ allowed to spend all of it overnight leaves your own morning session with none.
 `--pr` turns each repo that accepted a test into a draft PR, which is what makes
 the mode worth running unattended: the morning finds PRs, not dirty checkouts.
 
-Per repo, covergen branches `covergen/<yyyymmdd>-<random>` from the repo's
-default branch (read from `origin/HEAD`, `main` when there is none), commits the
-spec files it wrote and nothing else, pushes with an explicit
-`HEAD:refs/heads/<branch>` refspec, and runs `gh pr create --draft` with the same
-report `sweep` prints. The branch name is asserted to start with `covergen/`
-immediately before the push, so a default branch is never the target. The
-checkout is put back on the branch it started on afterwards.
+Per repo, covergen branches `covergen/<yyyymmdd>-<random>` from the commit the run
+was proved on, commits the spec files it wrote and nothing else, pushes that commit by
+its id with an explicit `<commit>:refs/heads/<branch>` refspec, and runs
+`gh pr create --draft` against the repo's default branch (read from `origin/HEAD`,
+`main` when there is none) with the same report `sweep` prints. The branch name is
+asserted to start with `covergen/` immediately before the push, so a default branch is
+never the target. The checkout is put back on the branch it started on afterwards, unless
+you switched it or git refuses. "Killing a run" below says what happens then, and which
+commits of yours the PR can hold.
 
 Two refusals are deliberate:
 
@@ -114,7 +116,8 @@ checks.
 
 Exit codes are the usual ones: `0` when at least one test was accepted, `2` when
 none was, `1` for a config error or a ceiling that is not a whole number, `130`
-when a signal stopped the sweep.
+when a signal stopped the sweep. With `--pr` the code says which signal it was (see
+["Killing a run"](#killing-a-run)).
 
 ## The base a run is proved on
 
@@ -153,13 +156,32 @@ commit either way. There are three outcomes:
   each failing spec with the first assertion line of its failure. A spec whose
   change conflicts with the new base during the rebase counts as failed.
 - The re-run is skipped: the base moved by more than `sweep.reverify_max_commits`
-  commits, or the run is past its `sweep.max_minutes` ceiling. The body says
-  which, and the PR opens as usual.
+  commits, or the run is past its `sweep.max_minutes` ceiling, or a tracked file
+  other than the specs is changed or staged in the checkout, or the new base adds a
+  file where an untracked one is, or the re-run stopped on an error. The PR opens as
+  usual. Its body gives the reason, and says that the tests passed on the swept commit
+  and still have to be run on the current default branch before you merge.
+
+The run's output names the files that were in the way, or the error. The PR does not. Of
+your uncommitted files it names only the source a test was written for, and it holds no
+error text of git's and no full path under the repository, your home folder or the
+temporary folder. It does quote lines your test runner printed about a covergen test. Full
+paths are taken out of those, and a file they name in another way stays.
+
+Your own work in the other files of that checkout stays. Every move is a plain
+checkout, which git refuses when it would lose an edit, and an edit made while a spec
+runs also counts as a reason to skip. When git refuses the way back, or you committed or
+switched branches during the re-run, the checkout stays where it is, no PR opens, and the
+output prints the commands that bring the specs back before the `pr --from` line. A commit
+you made on no branch is named there too, with the command that keeps it. Ignored files
+are the exception git itself makes: a checkout can replace one with a file or a folder that
+a commit tracks. The re-run checks for that once, before it starts: at each path the new
+base adds, at every folder above it, and inside a folder of that name.
 
 The report carries these per repo: `repos[].baseSha` is the commit the run was
 proved on, `repos[].baseRefresh` is what happened to the checkout before it,
 and `repos[].reverify` is `{ base, failed: [{ spec, line }] }` for the re-run,
-with a `skipped` reason when there was none.
+with a `skipped` reason when there was none, which can name your files.
 
 ## Not generating for a file twice
 
@@ -176,41 +198,79 @@ else excludes nothing, which is the behavior from before this existed.
 
 ## Killing a run
 
-SIGINT, SIGTERM and SIGHUP (a closed terminal) are handled while `run` or `sweep` is
-writing and gating tests. After one signal there:
+SIGINT (Ctrl-C), SIGQUIT (Ctrl-\), SIGTERM and SIGHUP (a closed terminal) are handled
+by every command that plants bugs, tries out tests or opens a pull request: `run`,
+`sweep`, `audit`, `compare`, `explore` and `pr --from`. After one signal:
 
-- the source is put back byte for byte;
-- the test at the gate is dropped, whatever the gate says about it afterwards, so no
-  test is kept that the gate had not passed;
+- a planted bug comes out, the source is byte for byte what it was, and no other bug
+  goes in;
+- the test at the gate is dropped, so no test is kept that the gate had not passed;
+- no new model call starts, and `sweep --all` goes on to no other repo. A model call or
+  a test run already under way is waited for;
 - tests accepted before the signal stay in their spec files, and
-  `.covergen/runs/<id>.json` names them. They were proven one at a time but never
-  together, so review them before committing.
+  `.covergen/runs/<id>.json` names them. Unless the final combined check had finished,
+  they were proven one at a time but never together, so review them before committing.
+  A `--dry-run` leaves none;
+- `audit --pr`, `audit --fix --pr` and `pr --from` open no pull request, unless `gh` was
+  already opening it. They print the `pr --from` line that opens it later;
+- `sweep --pr` still opens the draft PR for the tests it had accepted, also when the
+  signal lands while it commits, pushes or opens. A second signal then stops it;
+- `audit --fix` keeps the rewrites it had accepted and prints the `--resume` line. A
+  removal it had not finished proving is put back.
 
-The process exits `130` once the checks in hand are done, which can take a while.
-Wait for it: a second signal kills it at once and can leave a planted bug in a source
-file or an unproven test in a spec.
+The process exits `130` once the work in hand is done, which can take a while. Plain
+`audit`, `pr --from` and every command given `--pr` say which signal it was: `130` for
+SIGINT, `143` for SIGTERM, `129` for SIGHUP and `131` for SIGQUIT. A signal between two
+generators of `compare` can end it by that signal instead. An `audit` stopped before it was
+done writes no report.
 
-Not handled yet:
+Once a pull request is being opened, git and `gh` run in their own process group, so a
+Ctrl-C in the terminal does not cut them halfway. The step in hand is finished, and a
+second signal ends it if it is a fetch, a commit, a push or `gh`. When no pull request
+opened, after a signal or a failure, the checkout is back on the branch it was on with the
+same index and files, except files git ignores, and one line says what exists. The new
+local branch is never deleted: the line names it and the `git branch -D` command that
+removes it, and a second try makes a branch of its own. If you switched branches
+meanwhile, the checkout stays where you put it. If the checkout cannot go back, for
+example because a commit of yours has its editor open, the line says which branch it is
+on and how to get back, and the commands that bring the tests back into the checkout are
+printed before the `pr --from` line. If git's index was held before the commit, the tests
+can stay staged, and the line says so.
 
-- A signal during the final combined check is ignored. The run finishes and exits as
-  usual, and `sweep --all` goes on to the next repo.
-- After a signal during a repair round, more model calls can follow before the run
-  stops. The test is still dropped.
-- A signal during the first whole-suite run ends the process at once, with no
-  journal. Nothing was written yet.
-- `audit --fix` puts the files in hand back on one signal and keeps the rewrites it
-  had accepted, but a signal while it re-checks the tests it is about to remove can
-  leave a removal the journal does not name.
-- Plain `audit`, with `--deep` or `--pr` too, and the audit that `--fix` runs first
-  do not handle signals. One can leave a planted bug in a source file.
+The pull request holds covergen's commit and every commit under it that is not on the
+default branch yet. A commit of yours that you had not pushed when the run started goes
+along, so push it or move it to another branch first. A commit you make once the pull
+request is being opened does not. If git refuses the tested commit, the branch is cut from
+HEAD, and a commit you made during the run goes along too. The pull request then says it
+was cut from HEAD. The two audits settle on their commit later. `audit --pr` takes along
+every commit you make until it starts to open the pull request, and `audit --fix --pr`
+every commit you make until the audit itself is done and the fixes start.
 
-`audit --gaps` is safe on one signal and on two.
+A commit you make on covergen's branch is named in one line when the pull request opens.
+When none opened, the next `sweep --pr` skips that repo as dirty and names the journal and
+the `pr --from` line that opens the pull request.
+
+A spec you edit or stage once covergen has committed it is left as you made it, and one
+line says so. An edit before that, while covergen fetches or runs the tests on a moved
+base, goes into the pull request. Other work you stage meanwhile stays staged. While a
+commit hook runs covergen cannot tell your edit of a spec from the hook's own, so it puts
+the spec back and prints the `git show` command for the version it replaced.
+
+Every git and `gh` command covergen starts runs that way, the fetch before a sweep too, so
+they cannot ask for a password in the terminal: load your key into the ssh agent, set up a
+git credential helper or run `gh auth login` first. A pull request that fails for that
+reason says so before the `pr --from` line. A git hook that ignores SIGTERM outlasts a
+second signal, and covergen waits for it.
+
+At any other time a second signal ends the process at once. It leaves no planted bug and
+no unproven test either, but the journal can be missing or still say `running`, and a
+test runner or a git command that was started can go on for a while by itself.
 
 A hard kill (`kill -9`, the out-of-memory killer, a power cut) cannot be caught, so any
-command that plants bugs can leave one behind. To recover from that, or from a case
-above, look at `git status` and `git diff`: a planted bug is a change to one line that
-you did not make. `git checkout -- <file>` puts a committed file back. If the file also
-holds your own uncommitted work, undo only that line.
+command that plants bugs can leave one behind. To recover, look at `git status` and
+`git diff`: a planted bug is a change to one line that you did not make.
+`git checkout -- <file>` puts a committed file back. If the file also holds your own
+uncommitted work, undo only that line.
 
 A crash also keeps the tests already accepted, and closes the journal as
 `status: aborted` with the error as its reason. A run that reaches the end and finds
