@@ -721,7 +721,7 @@ describe("runPipeline", () => {
     await writeFile(lcovPath, "SF:app/services/foo.rb\nDA:1,1\nend_of_record\n", "utf8");
     h.runnerRun.mockResolvedValue({ ok: true, exitCode: 0, stdout: "", stderr: "", durationMs: 7, lcovPath });
     await run(repo);
-    const cached = join(repo.root, ".covergen", "baseline", `fp1234567890abcd-${baselineEntryKey(repo)}-v3.lcov`);
+    const cached = join(repo.root, ".covergen", "baseline", `fp1234567890abcd-${baselineEntryKey(repo)}-v4.lcov`);
     expect(await readFile(cached, "utf8")).toContain("SF:app/services/foo.rb");
     const runsBefore = h.runnerRun.mock.calls.length;
     await run(repo);
