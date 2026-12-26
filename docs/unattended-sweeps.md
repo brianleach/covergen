@@ -222,7 +222,9 @@ The process exits `130` once the work in hand is done, which can take a while. P
 `audit`, `pr --from` and every command given `--pr` say which signal it was: `130` for
 SIGINT, `143` for SIGTERM, `129` for SIGHUP and `131` for SIGQUIT. A signal between two
 generators of `compare` can end it by that signal instead. An `audit` stopped before it was
-done writes no report.
+done writes no report. `explore` stops this way only once its crawl is done. During the
+crawl, which is all `explore --dry-run` does, nothing is written yet, SIGTERM and SIGHUP
+exit `1` and SIGQUIT exits `131`.
 
 Once a pull request is being opened, git and `gh` run in their own process group, so a
 Ctrl-C in the terminal does not cut them halfway. The step in hand is finished, and a

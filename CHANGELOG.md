@@ -100,7 +100,8 @@ Changed defaults and behavior. Each of these can affect a config you did not edi
 - **Unattended sweeps move your checkout.** `sweep --all` and `sweep --pr` now fetch
   and fast-forward a clean checkout to its default branch first. A checkout that is
   dirty or has commits of its own is left alone, and git refuses the move when it would
-  lose an edit you make meanwhile. Set `refresh_base: false` for the old behavior.
+  lose an edit you make meanwhile. This happens with `--dry-run` too. Set
+  `refresh_base: false` for the old behavior.
 - **PR branches start from the commit the run used**, not from the default branch. The
   PR holds covergen's commit and every commit under it that is not on the default
   branch yet. Commits you had not pushed when the run started go along, so push them or
@@ -128,12 +129,13 @@ Changed defaults and behavior. Each of these can affect a config you did not edi
   command the way SIGINT and SIGTERM do. The work in hand is finished first, which can
   take a while. A second signal ends the process at once, except while a PR is being
   opened: there it ends the fetch, commit, push or `gh` step in hand.
-- **Exit codes after a signal changed.** In 0.1.0 `run` and `sweep` gave `130`, or their
-  usual code when the signal came during the final check.
+- **Exit codes after a signal changed.** In 0.1.0 `run` and `sweep` gave `130`, their usual
+  code when the signal came during the final check, or were ended by the signal itself
+  when it came before generation started.
 
   | Command | Exit code after a signal |
   |---|---|
-  | `run`, `sweep`, `explore`, `audit --gaps`, `audit --fix` | `130` on any signal |
+  | `run`, `sweep`, `explore`, `audit --gaps`, `audit --fix` | `130` on any signal. `explore` during its crawl, which is all `--dry-run` does: `1` on SIGTERM and SIGHUP, `131` on SIGQUIT |
   | `compare` | `130` and no report. Between two generators, the signal itself can end it |
   | `sweep --pr`, `pr --from`, `audit`, `audit --deep`, `audit --pr`, `audit --fix --pr` | `130` SIGINT, `143` SIGTERM, `129` SIGHUP, `131` SIGQUIT |
 

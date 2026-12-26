@@ -13,14 +13,16 @@ Global options, valid before any subcommand:
 ```
 covergen run       --repo <name> --file <rel...> [--dry-run] [--fast] [--refresh-baseline]
 covergen sweep     (--repo <name> | --all) [--pr] [--changed-since <ref>] [--limit <n>] [--dry-run]
-                   [--max-tokens <n>] [--max-minutes <n>] [--report <path>] [--refresh-baseline]
+                   [--order <mode>] [--pr-max-lines <n>] [--max-tokens <n>] [--max-minutes <n>]
+                   [--report <path>] [--refresh-baseline]
 covergen preflight --repo <name> [--deep]
 covergen baseline  --repo <name> [--top <n>] [--scope <sources|all>]
 covergen audit     --repo <name> [--limit <n>] [--report <path>] [--deep] [--pr]
                    [--min-savings-ms <n>] [--fix] [--max-fixes <n>] [--resume <journal>]
 covergen audit     --repo <name> --gaps [--limit <n>] [--report <path>]
 covergen pr        --from <journal> [--pr-max-lines <n>]
-covergen explore   --repo <name> [--dry-run] [--limit <n>] [--max-pages <n>] [--show-prompt]
+covergen explore   --repo <name> [--dry-run] [--limit <n>] [--max-pages <n>] [--max-clicks <n>]
+                   [--show-prompt]
 covergen compare   --repo <name> --file <rel...> [--generators <list>] [--seed <n>] [--out <path>] [--fast]
 ```
 
@@ -89,12 +91,14 @@ To watch the whole loop with no model and no live site, run `npm run demo:explor
 | `--dry-run` | Report only: crawl, rank and print the uncovered flows, generate nothing |
 | `--limit <n>` | Most open flows to generate specs for, overriding `explore.max_specs`. At most 20 |
 | `--max-pages <n>` | Override `explore.max_pages` for this crawl |
+| `--max-clicks <n>` | Override `explore.max_clicks`: click at most this many harmless controls to find pages no link reaches. `0` never clicks, at most 200 |
 | `--show-prompt` | With `--dry-run`, print the prompt blocks for the top-ranked open flow |
 
 It stops between flows at `sweep.max_tokens_per_run` and `sweep.max_minutes`.
 SIGINT, SIGTERM, SIGHUP or SIGQUIT marks the journal aborted and keeps the specs already
 written. Exit 0 with a spec written, 2 with none, 130 on a signal, 1 when the session
-check fails.
+check fails. During the crawl, which is all `--dry-run` does, SIGTERM and SIGHUP exit 1
+and SIGQUIT exits 131.
 
 ## Which files a percentage is measured over
 
