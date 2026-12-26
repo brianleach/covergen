@@ -1302,8 +1302,9 @@ default branch yet. A commit of yours that you had not pushed when the run start
 along, so push it or move it to another branch first. A commit you make once the pull
 request is being opened does not. If git refuses the tested commit, the branch is cut from
 HEAD, and a commit you made during the run goes along too. The pull request then says it
-was cut from HEAD. `audit --pr` without `--fix` also takes along a commit you make while
-it runs, until it starts to open the pull request.
+was cut from HEAD. The two audits settle on their commit later. `audit --pr` takes along
+every commit you make until it starts to open the pull request, and `audit --fix --pr`
+every commit you make until the audit itself is done and the fixes start.
 
 A commit you make on covergen's branch is named in one line when the pull request opens.
 When none opened, the next `sweep --pr` skips that repo as dirty and names the journal and
