@@ -8,8 +8,8 @@
  * both as on node:test (`measured-lines.ts`).
  */
 
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { join, relative } from "node:path";
 import { globToRegExp } from "../git.js";
 import { normalizePath } from "../lcov.js";
 import type { RepoConfig, RunOptions, RunResult, Runner, TestCase } from "../types.js";
@@ -51,6 +51,24 @@ function ignoredByBunfig(cwd: string): (path: string) => boolean {
   const setting = IGNORE_SETTING.exec(text)?.[1] ?? "";
   const patterns = [...setting.matchAll(/#.*|"([^"\n]*)"|'([^'\n]*)'/g)].flatMap((m) => m[1] ?? m[2] ?? []).map(globToRegExp);
   return (path) => patterns.some((re) => re.test(path));
+}
+
+/** The other two test file names bun runs. The rest are never sources for any runner (`isTestFile`). */
+const UNDERSCORE_TEST = /_(?:test|spec)\.[cm]?[jt]sx?$/;
+
+/** True when `path` goes through a link. bun reports the real path only, so the link would stay at 0%. */
+function isLinked(cwd: string, path: string): boolean {
+  try {
+    return normalizePath(relative(realpathSync(cwd), realpathSync(join(cwd, path)))) !== path;
+  } catch {
+    return false;
+  }
+}
+
+/** The files bun never reports even when a test loads them, which no test could raise. */
+function neverReported(repo: RepoConfig): (path: string) => boolean {
+  const ignored = ignoredByBunfig(repo.cwd);
+  return (path) => UNDERSCORE_TEST.test(path) || ignored(path) || isLinked(repo.cwd, path);
 }
 
 export function createBunRunner(exec: ExecFn = runCommand): Runner {
@@ -114,7 +132,7 @@ export function createBunRunner(exec: ExecFn = runCommand): Runner {
         if (lcovPath && source) narrowLcov(lcovPath, source, repo.cwd);
         if (lcovPath) {
           correctLines(lcovPath, repo.cwd);
-          if (opts.wholeProject) await addUnloadedFiles(lcovPath, repo, ignoredByBunfig(repo.cwd));
+          if (opts.wholeProject) await addUnloadedFiles(lcovPath, repo, neverReported(repo));
         }
       }
 
