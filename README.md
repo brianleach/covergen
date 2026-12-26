@@ -1104,13 +1104,15 @@ allowed to spend all of it overnight leaves your own morning session with none.
 `--pr` turns each repo that accepted a test into a draft PR, which is what makes
 the mode worth running unattended: the morning finds PRs, not dirty checkouts.
 
-Per repo, covergen branches `covergen/<yyyymmdd>-<random>` from the repo's
-default branch (read from `origin/HEAD`, `main` when there is none), commits the
-spec files it wrote and nothing else, pushes with an explicit
-`HEAD:refs/heads/<branch>` refspec, and runs `gh pr create --draft` with the same
-report `sweep` prints. The branch name is asserted to start with `covergen/`
-immediately before the push, so a default branch is never the target. The
-checkout is put back on the branch it started on afterwards.
+Per repo, covergen branches `covergen/<yyyymmdd>-<random>` from the commit the run
+was proved on, commits the spec files it wrote and nothing else, pushes that commit by
+its id with an explicit `<commit>:refs/heads/<branch>` refspec, and runs
+`gh pr create --draft` against the repo's default branch (read from `origin/HEAD`,
+`main` when there is none) with the same report `sweep` prints. The branch name is
+asserted to start with `covergen/` immediately before the push, so a default branch is
+never the target. The checkout is put back on the branch it started on afterwards, unless
+you switched it or git refuses. "Killing a run" below says what happens then, and which
+commits of yours the PR can hold.
 
 Two refusals are deliberate:
 
@@ -1287,23 +1289,31 @@ Once a pull request is being opened, git and `gh` run in their own process group
 Ctrl-C in the terminal does not cut them halfway. The step in hand is finished, and a
 second signal ends it if it is a fetch, a commit, a push or `gh`. When no pull request
 opened, after a signal or a failure, the checkout is back on the branch it was on with the
-same index and files, and one line says what exists. The new local branch is never
-deleted: the line names it and the `git branch -D` command that removes it, and a second
-try makes a branch of its own. If you switched branches meanwhile, the checkout stays where
+same index and files, except files git ignores, and one line says what exists. The new
+local branch is never deleted: the line names it and the `git branch -D` command that
+removes it, and a second try makes a branch of its own. If you switched branches meanwhile, the checkout stays where
 you put it. If the checkout cannot go back, for example because a commit of yours has its
 editor open, the line says which branch it is on and how to get back, and the commands that
 bring the tests back into the checkout are printed before the `pr --from` line. If git's
 index was held before the commit, the tests can stay staged, and the line says so.
 
-Only covergen's own commit is pushed. A commit you make meanwhile is not, on whichever
-branch. A commit on covergen's branch is named in one line when the pull request opens.
+The pull request holds covergen's commit and every commit under it that is not on the
+default branch yet. A commit of yours that you had not pushed when the run started goes
+along, so push it or move it to another branch first. A commit you make once the pull
+request is being opened does not. If git refuses the tested commit, the branch is cut from
+HEAD, and a commit you made during the run goes along too. The pull request then says it
+was cut from HEAD. `audit --pr` without `--fix` also takes along a commit you make while
+it runs, until it starts to open the pull request.
+
+A commit you make on covergen's branch is named in one line when the pull request opens.
 When none opened, the next `sweep --pr` skips that repo as dirty and names the journal and
 the `pr --from` line that opens the pull request.
 
-A spec you edit or stage while the pull request is being opened is left as you made it,
-and one line says so. Other work you stage meanwhile stays staged. While a commit hook runs
-covergen cannot tell your edit of a spec from the hook's own, so it puts the spec back and
-prints the `git show` command for the version it replaced.
+A spec you edit or stage once covergen has committed it is left as you made it, and one
+line says so. An edit before that, while covergen fetches or runs the tests on a moved
+base, goes into the pull request. Other work you stage meanwhile stays staged. While a
+commit hook runs covergen cannot tell your edit of a spec from the hook's own, so it puts
+the spec back and prints the `git show` command for the version it replaced.
 
 Every git and `gh` command covergen starts runs that way, the fetch before a sweep too, so
 they cannot ask for a password in the terminal: load your key into the ssh agent, set up a
