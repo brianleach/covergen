@@ -390,7 +390,7 @@ describe("the audit on a pytest spec", () => {
 
         const removals = planRemovals(report, texts, repo);
         expect(removals.remove.map((c) => [c.case, c.start, c.end])).toEqual([["test_leaves_amount_alone", 34, 37]]);
-        const proof = await proveRemoval({ config, repo, log, runner: getRunner("pytest"), report, plan: removals, texts });
+        const proof = await proveRemoval({ config, repo, log, runner: getRunner("pytest"), report, plan: removals, texts, abort: watchForAbort({ on: () => undefined, off: () => undefined }) });
         expect(proof.status, proof.reason).toBe("proven");
         const after = readFileSync(join(dir, spec), "utf8");
         expect(after).not.toContain("test_leaves_amount_alone");

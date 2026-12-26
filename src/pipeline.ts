@@ -10,13 +10,13 @@
  *    pure network latency and touches nothing on disk.
  */
 
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { listSources, treeFingerprint } from "./git.js";
 import { copyFile, mkdir, readFile, rm, rmdir, writeFile } from "node:fs/promises";
 import { dirname, extname, join, relative, resolve } from "node:path";
 import { tmpdir } from "node:os";
-import { watchForAbort, type AbortWatch } from "./abort.js";
+import { putBack, snapshot, stoppable, stoppableGenerators, Stopped, watched, type AbortWatch, type Guarded } from "./abort.js";
 import type { Config } from "./config.js";
 import { generatorBackend, priceTable, stateDirFor } from "./config.js";
 import { journalId, journalPath, newJournal, specFileHash, writeJournal, type JournalStatus } from "./journal.js";
@@ -91,8 +91,8 @@ export interface PipelineArgs {
    */
   limits?: RunLimits;
   /**
-   * Signal watch. Defaults to one listening on SIGINT, SIGTERM and SIGHUP; injected in
-   * tests, which must never install a real handler.
+   * The command's signal watch, which the command releases. Defaults to one of the
+   * run's own, listening on SIGINT, SIGTERM and SIGHUP.
    */
   abort?: AbortWatch;
   /** Backend for this run, over the config and COVERGEN_GENERATOR. Set by `compare`. */
@@ -242,44 +242,24 @@ async function specFileLines(cwd: string, specPath: string): Promise<number> {
  * Returns the directories this call created, shallowest first, so a dry run can
  * take them back out.
  */
-async function writeCreatedSpec(cwd: string, specPath: string, code: string): Promise<string[]> {
+function writeCreatedSpec(cwd: string, specPath: string, code: string): string[] {
   const abs = resolve(cwd, specPath);
   const parent = dirname(abs);
   const created: string[] = [];
   for (let dir = parent; !existsSync(dir) && dir !== dirname(dir); dir = dirname(dir)) created.unshift(dir);
-  await mkdir(parent, { recursive: true });
-  await writeFile(abs, `${code.replace(/\s+$/, "")}\n`, "utf8");
+  mkdirSync(parent, { recursive: true });
+  writeFileSync(abs, `${code.replace(/\s+$/, "")}\n`);
   return created;
 }
 
 /** Restore touched specs to their pre-run contents. Best effort: a non-empty created dir is left alone. */
-async function restoreSpecs(
-  cwd: string,
-  originals: Map<string, Buffer | undefined>,
-  touched: Iterable<string>,
-  dirs: string[],
-  log: Logger,
-): Promise<void> {
+async function restoreSpecs(originals: Map<string, Guarded>, touched: Iterable<string>, dirs: string[], log: Logger): Promise<void> {
   for (const spec of touched) {
     const original = originals.get(spec);
-    const abs = resolve(cwd, spec);
-    if (original === undefined) {
-      await rm(abs, { force: true }).catch(() => {});
-    } else {
-      await writeFile(abs, original);
-    }
+    if (original) putBack(original);
     log.info({ spec }, "restored spec file after run rollback");
   }
   for (const dir of [...new Set(dirs)].reverse()) await rmdir(dir).catch(() => {});
-}
-
-async function snapshotSpecs(cwd: string, specs: Iterable<string>): Promise<Map<string, Buffer | undefined>> {
-  const originals = new Map<string, Buffer | undefined>();
-  for (const spec of new Set(specs)) {
-    const abs = resolve(cwd, spec);
-    originals.set(spec, existsSync(abs) ? await readFile(abs) : undefined);
-  }
-  return originals;
 }
 
 /** Prove the combined emitted specs still pass together and satisfy repo validation. */
@@ -288,6 +268,7 @@ async function verifyAcceptedOutput(
   runner: Runner,
   specs: string[],
   opts: { k: number; timeoutMs: number },
+  watch: AbortWatch,
 ): Promise<void> {
   if (specs.length === 0) return;
 
@@ -303,6 +284,7 @@ async function verifyAcceptedOutput(
   for (const cmd of repo.validate ?? []) {
     const full = [...(repo.commandPrefix ?? []), ...cmd];
     const result = await runCommand(full, { cwd: repo.cwd, timeoutMs: opts.timeoutMs });
+    watch.check();
     if (result.exitCode !== 0) {
       const output = [result.stderr, result.stdout].filter(Boolean).join("\n").trim().split("\n").slice(-60).join("\n");
       throw new Error(`combined accepted specs failed validation (${cmd.join(" ")}):\n${output || `exit ${result.exitCode}`}`);
@@ -464,6 +446,8 @@ export interface OrderArgs {
   targets: string[];
   log: Logger;
   refreshBaseline?: boolean;
+  /** The command's signal watch. A signal ends the ordering with `Stopped`. */
+  abort?: AbortWatch;
 }
 
 /**
@@ -473,9 +457,11 @@ export interface OrderArgs {
  */
 async function orderingBaseline(args: OrderArgs): Promise<CoverageMap> {
   const { config, repo, log } = args;
-  const runner = getRunner(repo.runner);
-  await preflightRepo({ config, repo, runner, log });
-  return loadBaseline({ config, repo, runner, log, fast: false, baselineFiles: [], refresh: args.refreshBaseline });
+  return watched(args.abort, async (watch) => {
+    const runner = stoppable(getRunner(repo.runner), watch);
+    await preflightRepo({ config, repo, runner, log });
+    return loadBaseline({ config, repo, runner, log, fast: false, baselineFiles: [], refresh: args.refreshBaseline });
+  });
 }
 
 /**
@@ -597,12 +583,10 @@ export async function createGenerators(args: {
   return { backend, subscription, local, localModel: localOpts.model, generator, repairer };
 }
 
-export async function runPipeline(args: PipelineArgs): Promise<RunSummary> {
-  const { config, repo, targets, dryRun, log } = args;
+/** Everything a run needs before its first target, the whole-suite baseline included. */
+async function prepare(args: PipelineArgs, runner: Runner, watch: AbortWatch) {
+  const { config, repo, targets, log } = args;
   const fast = args.fast ?? false;
-  const started = Date.now();
-
-  const runner = getRunner(repo.runner);
   await preflightRepo({ config, repo, runner, log });
   for (const warning of (await runner.warnings?.(repo)) ?? []) log.warn({ repo: repo.name }, warning);
 
@@ -618,7 +602,7 @@ export async function runPipeline(args: PipelineArgs): Promise<RunSummary> {
     // prompt's style example.
     specFor.set(target, repo.specTemplateExplicit ? repo.specPath(target) : (nearest ?? repo.specPath(target)));
   }
-  const originalSpecs = await snapshotSpecs(repo.cwd, specFor.values());
+  const originalSpecs = new Map([...new Set(specFor.values())].map((spec) => [spec, snapshot(resolve(repo.cwd, spec))]));
 
   const baselineFiles = fast
     ? [...new Set([...specFor.values()].filter((spec) => exists(spec)))]
@@ -635,11 +619,10 @@ export async function runPipeline(args: PipelineArgs): Promise<RunSummary> {
   const coverageBefore = fast ? undefined : scopeCoverage(repo, baseline);
 
   const state = await loadState(repo, config.state_dir);
-  const skip = skipSet(state);
 
   const idiomPack = await loadIdiomPack(repo.idiomPackPath);
   const rules = rulesText(repo.runner, repo.disableRules);
-  const { backend, subscription, local, localModel, generator, repairer } = await createGenerators({
+  const gens = await createGenerators({
     config,
     repo,
     log,
@@ -647,23 +630,23 @@ export async function runPipeline(args: PipelineArgs): Promise<RunSummary> {
     backend: args.backend,
     wrapGenerator: args.wrapGenerator,
   });
+  return { exists, specFor, nearestFor, originalSpecs, baseline, coverageBefore, state, skip: skipSet(state), idiomPack, rules, ...stoppableGenerators(gens, watch) };
+}
+
+export async function runPipeline(args: PipelineArgs): Promise<RunSummary> {
+  return watched(args.abort, (watch) => runTargets(args, watch));
+}
+
+async function runTargets(args: PipelineArgs, watch: AbortWatch): Promise<RunSummary> {
+  const { config, repo, targets, dryRun, log } = args;
+  const fast = args.fast ?? false;
+  const started = Date.now();
+  const runner = stoppable(getRunner(repo.runner), watch);
+  let gens: Pick<Generators, "generator" | "repairer"> | undefined;
 
   /** Tokens this run has charged so far, across both models it may use. */
   const spentHere = (): number =>
-    totalTokens(readUsage(generator)) + (repairer === generator ? 0 : totalTokens(readUsage(repairer)));
-
-  const candidates: Candidate[] = [];
-  /** Which run-wide ceiling stopped this run early, if any. */
-  let limitHit: RunSummary["limitHit"];
-  /** Spec files an accepted whole-file candidate wrote to disk this run. */
-  const createdByRun = new Set<string>();
-  /** Directories those writes had to create, for dry-run cleanup. */
-  const createdDirs: string[] = [];
-  /** Spec files that may need restoring if this run does not commit its changes. */
-  const touchedSpecs = new Set<string>();
-  /** Spec files already holding an accepted test. Cleanup never takes these back. */
-  const persistedSpecs = new Set<string>();
-  let keepSpecChanges = false;
+    gens ? totalTokens(readUsage(gens.generator)) + (gens.repairer === gens.generator ? 0 : totalTokens(readUsage(gens.repairer))) : 0;
 
   // The journal is what survives a kill: it names the specs this run has already
   // written, so what is in the checkout afterwards can be explained without
@@ -685,15 +668,48 @@ export async function runPipeline(args: PipelineArgs): Promise<RunSummary> {
       log.warn({ journalFile, err: String(err) }, "could not write the run journal"),
     );
   };
+  const prepared = await prepare(args, runner, watch).catch((err: unknown) => {
+    if (err instanceof Stopped) return undefined;
+    throw err;
+  });
+  if (!prepared) {
+    await noteJournal("aborted");
+    log.warn({ repo: repo.name, signal: watch.signal() }, "run aborted before its first target");
+    return { repo: repo.name, targets, candidates: [], accepted: [], tokens: { ...emptyTokens }, aborted: watch.signal(), journal: journalFile, durationMs: Date.now() - started };
+  }
+  const { exists, specFor, nearestFor, originalSpecs, baseline, coverageBefore, state, skip, idiomPack, rules } = prepared;
+  const { backend, subscription, local, localModel, generator, repairer } = prepared;
+  gens = prepared;
+
+  const candidates: Candidate[] = [];
+  /** Which run-wide ceiling stopped this run early, if any. */
+  let limitHit: RunSummary["limitHit"];
+  /** Spec files an accepted whole-file candidate wrote to disk this run. */
+  const createdByRun = new Set<string>();
+  /** Directories those writes had to create, for dry-run cleanup. */
+  const createdDirs: string[] = [];
+  /** Spec files that may need restoring if this run does not commit its changes. */
+  const touchedSpecs = new Set<string>();
+  /** Spec files already holding an accepted test. Cleanup never takes these back. */
+  const persistedSpecs = new Set<string>();
+  /** A dry run's accepted tests are on disk only until it ends, so a signal takes them back. */
+  const dryRunGuards: (() => void)[] = [];
+  let keepSpecChanges = false;
+
   /** last-run.md and the candidate files: the record of what this run did, however it ended. */
   const writeRunReport = async (body: string): Promise<void> => {
     await mkdir(stateDir, { recursive: true });
     await writeFile(join(stateDir, "last-run.md"), body, "utf8");
     await writeCandidateFiles(join(stateDir, "candidates"), candidates);
   };
-  const watch = args.abort ?? watchForAbort();
+  /** Take back every spec that never became an accepted test on disk, then stop guarding it. */
+  const revertSpecs = async (): Promise<void> => {
+    const revert = [...touchedSpecs].filter((spec) => !persistedSpecs.has(spec));
+    if (revert.length > 0) await restoreSpecs(originalSpecs, revert, createdDirs, log);
+    for (const lift of dryRunGuards.splice(0)) lift();
+  };
 
-  try {
+  const gateTargets = async (): Promise<void> => {
     for (const target of targets) {
       if (watch.aborted()) break;
       // Between targets, never mid-candidate: the ceiling stops new work, it does
@@ -842,6 +858,7 @@ export async function runPipeline(args: PipelineArgs): Promise<RunSummary> {
             specBaseline,
             sourceRel: target,
             opts: { k: config.gate.k, timeoutMs: config.gate.timeout_ms },
+            abort: watch,
             mutation: {
               enabled: config.mutation.enabled,
               maxMutants: config.mutation.max_mutants,
@@ -852,15 +869,6 @@ export async function runPipeline(args: PipelineArgs): Promise<RunSummary> {
             },
           });
         };
-
-        // Everything the gate is about to change, so a signal can put it back
-        // synchronously: the spec it splices into and the source it mutates for
-        // the spot-check.
-        const absSpec = resolve(repo.cwd, candidate.specPath);
-        watch.guard([
-          { path: absSpec, original: existsSync(absSpec) ? await readFile(absSpec) : undefined },
-          { path: resolve(repo.cwd, target), original: await readFile(resolve(repo.cwd, target)) },
-        ]);
 
         let result = await gate(candidate);
         let finalCandidate = candidate;
@@ -878,9 +886,6 @@ export async function runPipeline(args: PipelineArgs): Promise<RunSummary> {
           result = repaired.result;
         }
 
-        // The gate restored what it touched. A signal from here on must not take
-        // back the test that is about to be written.
-        watch.guard([]);
         // The signal took the spec away while the gate was still running, and a
         // run without its spec fails, which reads as a planted bug caught. No
         // verdict from here can be trusted, so the candidate is neither kept nor
@@ -902,11 +907,15 @@ export async function runPipeline(args: PipelineArgs): Promise<RunSummary> {
           // covers, otherwise two tests for the same lines both look like gains.
           markCovered(baseline, target, result.delta?.newlyCovered ?? []);
           const spec = finalCandidate.specPath;
+          // No await between here and the write, so no signal can come before the
+          // file is guarded and the write after.
+          const original = originalSpecs.get(spec);
+          if (dryRun && original && !touchedSpecs.has(spec)) dryRunGuards.push(watch.guard([original]));
           touchedSpecs.add(spec);
 
           if (finalCandidate.wholeFile) {
             if (!createdByRun.has(spec)) {
-              const dirs = await writeCreatedSpec(repo.cwd, spec, finalCandidate.code);
+              const dirs = writeCreatedSpec(repo.cwd, spec, finalCandidate.code);
               createdByRun.add(spec);
               createdDirs.push(...dirs);
               log.info({ spec }, "spec file created on disk for the remaining segments");
@@ -972,11 +981,32 @@ export async function runPipeline(args: PipelineArgs): Promise<RunSummary> {
         );
       }
     }
+  };
 
-    const aborted = watch.signal();
+  try {
+    await gateTargets().catch((err: unknown) => {
+      if (!(err instanceof Stopped)) throw err;
+      log.info({ repo: repo.name, signal: err.signal }, "stopped by a signal, the candidate in hand is dropped");
+    });
+
+    const accepted = candidates.filter((c) => c.status === "accepted");
     /** Set when the accepted specs pass alone but fail together. */
     let verifyFailure: Error | undefined;
-    const accepted = candidates.filter((c) => c.status === "accepted");
+    // Every accepted test is already in its spec file, written as it was accepted.
+    // What is left is proving they still pass together, which an aborted run skips:
+    // the specs are staying on disk either way and the process is on its way out.
+    try {
+      await verifyAcceptedOutput(
+        repo,
+        runner,
+        [...new Set(accepted.map((c) => c.specPath))],
+        { k: config.gate.k, timeoutMs: config.gate.baseline_timeout_ms },
+        watch,
+      );
+    } catch (err) {
+      if (!(err instanceof Stopped)) verifyFailure = err instanceof Error ? err : new Error(String(err));
+    }
+    const aborted = watch.signal();
     // Generator and repairer can be different models, so price them separately
     // and only then add the dollars up.
     const perModel = [{ model: local ? localModel : config.anthropic.generator_model, tokens: readUsage(generator) }];
@@ -1003,23 +1033,11 @@ export async function runPipeline(args: PipelineArgs): Promise<RunSummary> {
     };
     if (args.limits) args.limits.spent += totalTokens(summary.tokens);
 
-    // Every accepted test is already in its spec file, written as it was accepted.
-    // What is left is proving they still pass together, which an aborted run skips:
-    // the specs are staying on disk either way and the process is on its way out.
     if (aborted) {
       log.warn(
         { repo: repo.name, signal: aborted, accepted: accepted.length },
         "run aborted, keeping the accepted specs and skipping the combined verification",
       );
-    } else {
-      try {
-        await verifyAcceptedOutput(repo, runner, [...new Set(accepted.map((c) => c.specPath))], {
-          k: config.gate.k,
-          timeoutMs: config.gate.baseline_timeout_ms,
-        });
-      } catch (err) {
-        verifyFailure = err instanceof Error ? err : new Error(String(err));
-      }
     }
     summary.durationMs = Date.now() - started;
     if (dryRun) log.info({ accepted: accepted.length }, "dry run, verified combined specs without keeping them");
@@ -1049,7 +1067,9 @@ export async function runPipeline(args: PipelineArgs): Promise<RunSummary> {
     // The report is written on an aborted run too: saying what was accepted is
     // the point of keeping the specs.
     await writeRunReport(prBody(summary));
-    await noteJournal(aborted ? "aborted" : "finished");
+    // Read again: a signal while the report was written still ends the run as stopped.
+    summary.aborted = watch.signal();
+    await noteJournal(summary.aborted ? "aborted" : "finished");
 
     return summary;
   } catch (err) {
@@ -1061,11 +1081,8 @@ export async function runPipeline(args: PipelineArgs): Promise<RunSummary> {
     if (!journalClosed) await noteJournal("aborted", err instanceof Error ? err.message : String(err));
     throw err;
   } finally {
-    watch.release();
-    // Only what never became an accepted test is rolled back. A dry run persists
-    // nothing, and a failed verification unpersists everything, so for those two
-    // this is still every spec the run touched.
-    const revert = [...touchedSpecs].filter((spec) => !persistedSpecs.has(spec));
-    if (!keepSpecChanges && revert.length > 0) await restoreSpecs(repo.cwd, originalSpecs, revert, createdDirs, log);
+    // A dry run persists nothing, and a failed verification unpersists everything,
+    // so for those two this is still every spec the run touched.
+    if (!keepSpecChanges) await revertSpecs();
   }
 }

@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { rollback, type AbortWatch, type Guarded } from "./abort.js";
+import { plant, snapshot, watchForAbort, type AbortWatch } from "./abort.js";
 import { specFileHash } from "./journal.js";
 import type { RuleViolation } from "./rules.js";
 import type { Candidate, CoverageDelta, GateResult, RepoConfig, RunResult, RunSummary, Segment } from "./types.js";
@@ -107,6 +107,11 @@ vi.mock("./generate.js", () => ({
   },
   dedupeCandidates: (list: Candidate[]) => h.dedupeCandidates(list),
 }));
+// Only what would reach a server is faked.
+vi.mock("./openai-compatible.js", () => ({
+  preflightOpenAICompatible: async () => undefined,
+  createOpenAICompatibleGenerator: () => ({ generate: (...a: unknown[]) => h.generate(...(a as [])), continueChat: vi.fn(), usage: () => h.usage() }),
+}));
 vi.mock("./gate.js", () => ({
   evaluate: (...a: unknown[]) => h.evaluate(...(a as [])),
   tailOf: (run: RunResult | undefined) => (run ? [run.stderr, run.stdout].filter(Boolean).join("\n") : undefined),
@@ -147,27 +152,12 @@ const SPEC2 = "spec/services/bar_spec.rb";
 const SOURCE_TEXT = "class Foo\n  def call\n    :ok\n  end\nend\n";
 const WHOLE_FILE_CODE = "RSpec.describe Foo do\n  it 'works' do\n  end\nend";
 
-/** An AbortWatch the test drives directly, so no real signal handler is installed. */
-function fakeWatch(): AbortWatch & { trip: (signal: NodeJS.Signals) => void; guards: Guarded[][] } {
-  let hit: NodeJS.Signals | undefined;
-  let files: Guarded[] = [];
-  const guards: Guarded[][] = [];
-  return {
-    guards,
-    aborted: () => hit !== undefined,
-    signal: () => hit,
-    guard: (next) => {
-      files = next;
-      guards.push(next);
-    },
-    release: () => undefined,
-    // The real rollback, so a test abort takes back exactly what a signal would.
-    trip: (signal) => {
-      hit = signal;
-      rollback(files);
-      files = [];
-    },
-  };
+/** The real watch on a source the test trips, so no real signal is sent. */
+function fakeWatch(): AbortWatch & { trip: (signal: NodeJS.Signals) => void } {
+  let handler: ((signal: NodeJS.Signals) => void) | undefined;
+  const watch = watchForAbort({ on: (_signal, h) => (handler = h), off: () => undefined });
+  // Once: a second signal would end the test process.
+  return { ...watch, trip: (signal) => void (watch.aborted() || handler?.(signal)) };
 }
 
 async function fixtureRepo(): Promise<RepoConfig> {
@@ -230,6 +220,7 @@ const delta: CoverageDelta = {
   after: { covered: 3, total: 5 },
 };
 
+const covered: RunResult = { ok: true, exitCode: 0, stdout: "", stderr: "", durationMs: 7, lcovPath: "/nowhere/lcov.info" };
 const accepted: GateResult = { status: "accepted", runs: [], delta };
 const failed: GateResult = { status: "test_failed", runs: [], error: "boom" };
 
@@ -254,7 +245,7 @@ beforeEach(() => {
   h.state.frozen = [];
   h.state.accepted = [];
   h.loadState.mockImplementation(async () => ({ version: 1, ...h.state }));
-  h.runnerRun.mockResolvedValue({ ok: true, exitCode: 0, stdout: "", stderr: "", durationMs: 7, lcovPath: "/nowhere/lcov.info" });
+  h.runnerRun.mockResolvedValue(covered);
   h.readLcov.mockResolvedValue(new Map());
   h.listSources.mockResolvedValue([]);
   h.buildSegments.mockReturnValue([segment(1)]);
@@ -824,10 +815,6 @@ describe("runPipeline", () => {
     expect(journal.status).toBe("aborted");
     expect(journal.accepted.map((e) => e.spec)).toEqual([SPEC]);
     expect(journal.accepted.map((e) => e.hash)).toEqual(["h1"]);
-    // The gate's in-flight files are guarded before it runs: the spec it splices
-    // into and the source the mutation spot-check rewrites.
-    expect(watch.guards[0]?.map((g) => g.path)).toEqual([join(repo.cwd, SPEC), join(repo.cwd, TARGET)]);
-    expect(watch.guards[0]?.[1]?.original).toEqual(Buffer.from(SOURCE_TEXT));
   });
 
   describe("a signal while a candidate is at the gate", () => {
@@ -909,16 +896,106 @@ describe("runPipeline", () => {
     expect(await readFile(join(repo.cwd, SPEC), "utf8")).toBe(`${WHOLE_FILE_CODE}\n`);
   });
 
-  it("guards the exact bytes of an existing spec that is not UTF-8", async () => {
+  it("starts no target and no model call after a signal in the first suite run, and closes the journal", async () => {
     const repo = await fixtureRepo();
-    const bytes = Buffer.from("# caf\xe9\nRSpec.describe Foo do\nend\n", "latin1");
-    await mkdir(join(repo.cwd, "spec/services"), { recursive: true });
-    await writeFile(join(repo.cwd, SPEC), bytes);
-    h.findNearestSpec.mockResolvedValue(SPEC);
-    h.generate.mockResolvedValue(candidate({ wholeFile: false }));
     const watch = fakeWatch();
-    await run(repo, { dryRun: true, abort: watch });
-    expect(watch.guards[0]?.[0]).toEqual({ path: join(repo.cwd, SPEC), original: bytes });
+    h.runnerRun.mockImplementation(async () => {
+      watch.trip("SIGHUP");
+      return covered;
+    });
+    const summary = await run(repo, { abort: watch });
+    expect(summary).toMatchObject({ aborted: "SIGHUP", accepted: [], candidates: [] });
+    expect(h.generate).not.toHaveBeenCalled();
+    expect(JSON.parse(await readFile(String(summary.journal), "utf8"))).toMatchObject({ status: "aborted", accepted: [] });
+  });
+
+  it("makes no model call after a signal in the spec's own baseline", async () => {
+    const repo = await fixtureRepo();
+    await mkdir(join(repo.cwd, "spec/services"), { recursive: true });
+    await writeFile(join(repo.cwd, SPEC), "RSpec.describe Foo do\nend\n");
+    h.findNearestSpec.mockResolvedValue(SPEC);
+    const watch = fakeWatch();
+    h.runnerRun.mockImplementation(async (...args: unknown[]) => {
+      if ((args[1] as { files: string[] }).files.length > 0) watch.trip("SIGINT");
+      return covered;
+    });
+    expect((await run(repo, { abort: watch })).aborted).toBe("SIGINT");
+    expect(h.generate).not.toHaveBeenCalled();
+  });
+
+  it("generates for no further segment after a signal when the backend takes them one at a time", async () => {
+    const repo = await fixtureRepo();
+    const watch = fakeWatch();
+    h.buildSegments.mockReturnValue([segment(1), segment(10), segment(20)]);
+    h.generate.mockImplementation(async () => {
+      watch.trip("SIGINT");
+      return candidate({});
+    });
+    const cfg = { generator: "openai-compatible", openai_compatible: { base_url: "http://127.0.0.1:1/v1", model: "m", concurrency: 1 } } as Partial<Config>;
+    await run(repo, { abort: watch, cfg });
+    expect(h.generate).toHaveBeenCalledTimes(1);
+    expect(h.evaluate).not.toHaveBeenCalled();
+  });
+
+  describe("a signal in the final combined check", () => {
+    const bytes = Buffer.from("# caf\xe9\nRSpec.describe Foo do\nend\n", "latin1");
+
+    async function finalCheck(dryRun: boolean) {
+      const repo = await fixtureRepo();
+      const spec = join(repo.cwd, SPEC);
+      await mkdir(join(repo.cwd, "spec/services"), { recursive: true });
+      await writeFile(spec, bytes);
+      h.findNearestSpec.mockResolvedValue(SPEC);
+      h.generate.mockResolvedValue(candidate({ wholeFile: false }));
+      h.evaluate.mockResolvedValue(accepted);
+      h.applyAccepted.mockImplementation(async () => {
+        await writeFile(spec, "accepted test\n");
+        return { written: [SPEC], skipped: [] };
+      });
+      const watch = fakeWatch();
+      const atSignal: Buffer[] = [];
+      h.runnerRun.mockImplementation(async (...args: unknown[]) => {
+        if ((args[1] as { coverage: boolean }).coverage) return covered;
+        watch.trip("SIGTERM");
+        atSignal.push(await readFile(spec));
+        // The signal took the tests away in a dry run, so the check fails on it.
+        return { ...covered, ok: false, exitCode: 1 };
+      });
+      return { summary: await run(repo, { dryRun, abort: watch }), atSignal, after: await readFile(spec) };
+    }
+
+    it("ends the run as stopped, keeps what was accepted and calls none of it a failure", async () => {
+      const { summary, after } = await finalCheck(false);
+      expect(summary).toMatchObject({ aborted: "SIGTERM", accepted: [{}] });
+      expect(JSON.parse(await readFile(String(summary.journal), "utf8"))).toMatchObject({ status: "aborted", accepted: [{ spec: SPEC }] });
+      expect(after.toString()).toBe("accepted test\n");
+    });
+
+    it("reads nothing into a validate command the signal broke", async () => {
+      const repo = { ...(await fixtureRepo()), validate: [["sh", "-c", "sleep 0.2; exit 1"]] };
+      const watch = fakeWatch();
+      h.runnerRun.mockImplementation(async (...args: unknown[]) => {
+        if (!(args[1] as { coverage: boolean }).coverage) setTimeout(() => watch.trip("SIGINT"), 50);
+        return covered;
+      });
+      expect(await run(repo, { abort: watch })).toMatchObject({ aborted: "SIGINT", accepted: [{}] });
+      expect(existsSync(join(repo.cwd, SPEC))).toBe(true);
+    });
+
+    it("still ends the run as stopped when it lands while the report is written", async () => {
+      const watch = fakeWatch();
+      h.prBody.mockImplementation(() => (watch.trip("SIGINT"), "PR BODY\n"));
+      const summary = await run(await fixtureRepo(), { abort: watch });
+      expect(summary.aborted).toBe("SIGINT");
+      expect(JSON.parse(await readFile(String(summary.journal), "utf8"))).toMatchObject({ status: "aborted", accepted: [{ spec: SPEC }] });
+    });
+
+    it("puts the exact bytes of the spec back at once in a dry run", async () => {
+      const { summary, atSignal, after } = await finalCheck(true);
+      expect(summary.aborted).toBe("SIGTERM");
+      expect(atSignal).toEqual([bytes]);
+      expect(after).toEqual(bytes);
+    });
   });
 
   it("journals an unexpected crash as aborted, with the error as the reason", async () => {
@@ -967,8 +1044,8 @@ describe("runPipeline", () => {
       if (gated === 1) return accepted;
       // Mid-gate when the signal lands: a mutant in the source and the candidate
       // spliced into a spec file that did not exist before this run.
-      await writeFile(join(repo.cwd, TARGET2), "class Bar # mutant\nend\n", "utf8");
-      await writeFile(join(repo.cwd, SPEC2), "candidate under test\n", "utf8");
+      plant(watch, snapshot(join(repo.cwd, SPEC2)), "candidate under test\n");
+      plant(watch, snapshot(join(repo.cwd, TARGET2)), "class Bar # mutant\nend\n");
       watch.trip("SIGINT");
       return failed;
     });

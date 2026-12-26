@@ -8,11 +8,12 @@
  * three reasons.
  */
 
-import { mkdir, writeFile } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import { mkdir, readdir, writeFile } from "node:fs/promises";
+import { dirname, join, relative, resolve } from "node:path";
+import { Stopped, watched, type AbortWatch } from "./abort.js";
 import { coveredTargets, openPrCover, type OpenPrCover } from "./backlog.js";
 import { refreshBase } from "./base.js";
-import type { Config } from "./config.js";
+import { stateDirFor, type Config } from "./config.js";
 import { mutationScore, prBody, prTitle, specQuality, type MutationScore, type SpecQuality } from "./emit.js";
 import { changedFiles, listSources, matchesSources, toCwdRelative } from "./git.js";
 import {
@@ -22,16 +23,20 @@ import {
   driftedSpecs,
   exploreBody,
   journalBody,
+  journalPath,
   journalTitle,
   provenRemovals,
+  readJournal,
   unhashedSpecs,
+  unopened,
+  writeJournal,
   type RunJournal,
 } from "./journal.js";
 import { ceilingHit, limitNote, totalTokens, type RunLimits } from "./limits.js";
 import type { Logger } from "./logger.js";
 import { orderTargetsByGap, orderTargetsByValue, RunFailed, runPipeline } from "./pipeline.js";
-import { dirtyPaths, openDraftPrs, specSizes } from "./pr.js";
-import type { Reverify } from "./reverify.js";
+import { dirtyPaths, openDraftPrs, PrNotOpened, specSizes, uncommittedOf } from "./pr.js";
+import type { Outcome, Reverify } from "./reverify.js";
 import { getRunner } from "./runners/index.js";
 import { movementLine } from "./scope.js";
 import type { RepoConfig, RunCoverage, RunSummary } from "./types.js";
@@ -49,6 +54,8 @@ export interface TargetArgs {
   cover?: OpenPrCover;
   /** Filled in with the targets `cover` dropped, so the run summary can say so. */
   excluded?: string[];
+  /** The command's signal watch. A signal while the targets are ordered ends that with `Stopped`. */
+  abort?: AbortWatch;
 }
 
 /** The sweep target list for one repo, ordered and capped. Shared by --repo and --all. */
@@ -82,7 +89,7 @@ export async function sweepTargets(args: TargetArgs): Promise<string[]> {
   // Order before the cap, or the cap decides which files matter by filename.
   if (order !== "glob" && targets.length > 1) {
     const rank = order === "value" ? orderTargetsByValue : orderTargetsByGap;
-    targets = await rank({ config, repo, targets, log, refreshBaseline: args.refreshBaseline });
+    targets = await rank({ config, repo, targets, log, refreshBaseline: args.refreshBaseline, abort: args.abort });
   }
   if (targets.length > limit) {
     log.info({ repo: repo.name, matched: targets.length, limit }, "capping targets at the limit");
@@ -108,6 +115,10 @@ export interface RepoReport {
   reason?: string;
   /** The signal that stopped this repo's run, when one did. */
   aborted?: string;
+  /** Set when accepted tests are still in the checkout and in no PR, from this run or an earlier one. `journal` opens it. */
+  unopened?: true;
+  /** Commands to run before `journal` can open it, in order, when the tests are not in the checkout itself. */
+  steps?: string[];
   /** Journal path, which names the accepted specs an aborted run left in the checkout. */
   journal?: string;
   /**
@@ -154,7 +165,7 @@ export interface SweepReport {
   mutation: MutationScore;
   ceilingHit?: string;
   /** Set when a signal stopped the sweep. The repos after that one never started. */
-  abortedBy?: string;
+  abortedBy?: NodeJS.Signals;
   repos: RepoReport[];
 }
 
@@ -202,6 +213,33 @@ export function totalMutation(repos: RepoReport[]): MutationScore {
 
 /** Run every sweepable repo in config order under one set of ceilings. */
 export async function sweepAll(args: SweepAllArgs): Promise<SweepReport> {
+  return watched(args.abort, (watch) => sweepRepos(args, watch));
+}
+
+/**
+ * The newest run whose files are what makes the checkout dirty, still as the run
+ * left them, so `pr --from` its journal is what cleans it.
+ */
+async function waitingJournal(config: Config, repo: RepoConfig, dirty: string[]): Promise<string | undefined> {
+  const dir = dirname(journalPath(stateDirFor(config, repo), ""));
+  const isDirty = (spec: string): boolean => {
+    const path = relative(repo.root, resolve(repo.cwd, spec));
+    // Git names a new directory, not the files in it.
+    return dirty.some((d) => d === path || (d.endsWith("/") && path.startsWith(d)));
+  };
+  for (const name of (await readdir(dir).catch(() => [])).sort().reverse()) {
+    const path = join(dir, name);
+    const journal = await readJournal(path).then(unopened, () => undefined);
+    if (journal?.repo !== repo.name || journal.status === "running") continue;
+    const audit = journal.kind === "audit";
+    const specs = audit ? Object.keys(journal.specHashes ?? {}) : journal.accepted.map((e) => e.spec);
+    if (specs.length === 0 || !specs.every(isDirty)) continue;
+    if ((await (audit ? driftedAuditSpecs : driftedSpecs)(repo.cwd, journal)).length === 0) return path;
+  }
+  return undefined;
+}
+
+async function sweepRepos(args: SweepAllArgs, watch: AbortWatch): Promise<SweepReport> {
   const { config, log, limits } = args;
   const runOne = args.runOne ?? runPipeline;
   const openPr = args.openPr ?? openDraftPrs;
@@ -210,11 +248,12 @@ export async function sweepAll(args: SweepAllArgs): Promise<SweepReport> {
   const started = Date.now();
   const repos: RepoReport[] = [];
   /** The signal that stopped a repo's run, which stops the sweep with it. */
-  let abortedBy: string | undefined;
+  let abortedBy: NodeJS.Signals | undefined;
 
   for (const repo of config.repos) {
     // A killed run ends the sweep: the process is going away, and starting the
     // next repo would only buy work it cannot finish.
+    abortedBy ??= watch.signal();
     if (abortedBy) break;
     const repoStarted = Date.now();
     /** This repo's finished run, kept so a failure after it still reports what the gate decided. */
@@ -249,10 +288,12 @@ export async function sweepAll(args: SweepAllArgs): Promise<SweepReport> {
       if (args.pr && !args.dryRun) {
         const already = await dirty(repo.root, [config.state_dir]);
         if (already.length > 0) {
+          const journal = await waitingJournal(config, repo, already);
           add({
             ...empty,
+            ...(journal ? { unopened: true, journal } : {}),
             status: "skipped",
-            reason: `checkout is dirty (${already.slice(0, 5).join(", ")}${already.length > 5 ? ", ..." : ""}), commit or stash before an unattended run`,
+            reason: `checkout is dirty (${already.slice(0, 5).join(", ")}${already.length > 5 ? ", ..." : ""}), ${journal ? "with tests of an earlier run that are in no pull request yet" : "commit or stash before an unattended run"}`,
           });
           continue;
         }
@@ -277,7 +318,7 @@ export async function sweepAll(args: SweepAllArgs): Promise<SweepReport> {
       // the loop is exercised without a `gh`.
       const cover = args.cover ?? (args.pr && !args.dryRun ? await openPrCover(repo) : undefined);
       const excluded: string[] = [];
-      const targets = await sweepTargets({ ...args, repo, cover, excluded });
+      const targets = await sweepTargets({ ...args, repo, cover, excluded, abort: watch });
       if (targets.length === 0) {
         const backlog = excluded.length > 0;
         add({
@@ -304,6 +345,7 @@ export async function sweepAll(args: SweepAllArgs): Promise<SweepReport> {
         refreshBaseline: args.refreshBaseline,
         baseSha,
         limits,
+        abort: watch,
       });
       ran = summary;
       abortedBy = summary.aborted;
@@ -332,25 +374,33 @@ export async function sweepAll(args: SweepAllArgs): Promise<SweepReport> {
       }
 
       const runner = getRunner(repo.runner);
-      const results: Reverify[] = [];
-      const urls = await openPr({
-        repo,
-        files: [...new Set(summary.accepted.map((c) => c.specPath))],
-        title: prTitle(summary),
-        body: prBody(summary),
-        maxLines: prMaxLines,
-        baseSha,
-        reverify: {
-          runSpec: (spec) =>
-            runner.run(repo, { files: [spec], coverage: false, timeoutMs: config.gate.timeout_ms, gate: true }),
-          maxCommits: config.sweep.reverify_max_commits,
-          pastDeadline: () => limits.deadlineAt !== undefined && Date.now() >= limits.deadlineAt,
-          results,
-        },
-      });
+      const results: Outcome[] = [];
+      const urls = await notingOpened(summary.journal, () =>
+        openPr({
+          repo,
+          files: [...new Set(summary.accepted.map((c) => c.specPath))],
+          title: prTitle(summary),
+          body: prBody(summary),
+          maxLines: prMaxLines,
+          baseSha,
+          abort: watch,
+          finishOnSignal: true,
+          reverify: {
+            runSpec: (spec) =>
+              runner.run(repo, { files: [spec], coverage: false, timeoutMs: config.gate.timeout_ms, gate: true }),
+            maxCommits: config.sweep.reverify_max_commits,
+            pastDeadline: () => limits.deadlineAt !== undefined && Date.now() >= limits.deadlineAt,
+            results,
+          },
+        }),
+      );
       log.info({ repo: repo.name, urls, parts: urls.length }, urls.length === 1 ? "draft PR opened" : "draft PRs opened");
       add({ ...base, status: "ran", prUrl: urls[0], prUrls: urls, reverify: mergeReverify(results) });
     } catch (err) {
+      if (err instanceof Stopped) {
+        add({ ...empty, status: "skipped", reason: err.message, aborted: err.signal });
+        continue;
+      }
       const reason = err instanceof Error ? err.message : String(err);
       log.error({ repo: repo.name, err: reason }, "repo failed, continuing with the next one");
       // A repo can fail after its candidates were gated: the combined specs did
@@ -364,6 +414,9 @@ export async function sweepAll(args: SweepAllArgs): Promise<SweepReport> {
         ...empty,
         ...(gated
           ? { targetsAttempted: gated.targets.length, tokens: totalTokens(gated.tokens), rejected: countRejected(gated) }
+          : {}),
+        ...(err instanceof PrNotOpened
+          ? { unopened: true, steps: err.steps, journal: err.journal, aborted: watch.signal(), prUrl: err.urls[0], prUrls: err.urls }
           : {}),
         status: "failed",
         reason,
@@ -380,7 +433,7 @@ export async function sweepAll(args: SweepAllArgs): Promise<SweepReport> {
     tokens: repos.reduce((sum, r) => sum + r.tokens, 0),
     mutation: totalMutation(repos),
     ceilingHit: limits.hit,
-    abortedBy,
+    abortedBy: abortedBy ?? watch.signal(),
     repos,
   };
 }
@@ -398,6 +451,7 @@ export function reportLines(report: SweepReport): string {
       `  ${r.status.padEnd(7)} ${r.repo}: ${r.accepted}/${r.targetsAttempted} accepted, ` +
         `${r.tokens.toLocaleString("en-US")} tokens${detail ? `, ${detail}` : ""}`,
     );
+    if (r.reverify?.skipped) out.push(`          tests not checked on the new base ${r.reverify.base.slice(0, 7)}: ${r.reverify.skipped}`);
     // Scoped, and said so, for the same reason the PR body scopes it: the
     // whole-report percentage is a different denominator, not a correction.
     if (r.coverage) out.push(`          ${movementLine(r.coverage.before, r.coverage.after)}`);
@@ -423,16 +477,39 @@ export async function writeReport(path: string, report: SweepReport): Promise<vo
   await writeFile(abs, `${JSON.stringify(report, null, 2)}\n`, "utf8");
 }
 
+/**
+ * Open the PRs of one run. When one does not open, the journal is told which files
+ * an earlier part did open, so `pr --from` opens the rest and nothing twice.
+ */
+async function notingOpened(path: string | undefined, open: () => Promise<string[]>): Promise<string[]> {
+  try {
+    return await open();
+  } catch (err) {
+    if (err instanceof PrNotOpened && path) {
+      err.journal = path;
+      if (err.opened.length > 0) {
+        const journal = await readJournal(path);
+        await writeJournal(path, { ...journal, opened: [...(journal.opened ?? []), ...err.opened] });
+      }
+    }
+    throw err;
+  }
+}
+
 export interface PrFromJournalArgs {
   config: Config;
   repo: RepoConfig;
   journal: RunJournal;
+  /** Where the journal was read from, when that is not the state directory. */
+  path?: string;
   log: Logger;
   /** Lines of accepted spec one PR may hold. Defaults to sweep.pr_max_lines. */
   prMaxLines?: number;
   /** Injected in tests so the path runs against a fixture checkout. */
   openPr?: typeof openDraftPrs;
   now?: Date;
+  /** The command's signal watch. A person who stopped the command gets no PR. */
+  abort?: AbortWatch;
 }
 
 /**
@@ -470,16 +547,21 @@ async function openAuditPrFromJournal(args: PrFromJournalArgs, openPr: typeof op
         lines: removals.filter((e) => e.spec === path).reduce((sum, e) => sum + (e.endLine - e.startLine + 1), 0),
       },
   );
+  // The changed specs are in the PR. Of the others, only what is committed may be named there.
+  const others = [...(journal.rewritten ?? []), ...(journal.kept ?? []), ...(journal.repair ?? [])].map((e) => e.spec).filter((spec) => !files.includes(spec));
+  const uncommitted = await uncommittedOf(repo.cwd, [...new Set(others)]);
   const urls = await openPr({
     repo,
     files,
     title: journalTitle(journal),
-    body: auditFixBody(journal),
+    body: auditFixBody(journal, uncommitted),
     maxLines: args.prMaxLines ?? config.sweep.pr_max_lines,
     sizes,
     baseSha: journal.baseSha,
     now: args.now,
-    suffixes: files.map((_, i) => (i === 0 ? "audit" : `audit-${i + 1}`)),
+    abort: args.abort,
+    // Random, since a branch of this journal may be on the remote already without a PR.
+    suffixes: files.map((_, i) => `${Math.random().toString(36).slice(2, 8)}-audit${i === 0 ? "" : `-${i + 1}`}`),
   });
   log.info({ repo: repo.name, journal: journal.id, urls, files: files.length }, "draft PR opened from an audit journal");
   return urls;
@@ -496,8 +578,19 @@ async function openAuditPrFromJournal(args: PrFromJournalArgs, openPr: typeof op
  * rather than quietly dropped from the file list.
  */
 export async function openPrFromJournal(args: PrFromJournalArgs): Promise<string[]> {
-  const { config, repo, journal, log } = args;
+  const { config, repo, abort } = args;
   const openPr = args.openPr ?? openDraftPrs;
+  const openUnlessStopped: typeof openDraftPrs = async (a) => {
+    const signal = abort?.signal();
+    if (signal) throw new PrNotOpened(`stopped by ${signal}`, "Nothing was pushed, and no pull request was opened.");
+    return openPr(a);
+  };
+  const path = args.path ?? journalPath(stateDirFor(config, repo), args.journal.id);
+  return notingOpened(path, () => openRest({ ...args, journal: unopened(args.journal) }, openUnlessStopped));
+}
+
+async function openRest(args: PrFromJournalArgs, openPr: typeof openDraftPrs): Promise<string[]> {
+  const { config, repo, journal, log } = args;
   if (journal.repo !== repo.name) {
     throw new Error(`journal ${journal.id} belongs to repo "${journal.repo}", not "${repo.name}".`);
   }
@@ -537,6 +630,7 @@ export async function openPrFromJournal(args: PrFromJournalArgs): Promise<string
     maxLines: args.prMaxLines ?? config.sweep.pr_max_lines,
     baseSha: journal.baseSha,
     now: args.now,
+    abort: args.abort,
   });
   log.info({ repo: repo.name, journal: journal.id, urls, files: files.length }, "draft PR opened from a run journal");
   return urls;

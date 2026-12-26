@@ -20,6 +20,7 @@ import { pathToFileURL } from "node:url";
 import pino from "pino";
 import { startApp, SESSION_COOKIE, SESSION_VALUE, type Writer } from "../fixtures/explore-app/app.js";
 import { replayGenerator, type ReplayCall } from "../fixtures/explore-app/replay.js";
+import { watchForAbort } from "../src/abort.js";
 import { findRepo, loadConfig } from "../src/config.js";
 import { runExplore, verdictLine, type ExploreSummary, type FlowVerdict } from "../src/explore-run.js";
 import { exploreBody, readJournal } from "../src/journal.js";
@@ -121,7 +122,7 @@ export async function runDemo<T>(inspect: (run: DemoRun) => Promise<T>, opts: De
         },
       },
       env,
-      abort: { aborted: () => false, signal: () => undefined, guard: () => {}, release: () => {} },
+      abort: watchForAbort({ on: () => undefined, off: () => undefined }),
     });
     const journalText = await readFile(summary.journal, "utf8");
     const body = exploreBody(await readJournal(summary.journal));

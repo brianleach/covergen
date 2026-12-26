@@ -88,12 +88,11 @@ const gaps = (repo: RepoConfig, runner: Runner, over: Partial<GapsArgs> = {}): P
   runGaps({ config, repo, log, limit: 0, limits: createLimits({}), runner, ...over });
 
 /** Stands in for `process`, so no test installs a real handler. */
-function fakeSignals(): { source: SignalSource; fire: (signal: NodeJS.Signals) => void; installed: () => number } {
+function fakeSignals(): { source: SignalSource; fire: (signal: NodeJS.Signals) => void } {
   const handlers = new Map<NodeJS.Signals, (signal: NodeJS.Signals) => void>();
   return {
     source: { on: (s, h) => handlers.set(s, h), off: (s) => handlers.delete(s) },
     fire: (signal) => handlers.get(signal)?.(signal),
-    installed: () => handlers.size,
   };
 }
 
@@ -241,7 +240,6 @@ describe("runGaps", () => {
     expect(during).toBe(CLEAN);
     expect(report).toMatchObject({ aborted: "SIGINT", planted: 0, untried: 4, gaps: [] });
     expect(calls.filter(planted)).toHaveLength(1);
-    expect(signals.installed()).toBe(0);
     expect(gapsMarkdown(report)).toContain("Stopped early by SIGINT: 4 bugs not judged.");
   });
 

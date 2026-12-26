@@ -1,21 +1,28 @@
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it, vi } from "vitest";
-import { loadConfig, type Config } from "./config.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { loadConfig, stateDirFor, type Config } from "./config.js";
+import { watchForAbort } from "./abort.js";
 import { ceilingHit, createLimits, parseCeiling, type RunLimits } from "./limits.js";
 import { createLogger } from "./logger.js";
-import { newJournal, specFileHash, type RunJournal } from "./journal.js";
-import { openDraftPrs, type CmdExec } from "./pr.js";
+import { journalPath, newJournal, readJournal, specFileHash, writeJournal, type RunJournal } from "./journal.js";
+import { openDraftPrs, PrNotOpened, type CmdExec } from "./pr.js";
 import { RunFailed } from "./pipeline.js";
 import { openPrFromJournal, reportLines, runFields, sweepAll, writeReport, type SweepAllArgs } from "./sweep.js";
 import type { Candidate, RepoConfig, RunSummary } from "./types.js";
 
 const log = createLogger({ level: "silent" });
 
+const made: string[] = [];
+afterEach(async () => {
+  for (const dir of made.splice(0)) await rm(dir, { recursive: true, force: true });
+});
+
 /** Three repos on disk, one of them marked `sweep: false`. */
 async function workspace(): Promise<Config> {
   const tmp = await mkdtemp(join(tmpdir(), "covergen-sweep-test-"));
+  made.push(tmp);
   for (const name of ["r1", "r2", "r3"]) {
     await mkdir(join(tmp, name, "src"), { recursive: true });
     await writeFile(join(tmp, name, "src", "a.ts"), "export const a = 1;\n", "utf8");
@@ -195,6 +202,41 @@ describe("sweepAll", () => {
     expect(a.openPr).toHaveBeenCalledTimes(1);
   });
 
+  it("names the journal to open when what makes the checkout dirty is an earlier run nobody opened", async () => {
+    const config = await workspace();
+    const r1 = config.repos[0] as RepoConfig;
+    const save = async (id: string, spec: string, over: Partial<RunJournal> = {}) => {
+      const path = journalPath(stateDirFor(config, r1), id);
+      const accepted = [{ spec, hash: "h", specHash: await specFileHash(r1.cwd, spec), source: "src/a.ts", newlyCovered: 1 }];
+      await writeJournal(path, { ...newJournal("r1", id), status: "finished", accepted, ...over });
+      return path;
+    };
+    const skipped = async (dirty: string[]) =>
+      (await sweepAll(args({ ...config, repos: [r1] }, { pr: true, dirty: vi.fn(async () => dirty) }))).repos[0];
+    await writeFile(join(r1.cwd, "src", "a.test.ts"), "// a\n");
+    await writeFile(join(r1.cwd, "src", "b.test.ts"), "// b\n");
+    const older = await save("1", "src/a.test.ts");
+    const newer = await save("2", "src/a.test.ts");
+    await save("3", "src/a.test.ts", { status: "running" });
+    await save("4", "src/a.test.ts", { opened: ["src/a.test.ts"] });
+    await save("5", "src/a.test.ts", { repo: "other" });
+    await save("6", "src/b.test.ts");
+    await writeFile(join(stateDirFor(config, r1), "runs", "7.json"), "{");
+
+    const named = { status: "skipped", unopened: true, journal: newer, reason: "checkout is dirty (src/a.test.ts), with tests of an earlier run that are in no pull request yet" };
+    expect(await skipped(["src/a.test.ts"])).toMatchObject(named);
+    expect(await skipped(["src/"])).toMatchObject({ journal: expect.stringMatching(/6\.json$/) });
+    await rm(newer);
+    expect(await skipped(["src/a.test.ts", "notes.txt"])).toMatchObject({ journal: older });
+    const audit = await save("8", "src/a.test.ts", { kind: "audit", accepted: [], specHashes: { "src/a.test.ts": await specFileHash(r1.cwd, "src/a.test.ts") as string } });
+    expect(await skipped(["src/a.test.ts"])).toMatchObject({ journal: audit });
+    // Edited since, so pr --from would refuse it.
+    await writeFile(join(r1.cwd, "src", "a.test.ts"), "// edited\n");
+    const plain = await skipped(["src/a.test.ts"]);
+    expect(plain).toMatchObject({ reason: "checkout is dirty (src/a.test.ts), commit or stash before an unattended run" });
+    expect(plain?.journal).toBeUndefined();
+  });
+
   it("says --pr did nothing on a dry run, because a dry run writes no files", async () => {
     const config = await workspace();
     const a = args(config, { pr: true, dryRun: true });
@@ -239,6 +281,66 @@ describe("sweepAll", () => {
       journal: "/repo/.covergen/runs/20260910T000000Z-abc123.json",
       prUrl: "https://github.com/example/repo/pull/1",
     });
+  });
+
+  it.each([
+    ["while the draft PR is opened", 1],
+    ["in a repo that then fails", 0],
+  ])("goes on to no other repo after a signal %s", async (_when, opened) => {
+    const config = await workspace();
+    let handler: ((signal: NodeJS.Signals) => void) | undefined;
+    const abort = watchForAbort({ on: (_signal, h) => (handler = h), off: () => undefined });
+    const runOne = vi.fn(async (a: { repo: { name: string } }) => {
+      if (opened) return summaryFor(a.repo.name, 1);
+      if (!abort.aborted()) handler?.("SIGINT");
+      throw new Error("the runner is gone");
+    });
+    const openPr = vi.fn(async () => {
+      if (!abort.aborted()) handler?.("SIGINT");
+      return ["https://github.com/example/repo/pull/1"];
+    });
+    const report = await sweepAll(args(config, { pr: true, abort, runOne: runOne as unknown as SweepAllArgs["runOne"], openPr: openPr as unknown as typeof openDraftPrs }));
+    expect(runOne).toHaveBeenCalledTimes(1);
+    expect(openPr).toHaveBeenCalledTimes(opened);
+    expect(report).toMatchObject({ abortedBy: "SIGINT", repos: [{ repo: "r1", status: opened ? "ran" : "failed" }] });
+  });
+
+  it("reports a signal that lands while the last repo's PR is opened", async () => {
+    const config = await workspace();
+    let handler: ((signal: NodeJS.Signals) => void) | undefined;
+    const abort = watchForAbort({ on: (_signal, h) => (handler = h), off: () => undefined });
+    const openPr = (async () => (handler?.("SIGINT"), ["u"])) as unknown as typeof openDraftPrs;
+    const report = await sweepAll(args({ ...config, repos: config.repos.slice(0, 1) }, { pr: true, abort, openPr }));
+    expect(report).toMatchObject({ abortedBy: "SIGINT", repos: [{ repo: "r1", status: "ran", prUrl: "u" }] });
+  });
+
+  it("names the journal that opens the PR later when one part of it did not open", async () => {
+    const config = await workspace();
+    const r1 = config.repos[0] as RepoConfig;
+    const path = journalPath(stateDirFor(config, r1), "j");
+    await writeJournal(path, { ...newJournal("r1", "j"), opened: ["src/before.test.ts"] });
+    const openPr = vi.fn(async (a: Parameters<typeof openDraftPrs>[0]) => {
+      if (a.repo.name !== "r1") return ["https://example.test/pr/2"];
+      throw Object.assign(new PrNotOpened("git push failed", "Nothing was pushed."), { urls: ["https://example.test/pr/1"], opened: ["src/a0.test.ts"] });
+    });
+    const runOne = vi.fn(async (a: { repo: { name: string } }) => ({ ...summaryFor(a.repo.name, 2), journal: path }));
+    const report = await sweepAll(args(config, { pr: true, openPr: openPr as unknown as typeof openDraftPrs, runOne: runOne as unknown as SweepAllArgs["runOne"] }));
+    expect(openPr.mock.calls[0]?.[0]).toMatchObject({ finishOnSignal: true, abort: { aborted: expect.any(Function) } });
+    expect(report.repos[0]).toMatchObject({ status: "failed", unopened: true, journal: path, reason: "git push failed. Nothing was pushed.", prUrls: ["https://example.test/pr/1"] });
+    expect(report.repos[1]).toMatchObject({ status: "ran", prUrl: "https://example.test/pr/2" });
+    expect((await readJournal(path)).opened).toEqual(["src/before.test.ts", "src/a0.test.ts"]);
+  });
+
+  it("runs nothing in a repo when the signal lands while its targets are ordered", async () => {
+    const config = await workspace();
+    let handler: ((signal: NodeJS.Signals) => void) | undefined;
+    const abort = watchForAbort({ on: (_signal, h) => (handler = h), off: () => undefined });
+    // Two files, so there is an order to find, which starts with a suite run.
+    await writeFile(join(config.repos[0]?.cwd ?? "", "src", "b.ts"), "export const b = 1;\n");
+    const a = args(config, { abort, order: "gap", pr: true, dirty: async () => (handler?.("SIGHUP"), []) });
+    const report = await sweepAll(a);
+    expect(a.runOne).not.toHaveBeenCalled();
+    expect(report).toMatchObject({ abortedBy: "SIGHUP", repos: [{ repo: "r1", status: "skipped", reason: "stopped by SIGHUP" }] });
   });
 
   it("writes a JSON report with a row per repo", async () => {
@@ -440,11 +542,16 @@ describe("openPrFromJournal", () => {
 
   /** Stands in for git and for `gh`, which would otherwise need a remote and a login. */
   function fakeExec(calls: string[][]): CmdExec {
+    let on = "main";
     return async (command, args) => {
       calls.push([command, ...args]);
+      if (args[0] === "checkout") on = args[1] === "-b" ? (args[2] ?? "") : (args[1] ?? "");
       if (command === "gh") return { stdout: "https://github.com/example/repo/pull/7\n", stderr: "", exitCode: 0 };
       if (args[0] === "symbolic-ref") return { stdout: "refs/remotes/origin/main\n", stderr: "", exitCode: 0 };
-      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "main\n", stderr: "", exitCode: 0 };
+      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: `${on}\n`, stderr: "", exitCode: 0 };
+      // One commit for every question, so the branch holds covergen's commit on the base it was cut from.
+      if (args[0] === "rev-parse") return { stdout: "1234567\n", stderr: "", exitCode: 0 };
+      if (args[0] === "commit") return { stdout: "[branch 1234567] title\n", stderr: "", exitCode: 0 };
       return { stdout: "", stderr: "", exitCode: 0 };
     };
   }
@@ -465,6 +572,26 @@ describe("openPrFromJournal", () => {
     const created = calls.find((c) => c[0] === "gh") ?? [];
     expect(created).toContain("--draft");
     expect(created[created.indexOf("--title") + 1]).toBe("covergen: 2 tests accepted in r1");
+  });
+
+  it("opens nothing once a signal has arrived, and names the journal", async () => {
+    const { config, repo, journal } = await killedRun();
+    let handler: ((signal: NodeJS.Signals) => void) | undefined;
+    const abort = watchForAbort({ on: (_signal, h) => (handler = h), off: () => undefined });
+    handler?.("SIGTERM");
+    const openPr = vi.fn();
+    const err = await openPrFromJournal({ config, repo, journal, log, abort, openPr }).catch((e: unknown) => e);
+    expect(openPr).not.toHaveBeenCalled();
+    expect(err).toBeInstanceOf(PrNotOpened);
+    expect(err).toMatchObject({ message: "stopped by SIGTERM. Nothing was pushed, and no pull request was opened.", journal: journalPath(stateDirFor(config, repo), journal.id) });
+  });
+
+  it("opens only what an earlier attempt did not", async () => {
+    const { config, repo, journal } = await killedRun();
+    await rm(join(repo.cwd, SPECS[0] as string));
+    const openPr = vi.fn(async (_args: Parameters<typeof openDraftPrs>[0]) => ["u"]);
+    await openPrFromJournal({ config, repo, journal: { ...journal, opened: [SPECS[0] as string] }, log, openPr });
+    expect(openPr.mock.calls[0]?.[0]).toMatchObject({ files: [SPECS[1]], title: "covergen: 1 test accepted in r1" });
   });
 
   it("refuses a journal whose spec changed since the run wrote it", async () => {

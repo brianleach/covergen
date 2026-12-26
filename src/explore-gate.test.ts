@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { watchForAbort } from "./abort.js";
 import { buildFlows } from "./explore.js";
 import type { Flow, PageSnapshot } from "./explore.js";
 import { evaluateFlow, REMOVED_MARKER, scrubEnvValues, withoutLines } from "./explore-gate.js";
@@ -107,6 +108,7 @@ function args(cwd: string, code: string, exec: ExecFn, extra: Partial<FlowGateAr
     acceptedThisRun: [],
     baseUrl: BASE,
     storageStatePath: STATE,
+    abort: watchForAbort({ on: () => undefined, off: () => undefined }),
     exec,
     ...extra,
   };

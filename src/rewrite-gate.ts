@@ -21,12 +21,13 @@
  *
  * The span of the original case is resolved again by name from the spec file
  * at call time, never taken from the report, since the file may have changed.
- * The spec file and every source file are restored byte for byte in a finally,
- * sources before the spec, whatever the outcome, a thrown runner error included.
+ * The spec file and every source file are restored byte for byte, sources before
+ * the spec, whatever the outcome, a thrown runner error and a signal included.
  */
 
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { plant, snapshot, type AbortWatch } from "./abort.js";
 import { sortedKeys, sourceLines, type AuditedCase } from "./audit.js";
 import { classifyFailure, MUTANT_ATTEMPT_FACTOR, mutantCompiled, mutationShortfall, tailOf } from "./gate.js";
 import { discardCoverageDir, readLcov } from "./lcov.js";
@@ -87,6 +88,8 @@ export interface RewriteArgs {
   code: string;
   opts: GateOptions;
   mutation: RewriteMutationOptions;
+  /** Puts the spec and the sources back on a signal, and ends the gate with `Stopped`. */
+  abort: AbortWatch;
   /** Injected in tests. Runs repo.validate commands. */
   exec?: typeof runCommand;
 }
@@ -131,7 +134,7 @@ function linesByFile(keys: Iterable<string>): Map<string, number[]> {
 }
 
 export async function evaluateRewrite(args: RewriteArgs): Promise<RewriteGateResult> {
-  const { repo, runner, target, code, opts, mutation } = args;
+  const { repo, runner, target, code, opts, mutation, abort } = args;
   const exec = args.exec ?? runCommand;
   const runs: RunResult[] = [];
   let covered: string[] = [];
@@ -147,8 +150,9 @@ export async function evaluateRewrite(args: RewriteArgs): Promise<RewriteGateRes
 
   // 2. Find the original case again by name, in the file as it is now.
   const absSpec = join(repo.cwd, target.spec);
-  const originalBytes = await readFile(absSpec);
-  const text = originalBytes.toString("utf8");
+  const spec = snapshot(absSpec);
+  if (spec.original === undefined) throw new Error(`${target.spec} is gone, so no case of it can be rewritten`);
+  const text = spec.original.toString("utf8");
   const lines = text.split(/\r?\n/);
   const named = (await runner.listCases(repo, target.spec)).filter((c) => c.name === target.case);
   if (named.length !== 1) {
@@ -163,10 +167,8 @@ export async function evaluateRewrite(args: RewriteArgs): Promise<RewriteGateRes
   const span = blockSpanAt(target.spec, lines, opening);
   if (!span) throw new Error(`cannot bound the case "${target.case}" at ${target.spec}:${opening}, so it cannot be rewritten`);
 
-  const sourceOriginals = new Map<string, Buffer>();
+  const replaced = plant(abort, spec, replaceCase(text, span, code, leadingSpace(lines[span.start - 1] ?? "")));
   try {
-    await writeFile(absSpec, replaceCase(text, span, code, leadingSpace(lines[span.start - 1] ?? "")), "utf8");
-
     // 3. Shape: one case at the replaced span, under the original's name.
     const newEnd = span.start + replacedLineCount(code) - 1;
     const inSpan = (await runner.listCases(repo, target.spec)).filter((c) => c.line >= span.start && c.line <= newEnd);
@@ -267,31 +269,25 @@ export async function evaluateRewrite(args: RewriteArgs): Promise<RewriteGateRes
     let freshTried = 0;
     const caughtIds: string[] = [];
     const survivors: MutationSummary["survivors"] = [];
-    try {
-      const plant = async (bug: ReplantedMutant): Promise<boolean> => {
-        const abs = join(repo.cwd, bug.path);
-        if (!sourceOriginals.has(bug.path)) sourceOriginals.set(bug.path, await readFile(abs));
-        await writeFile(abs, bug.mutant.source, "utf8");
-        try {
-          const run = await caseRun(false, mutation.timeoutMs);
-          runs.push(run);
-          // A bug the parser rejected says nothing about the test, as in the unit gate.
-          if (!mutantCompiled(run)) return false;
-          tried += 1;
-          if (run.ok) survivors.push({ id: bug.id, line: bug.mutant.line, description: bug.mutant.description });
-          else caughtIds.push(bug.id);
-          return true;
-        } finally {
-          await writeFile(abs, sourceOriginals.get(bug.path) as Buffer);
-        }
-      };
-      for (const bug of replanted.mutants) await plant(bug);
-      for (const bug of fresh) {
-        if (freshTried >= mutation.maxMutants) break;
-        if (await plant(bug)) freshTried += 1;
+    const compiles = async (bug: ReplantedMutant): Promise<boolean> => {
+      const planted = plant(abort, snapshot(join(repo.cwd, bug.path)), bug.mutant.source);
+      try {
+        const run = await caseRun(false, mutation.timeoutMs);
+        runs.push(run);
+        // A bug the parser rejected says nothing about the test, as in the unit gate.
+        if (!mutantCompiled(run)) return false;
+        tried += 1;
+        if (run.ok) survivors.push({ id: bug.id, line: bug.mutant.line, description: bug.mutant.description });
+        else caughtIds.push(bug.id);
+        return true;
+      } finally {
+        planted.undo();
       }
-    } finally {
-      for (const [path, bytes] of sourceOriginals) await writeFile(join(repo.cwd, path), bytes);
+    };
+    for (const bug of replanted.mutants) await compiles(bug);
+    for (const bug of fresh) {
+      if (freshTried >= mutation.maxMutants) break;
+      if (await compiles(bug)) freshTried += 1;
     }
 
     // 10. Judge the whole set.
@@ -326,8 +322,6 @@ export async function evaluateRewrite(args: RewriteArgs): Promise<RewriteGateRes
     }
     return { status: "accepted", runs, covered, mutation: summary };
   } finally {
-    // Sources first (already done above when the spot-check ran), then the spec.
-    for (const [path, bytes] of sourceOriginals) await writeFile(join(repo.cwd, path), bytes);
-    await writeFile(absSpec, originalBytes);
+    replaced.undo();
   }
 }

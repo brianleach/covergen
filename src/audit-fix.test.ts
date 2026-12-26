@@ -14,7 +14,7 @@ import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { watchForAbort, type SignalSource } from "./abort.js";
+import { watchForAbort, type AbortWatch, type SignalSource } from "./abort.js";
 import type { AuditReport, AuditedCase } from "./audit.js";
 import { AuditFixRefused, auditFixLines, planFixes, runAuditFix, type AuditFixSummary } from "./audit-fix.js";
 import { auditCommand, EXIT_ERROR, EXIT_NONE_ACCEPTED, EXIT_OK, type AuditOpts } from "./cli.js";
@@ -27,7 +27,7 @@ import { createLogger } from "./logger.js";
 import type { CmdExec } from "./pr.js";
 import { planRemovals, type RemovalOutcome } from "./removal.js";
 import { casesIn, jsCases } from "./runners/cases.js";
-import type { PromptBlocks, PromptMessage, RepoConfig, RunResult, Runner } from "./types.js";
+import type { PromptBlocks, PromptMessage, RepoConfig, RunOptions, RunResult, Runner } from "./types.js";
 
 const log = createLogger({ level: "silent" });
 const FIXTURES = resolve(import.meta.dirname, "..", "fixtures");
@@ -216,6 +216,10 @@ interface Opts {
   limits?: ReturnType<typeof createLimits>;
   exec?: CmdExec;
   abortOnCall?: number;
+  /** Fire the signal during the first run this is true of. */
+  abortOnRun?: (opts: RunOptions, spec: string) => boolean;
+  /** Fire the signal on this listing of a spec's cases. */
+  abortOnList?: number;
   resume?: string;
 }
 
@@ -227,6 +231,23 @@ async function fix(opts: Opts = {}) {
   const { generator, calls } = scriptedGenerator(opts.replies ?? [highRewrite.code, exportsRewrite.code], (n) => {
     if (n === opts.abortOnCall) signals.fire("SIGINT");
   });
+  const watch = watchForAbort(signals);
+  let runsAfter = 0;
+  let listings = 0;
+  const inner = stubRunner(repo, pristine);
+  const runner: Runner = {
+    ...inner,
+    listCases: async (r, spec) => {
+      listings += 1;
+      if (listings === opts.abortOnList) signals.fire("SIGINT");
+      return casesIn(r, spec, jsCases);
+    },
+    run: async (r, o) => {
+      if (watch.aborted()) runsAfter += 1;
+      else if (opts.abortOnRun?.(o, await readFile(join(repo.cwd, SPEC), "utf8"))) signals.fire("SIGINT");
+      return inner.run(r, o);
+    },
+  };
   const summary = await runAuditFix({
     config,
     repo,
@@ -235,12 +256,12 @@ async function fix(opts: Opts = {}) {
     limits: opts.limits ?? createLimits({}),
     maxFixes: opts.maxFixes ?? 10,
     generators: { generator: generator as never, repairer: generator as never },
-    runner: stubRunner(repo, pristine),
+    runner,
     exec: opts.exec ?? clean,
-    abort: watchForAbort(signals),
+    abort: watch,
     resume: opts.resume,
   });
-  return { repo, summary, calls: calls(), spec: await readFile(join(repo.cwd, SPEC), "utf8"), source: await readFile(join(repo.cwd, SOURCE), "utf8"), pristine };
+  return { repo, summary, calls: calls(), runsAfter, spec: await readFile(join(repo.cwd, SPEC), "utf8"), source: await readFile(join(repo.cwd, SOURCE), "utf8"), pristine };
 }
 
 const journalOf = async (s: AuditFixSummary): Promise<RunJournal> => readJournal(s.journal);
@@ -411,6 +432,30 @@ describe("runAuditFix", () => {
     expect(journal.removed).toEqual(wholeJournal.removed);
     expect(journal.specHashes).toEqual(wholeJournal.specHashes);
     expect(auditFixLines(resumed.summary).replaceAll(resumed.summary.journal, "J")).toBe(auditFixLines(whole.summary).replaceAll(whole.summary.journal, "J"));
+  });
+
+  it("pays for no further model call after a signal while a rewrite is judged, and counts what it spent", async () => {
+    const cut = await fix({ abortOnRun: (_o, spec) => spec.includes(marker(highRewrite)) });
+    expect(cut.calls).toBe(1);
+    expect(cut.runsAfter).toBe(0);
+    expect(cut.summary).toMatchObject({ status: "aborted", aborted: "SIGINT", rewritten: [], removed: [], tokens: 110 });
+    expect(cut.spec).toBe(await fixtureSpec());
+    expect(cut.source).toBe(cut.pristine);
+  });
+
+  it("makes no model call after a signal while the cases of the spec are listed", async () => {
+    const cut = await fix({ abortOnList: 2 });
+    expect(cut.calls).toBe(0);
+    expect(cut.summary).toMatchObject({ status: "aborted", rewritten: [], tokens: 0 });
+  });
+
+  it("puts a cut back that a signal caught before it was proven, so the journal and the spec agree", async () => {
+    const cut = await fix({ abortOnRun: (o, spec) => o.coverage && o.files.length === 0 && !spec.includes(REDUNDANT) });
+    expect(cut.summary).toMatchObject({ status: "aborted", aborted: "SIGINT", removed: [] });
+    expect(cut.summary.rewritten.map((r) => r.status)).toEqual(["accepted", "accepted"]);
+    expect((await journalOf(cut.summary)).removed).toBeUndefined();
+    expect(cut.spec).toContain(REDUNDANT);
+    expect(cut.spec).toContain(marker(highRewrite));
   });
 
   it("closes the journal aborted with the error when the run throws", async () => {
@@ -595,6 +640,39 @@ describe("auditCommand", () => {
     });
     expect(code).toBe(EXIT_OK);
     expect(c.out.join("")).toBe(`${auditMarkdown(report())}\nWritten to ${join(stateDirFor(baseConfig, repo), "audit.md")}\n`);
+  });
+
+  it("ends on a signal with no report, starts neither the fix nor the removal, and says so in the exit code", async () => {
+    const repo = await checkout();
+    const never = async (): Promise<never> => {
+      throw new Error("nothing may start after the signal");
+    };
+    const stop = async (signal: NodeJS.Signals, over: Partial<AuditOpts>) => {
+      const signals = fakeSignals();
+      const c = capture();
+      const audit = async (a: { abort?: AbortWatch }) => {
+        signals.fire(signal);
+        a.abort?.check();
+        return report();
+      };
+      const code = await auditCommand({ config: baseConfig, repo, log, opts: opts(over), audit, removal: never, fix: never, abort: watchForAbort(signals), out: c.o, err: c.e });
+      expect(c.out).toEqual([]);
+      expect(c.err.join("")).toBe(`Stopped by ${signal}. Every file this command was changing was put back.\n`);
+      return code;
+    };
+    expect(await stop("SIGINT", {})).toBe(130);
+    expect(await stop("SIGTERM", {})).toBe(143);
+    expect(await stop("SIGHUP", { deep: true })).toBe(129);
+    expect(await stop("SIGTERM", { pr: true })).toBe(143);
+    expect(await stop("SIGTERM", { fix: true })).toBe(130);
+    expect(existsSync(join(stateDirFor(baseConfig, repo), "audit.md"))).toBe(false);
+  });
+
+  it("exits by the signal that lands once the audit is done", async () => {
+    const repo = await checkout();
+    const signals = fakeSignals();
+    const audit = async () => (signals.fire("SIGTERM"), report());
+    expect(await auditCommand({ config: baseConfig, repo, log, opts: opts(), audit, fix: noFix, abort: watchForAbort(signals), out: () => undefined, err: () => undefined })).toBe(143);
   });
 
   it("prints audit --pr output exactly as before", async () => {

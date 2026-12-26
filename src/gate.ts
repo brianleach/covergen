@@ -7,14 +7,14 @@
  * covers. Every other outcome is a named failure the repair loop can act on.
  *
  * The spec file is always restored. The original bytes are captured before the
- * write and put back in a finally block; a file we created is deleted outright.
- * The source file is restored the same way, in its own inner finally, so it goes
- * back before the spec does.
+ * write and put back in a finally block, or by the signal handler; a file we
+ * created is deleted outright. The source file is restored the same way after each
+ * planted bug, so it goes back before the spec does.
  */
 
-import { existsSync } from "node:fs";
-import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { plant, snapshot, type AbortWatch } from "./abort.js";
 import { diffCoverage, discardCoverageDir, readLcov } from "./lcov.js";
 import { generateMutants } from "./mutate.js";
 import { runCommand } from "./runners/exec.js";
@@ -165,6 +165,8 @@ export interface EvaluateArgs {
   /** Source file under test, relative to repo.cwd. */
   sourceRel: string;
   opts: GateOptions;
+  /** Puts the spec and the source back on a signal, and ends the gate with `Stopped`. */
+  abort: AbortWatch;
   /** Injected in tests. Runs repo.validate commands. */
   exec?: typeof runCommand;
   /**
@@ -193,11 +195,13 @@ export interface EvaluateArgs {
 export const MUTANT_ATTEMPT_FACTOR = 3;
 
 export async function evaluate(args: EvaluateArgs): Promise<GateResult> {
-  const { repo, runner, candidate, baseline, sourceRel, opts } = args;
+  const { repo, runner, candidate, baseline, sourceRel, opts, abort } = args;
   const specBaseline = args.specBaseline ?? baseline;
   const exec = args.exec ?? runCommand;
   const absSpec = join(repo.cwd, candidate.specPath);
-  const existed = existsSync(absSpec);
+  // Kept as bytes: a file that is not UTF-8 does not survive being decoded and written back.
+  const spec = snapshot(absSpec);
+  const existed = spec.original !== undefined;
 
   if (candidate.wholeFile && existed) {
     return {
@@ -214,19 +218,14 @@ export async function evaluate(args: EvaluateArgs): Promise<GateResult> {
     };
   }
 
-  // Kept as bytes: a file that is not UTF-8 does not survive being decoded and written back.
-  const originalBytes = existed ? await readFile(absSpec) : undefined;
-  const original = originalBytes?.toString("utf8");
   const runs: RunResult[] = [];
-
+  const next = candidate.wholeFile
+    ? candidate.code.replace(/\s+$/, "") + "\n"
+    : spliceBlock(spec.original?.toString("utf8") ?? "", candidate.code, repo.runner);
+  // A brand new spec may land in a directory the repo does not have yet.
+  if (!existed) await mkdir(dirname(absSpec), { recursive: true });
+  const spliced = plant(abort, spec, next);
   try {
-    const next = candidate.wholeFile
-      ? candidate.code.replace(/\s+$/, "") + "\n"
-      : spliceBlock(original ?? "", candidate.code, repo.runner);
-    // A brand new spec may land in a directory the repo does not have yet.
-    if (!existed) await mkdir(dirname(absSpec), { recursive: true });
-    await writeFile(absSpec, next, "utf8");
-
     // A per-runner check on the written file, before anything is run. gofmt is
     // the case: a Go project treats unformatted code as a failure, and finding
     // that out after three passing runs would be three runs wasted.
@@ -307,13 +306,10 @@ export async function evaluate(args: EvaluateArgs): Promise<GateResult> {
     const mutation = args.mutation;
     if (!mutation?.enabled) return { status: "accepted", runs, delta };
 
-    const absSource = join(repo.cwd, sourceRel);
-    let originalSource: Buffer;
-    try {
-      originalSource = await readFile(absSource);
-    } catch {
-      // No readable source means nothing to mutate. Do not fail an otherwise
-      // good candidate over it.
+    // No readable source means nothing to mutate. Do not fail an otherwise good
+    // candidate over it.
+    const source = readable(join(repo.cwd, sourceRel));
+    if (source?.original === undefined) {
       return { status: "accepted", runs, delta, mutation: { tried: 0, killed: 0, survivors: [] } };
     }
 
@@ -324,7 +320,7 @@ export async function evaluate(args: EvaluateArgs): Promise<GateResult> {
     const mutants = generateMutants({
       path: sourceRel,
       language: repo.language,
-      source: originalSource.toString("utf8"),
+      source: source.original.toString("utf8"),
       lines: delta.newlyCovered,
       max: mutation.maxMutants * MUTANT_ATTEMPT_FACTOR,
     });
@@ -332,30 +328,29 @@ export async function evaluate(args: EvaluateArgs): Promise<GateResult> {
     let killed = 0;
     let tried = 0;
     const survivors: MutationSummary["survivors"] = [];
-    try {
-      for (const mutant of mutants) {
-        if (tried >= mutation.maxMutants) break;
-        await writeFile(absSource, mutant.source, "utf8");
-        const run = await runner.run(repo, {
+    for (const mutant of mutants) {
+      if (tried >= mutation.maxMutants) break;
+      const bug = plant(abort, source, mutant.source);
+      let run: RunResult;
+      try {
+        run = await runner.run(repo, {
           files: [candidate.specPath],
           coverage: false,
           timeoutMs: mutation.timeoutMs,
           env,
           gate: true,
         });
-        runs.push(run);
-        // Not applicable, not killed: a mutant the parser rejected is dropped from
-        // the count rather than scored, the way a build failure is not a test result.
-        if (!mutantCompiled(run)) continue;
-        tried += 1;
-        // A failing run is the good outcome: the test noticed the broken code.
-        if (run.ok) survivors.push({ id: mutant.id, line: mutant.line, description: mutant.description });
-        else killed += 1;
+      } finally {
+        bug.undo();
       }
-    } finally {
-      // Restore the source before the outer finally restores the spec, so the
-      // tree is never left with a mutant in it.
-      await writeFile(absSource, originalSource);
+      runs.push(run);
+      // Not applicable, not killed: a mutant the parser rejected is dropped from
+      // the count rather than scored, the way a build failure is not a test result.
+      if (!mutantCompiled(run)) continue;
+      tried += 1;
+      // A failing run is the good outcome: the test noticed the broken code.
+      if (run.ok) survivors.push({ id: mutant.id, line: mutant.line, description: mutant.description });
+      else killed += 1;
     }
 
     const summary: MutationSummary = { tried, killed, survivors };
@@ -383,10 +378,14 @@ export async function evaluate(args: EvaluateArgs): Promise<GateResult> {
     }
     return { status: "accepted", runs, delta, mutation: summary };
   } finally {
-    if (originalBytes === undefined) {
-      await unlink(absSpec).catch(() => {});
-    } else {
-      await writeFile(absSpec, originalBytes);
-    }
+    spliced.undo();
+  }
+}
+
+function readable(path: string): ReturnType<typeof snapshot> | undefined {
+  try {
+    return snapshot(path);
+  } catch {
+    return undefined;
   }
 }

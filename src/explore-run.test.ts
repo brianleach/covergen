@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pino } from "pino";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { EXIT_ABORTED, type AbortWatch } from "./abort.js";
+import { EXIT_ABORTED, watchForAbort, type AbortWatch } from "./abort.js";
 import { buildProgram, EXIT_ERROR, EXIT_NONE_ACCEPTED, EXIT_OK, exploreCommand, exploreExitCode, exploreOutput } from "./cli.js";
 import { loadConfig, type Config } from "./config.js";
 import { buildFlows, crawl, renderReport, sessionMode, type PageReader } from "./explore.js";
@@ -95,17 +95,11 @@ const honest: ExecFn = async (cmd, opts) => {
   return text.includes(REMOVED_MARKER) ? failed : { exitCode: 0, stdout: "1 passed", stderr: "", durationMs: 1 };
 };
 
+/** The real watch on a source the test fires, so no real signal is sent. */
 function fakeAbort(): AbortWatch & { fire(): void } {
-  let hit: NodeJS.Signals | undefined;
-  return {
-    aborted: () => hit !== undefined,
-    signal: () => hit,
-    guard: () => {},
-    release: () => {},
-    fire: () => {
-      hit = "SIGINT";
-    },
-  };
+  let handler: ((signal: NodeJS.Signals) => void) | undefined;
+  const watch = watchForAbort({ on: (_signal, h) => (handler = h), off: () => undefined });
+  return { ...watch, fire: () => handler?.("SIGINT") };
 }
 
 function captureLog(): { log: Logger; text: () => string } {
@@ -261,20 +255,43 @@ describe("runExplore", () => {
     const { config, repo } = workspace();
     const abort = fakeAbort();
     const exec: ExecFn = async (cmd, opts) => {
-      if (cmd.at(-1)?.includes("billing")) abort.fire();
+      if (!cmd.at(-1)?.includes("billing")) abort.fire();
       return honest(cmd, opts);
     };
     const summary = await runExplore(runArgs(config, repo, { abort, exec }));
 
     expect(summary.aborted).toBe("SIGINT");
     expect(summary.written).toEqual(["e2e/covergen/billing.spec.ts"]);
-    expect(summary.verdicts).toHaveLength(1);
+    // The second flow was turned down before any run. The one at the gate has no verdict.
+    expect(summary.verdicts).toHaveLength(2);
     expect(existsSync(join(repo.cwd, "e2e/covergen/billing.spec.ts"))).toBe(true);
     expect(await readJournal(summary.journal)).toMatchObject({ status: "aborted", reason: "SIGINT" });
     const out = exploreOutput(summary);
     expect(out).toContain("Aborted on SIGINT. 1 accepted test is on disk, not rolled back.");
     expect(out).toContain(`covergen pr --from ${summary.journal}`);
     expect(exploreExitCode(summary)).toBe(EXIT_ABORTED);
+  });
+
+  it("asks for no repair after a signal during a flow's first call, and gives that flow no verdict", async () => {
+    const { config, repo } = workspace();
+    const abort = fakeAbort();
+    // No run is needed to turn the reports reply down, so only the signal can stop the repair.
+    const generator = stubGenerator(0, (route) => route === "/reports" && !abort.aborted() && abort.fire());
+    const summary = await runExplore(runArgs(config, repo, { abort, generator }));
+    expect(generator.calls).toEqual(["/billing", "/reports"]);
+    expect(summary.verdicts.map((v) => v.route)).toEqual(["/billing"]);
+    expect((await readJournal(summary.journal)).rejected).toEqual([]);
+  });
+
+  it("gives no verdict on a flow whose model call the signal broke", async () => {
+    const { config, repo } = workspace();
+    const abort = fakeAbort();
+    const generator = stubGenerator(0, () => {
+      abort.fire();
+      throw new Error("the model process is gone");
+    });
+    const summary = await runExplore(runArgs(config, repo, { abort, generator }));
+    expect(summary).toMatchObject({ aborted: "SIGINT", verdicts: [] });
   });
 
   it("keeps the base URL and the session path out of the journal, the PR body, the specs and the log", async () => {
