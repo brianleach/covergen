@@ -38,13 +38,22 @@ it("leaves a folder and fails", async () => {
     detached: true,
   });
   let output = "";
+  let errors = "";
   run.stdout.on("data", (d: Buffer) => (output += d.toString()));
-  const closed = new Promise((r) => run.on("close", r));
+  run.stderr.on("data", (d: Buffer) => (errors += d.toString()));
+  const closed = new Promise<number | null>((r) => run.on("close", (exitCode) => r(exitCode)));
   if (signal) {
     await vi.waitFor(() => expect(existsSync(made)).toBe(true), 60_000);
     process.kill(who === "its whole group" ? -(run.pid as number) : (run.pid as number), signal);
   }
-  expect(await closed).toBe(code);
+  const exitCode = await closed;
+  if (who === "its whole group") {
+    // Killing the group also kills Vitest's pool worker; under load tinypool can
+    // report the worker exit before the signal handler exits, yielding 1.
+    expect(exitCode === code || (exitCode === 1 && /Worker exited unexpectedly/.test(errors))).toBe(true);
+  } else {
+    expect(exitCode).toBe(code);
+  }
   if (!signal) expect(output).toContain("on purpose");
   expect(readFileSync(made, "utf8").startsWith(temp)).toBe(true);
   // A signal ends Vitest before it removes its own small folder, named by a random id.

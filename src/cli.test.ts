@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -27,7 +27,9 @@ describe("isEntryPoint", () => {
     writeFileSync(target, "");
     const link = join(dir, "covergen");
     symlinkSync(target, link);
-    expect(isEntryPoint(pathToFileURL(target).href, link)).toBe(true);
+    // Node resolves the module's own symlinks, and on macOS tmpdir() is itself
+    // under the /var symlink, so the URL comes from the real path.
+    expect(isEntryPoint(pathToFileURL(realpathSync(target)).href, link)).toBe(true);
   });
 
   test("is false when the module is imported rather than run", () => {
