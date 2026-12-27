@@ -16,7 +16,10 @@ Every runner must emit lcov. `preflight` tells you what is missing.
   per-file coverage include is a glob, so covergen escapes segments like
   `[id]` before passing them, and targets under such a directory report
   coverage normally.
-- **bun test**: `bun --version` must work. Nothing else is needed; lcov is
+- **bun test**: `bun --version` must work, and line coverage is proven on bun
+  1.4.5 or newer. An older bun gets a warning from report commands, and
+  `audit --fix`, `audit --resume` and `audit --pr` refuse to edit tests unless
+  `COVERGEN_ALLOW_UNPROVEN_COVERAGE=1` is set. Nothing else is needed; lcov is
   requested on the command line. bun has no coverage include flag, so covergen
   trims the lcov to the file under test after each gate run.
 - **Jest**: `node_modules/jest` must exist under the repo cwd or root. lcov is

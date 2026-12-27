@@ -32,7 +32,7 @@ import { MUTANT_ATTEMPT_FACTOR, mutantCompiled } from "./gate.js";
 import { listSources, matchesSources } from "./git.js";
 import { discardCoverageDir, readLcov } from "./lcov.js";
 import { ceilingHit, type RunLimits } from "./limits.js";
-import type { Logger } from "./logger.js";
+import { warnAlways, type Logger } from "./logger.js";
 import { generateMutants } from "./mutate.js";
 import { lineFingerprint, qualifiedMutantId } from "./replant.js";
 import { ruleViolations } from "./rules.js";
@@ -57,6 +57,8 @@ export interface AuditedCase {
   /** Planted bugs this case failed on, over planted bugs it was re-run against. */
   caught: number;
   planted: number;
+  /** Planted runs that timed out and were not judged. */
+  notJudged?: number;
   /** Source lines this case covers, and how many of them nothing else covers. */
   coveredLines: number;
   uniqueLines: number;
@@ -93,6 +95,8 @@ export interface AuditTotals {
   redundant: number;
   planted: number;
   caught: number;
+  /** Planted runs that timed out and were not judged. */
+  notJudged?: number;
   /** Wall time of the flagged cases: what deleting them gives back per run. */
   wastedMs: number;
 }
@@ -114,6 +118,8 @@ export interface AuditReport {
   endedAt: string;
   durationMs: number;
   deep: boolean;
+  /** Runner warnings in force for this run, when there were any. */
+  warnings?: string[];
   /** Set when the wall-clock ceiling stopped the audit before every file was read. */
   ceilingHit?: string;
   totals: AuditTotals;
@@ -280,6 +286,8 @@ function byFile(covered: Set<string>): Map<string, number[]> {
 export interface PlantedBugs {
   planted: number;
   caught: number;
+  /** Planted runs that timed out and were not judged. */
+  notJudged?: number;
   /** Bugs that compiled, as `path#<mutant id>`, in the order they ran. */
   plantedIds: string[];
   /** The subset of `plantedIds` this case failed on. */
@@ -297,6 +305,8 @@ export interface PlantOptions {
    */
   attempts: number;
   abort: AbortWatch;
+  /** Stop after this many planted runs time out; unset means every bug is attempted. */
+  maxTimeouts?: number;
 }
 
 /**
@@ -307,7 +317,7 @@ export async function plantBugs(repo: RepoConfig, runner: Runner, spec: string, 
   const out: PlantedBugs = { planted: 0, caught: 0, plantedIds: [], caughtIds: [], plantedLines: {} };
   let attempted = 0;
   for (const [path, lines] of byFile(new Set(covered))) {
-    if (out.planted >= opts.max || attempted >= opts.attempts) break;
+    if (out.planted >= opts.max || attempted >= opts.attempts || (opts.maxTimeouts !== undefined && (out.notJudged ?? 0) >= opts.maxTimeouts)) break;
     const abs = join(repo.cwd, path);
     // Kept as bytes: a file that is not UTF-8 does not survive being decoded and written back.
     let source: ReturnType<typeof snapshot>;
@@ -322,7 +332,7 @@ export async function plantBugs(repo: RepoConfig, runner: Runner, spec: string, 
     if (bugs.length === 0) continue;
     const originalLines = original.split("\n");
     for (const bug of bugs) {
-      if (out.planted >= opts.max || attempted >= opts.attempts) break;
+      if (out.planted >= opts.max || attempted >= opts.attempts || (opts.maxTimeouts !== undefined && (out.notJudged ?? 0) >= opts.maxTimeouts)) break;
       attempted += 1;
       const planted = plant(opts.abort, source, bug.source);
       let run: RunResult;
@@ -331,7 +341,11 @@ export async function plantBugs(repo: RepoConfig, runner: Runner, spec: string, 
       } finally {
         planted.undo();
       }
-      // A bug the parser rejected says nothing about the test, exactly as in the gate.
+      // A timeout says nothing about the test, exactly as a rejected mutant does not.
+      if (run.timedOut) {
+        out.notJudged = (out.notJudged ?? 0) + 1;
+        continue;
+      }
       if (!mutantCompiled(run)) continue;
       const id = qualifiedMutantId(path, bug.id);
       out.planted += 1;
@@ -355,6 +369,9 @@ async function auditRepo(args: AuditArgs, watch: AbortWatch): Promise<AuditRepor
   const started = Date.now();
   const runner = stoppable(args.runner ?? getRunner(repo.runner), watch);
   await runner.preflight(repo);
+  // A verdict is only as good as the coverage under it, and the runner knows when that is in doubt.
+  const warnings = (await runner.warnings?.(repo)) ?? [];
+  for (const warning of warnings) warnAlways(log, { repo: repo.name }, warning);
 
   // One whole-suite run: what every other test already reaches, which is the
   // denominator the redundancy check subtracts from.
@@ -431,6 +448,7 @@ async function auditRepo(args: AuditArgs, watch: AbortWatch): Promise<AuditRepor
         reason: reasons[i],
         caught,
         planted,
+        ...(bugs?.notJudged ? { notJudged: bugs.notJudged } : {}),
         coveredLines: covered.size,
         uniqueLines: unique,
         durationMs: (measured[i] as { durationMs: number }).durationMs,
@@ -447,6 +465,7 @@ async function auditRepo(args: AuditArgs, watch: AbortWatch): Promise<AuditRepor
     endedAt: new Date(ended).toISOString(),
     durationMs: ended - started,
     deep,
+    ...(warnings.length > 0 ? { warnings } : {}),
     ceilingHit: args.limits?.hit,
     totals: totalsOf(audited),
     repos: [{ repo: repo.name, runner: repo.runner, granularity, specs: order.length, suiteLines: suiteCovered.size, auditedCases: audited, slowestSpecs: costs.slice(0, 10) }],
@@ -455,6 +474,7 @@ async function auditRepo(args: AuditArgs, watch: AbortWatch): Promise<AuditRepor
 
 export function totalsOf(cases: readonly AuditedCase[]): AuditTotals {
   const count = (v: AuditVerdict): number => cases.filter((c) => c.flags.includes(v)).length;
+  const notJudged = cases.reduce((sum, c) => sum + (c.notJudged ?? 0), 0);
   return {
     cases: cases.length,
     keeps: cases.filter((c) => c.verdict === "keeps").length,
@@ -463,6 +483,7 @@ export function totalsOf(cases: readonly AuditedCase[]): AuditTotals {
     redundant: count("redundant"),
     planted: cases.reduce((sum, c) => sum + c.planted, 0),
     caught: cases.reduce((sum, c) => sum + c.caught, 0),
+    ...(notJudged > 0 ? { notJudged } : {}),
     wastedMs: cases.filter((c) => c.verdict !== "keeps").reduce((sum, c) => sum + c.durationMs, 0),
   };
 }
@@ -490,6 +511,8 @@ export function auditMarkdown(report: AuditReport): string {
     `${plural(t.cases, "case")} audited, ${t.keeps} kept. Planted bugs caught: ${t.caught}/${t.planted}. Nothing was changed: this report proposes, it does not edit.`,
     "",
   ];
+  if (t.notJudged) out.push(`${t.notJudged} planted ${t.notJudged === 1 ? "run" : "runs"} timed out and ${t.notJudged === 1 ? "was" : "were"} not judged.`, "");
+  for (const warning of report.warnings ?? []) out.push(`WARNING: ${warning}`, "");
   if (report.ceilingHit) out.push("Stopped early: the wall-clock ceiling was reached, so later spec files were not audited.", "");
   for (const repo of report.repos) {
     out.push(`## ${repo.repo} (${repo.runner}, ${plural(repo.specs, "spec file")}, ${repo.granularity} granularity)`, "");

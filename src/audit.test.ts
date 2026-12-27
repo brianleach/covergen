@@ -1,6 +1,7 @@
 import { cp, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import pino from "pino";
 import { describe, expect, it } from "vitest";
 import { Stopped, watchForAbort } from "./abort.js";
 import { auditMarkdown, caseBody, plantBugs, runAudit, sortedKeys, sourceLines, staticReason, totalsOf, verdictFor, type AuditedCase, type AuditReport } from "./audit.js";
@@ -124,6 +125,21 @@ describe("the report", () => {
     });
   });
 
+  it("prints how many planted runs timed out and were not judged", () => {
+    const cases = [one({ case: "a case", planted: 2, caught: 0, notJudged: 2 })];
+    const totals = totalsOf(cases);
+    expect(totals.notJudged).toBe(2);
+    const markdown = auditMarkdown({
+      startedAt: "x",
+      endedAt: "x",
+      durationMs: 1,
+      deep: false,
+      totals,
+      repos: [{ repo: "r", runner: "vitest", granularity: "case", specs: 1, suiteLines: 2, auditedCases: cases, slowestSpecs: [] }],
+    });
+    expect(markdown).toContain("2 planted runs timed out and were not judged.");
+  });
+
   it("leads with a sentence naming the count, the redundant share and the seconds", () => {
     const markdown = auditMarkdown({
       startedAt: "2026-09-19T00:00:00.000Z",
@@ -196,6 +212,28 @@ describe("plantBugs", () => {
     expect(await readFile(join(repo.cwd, SOURCE), "utf8")).toBe(pristine);
   });
 
+  it("does not count a timed-out mutant run as caught, and refills the slot", async () => {
+    const repo = await checkout();
+    const { runner } = bugRunner((n) =>
+      n === 1 ? { ok: false, exitCode: 124, timedOut: true, stderr: "covergen: timed out" } : {},
+    );
+    const bugs = await plantBugs(repo, runner, "src/rates.test.ts", "a case", ALL_LINES, { max: 1, attempts: 3, abort }, 1000);
+
+    expect(bugs.planted).toBe(1);
+    expect(bugs.caught).toBe(0);
+    expect(bugs.notJudged).toBe(1);
+    expect(bugs.plantedIds).toEqual(["src/rates.ts#m3-return"]);
+  });
+
+  it("counts every timed-out run as not judged and plants none of them", async () => {
+    const repo = await checkout();
+    const { runner, runs } = bugRunner(() => ({ ok: false, exitCode: 124, timedOut: true, stderr: "covergen: timed out" }));
+    const bugs = await plantBugs(repo, runner, "src/rates.test.ts", "a case", ALL_LINES, { max: 1, attempts: 2, abort }, 1000);
+
+    expect(bugs).toMatchObject({ planted: 0, caught: 0, notJudged: 2, plantedIds: [], caughtIds: [] });
+    expect(runs).toHaveLength(2);
+  });
+
   it("puts back the exact bytes of a source that is not UTF-8", async () => {
     const repo = await checkout();
     const abs = join(repo.cwd, SOURCE);
@@ -265,6 +303,46 @@ describe("plantBugs", () => {
 describe("sortedKeys", () => {
   it("orders by path, then by line as a number", () => {
     expect(sortedKeys(["b.ts:1", "a.ts:10", "a.ts:9"])).toEqual(["a.ts:9", "a.ts:10", "b.ts:1"]);
+  });
+});
+
+describe("runAudit warnings", () => {
+  it("logs what the runner warns about before the first run", async () => {
+    const repo = await checkout();
+    const logged: { level: number; repo: string; msg: string }[] = [];
+    const capture = pino({ level: "warn" }, { write: (line: string) => logged.push(JSON.parse(line) as (typeof logged)[number]) });
+    const runner: Runner = {
+      name: "bun",
+      preflight: async () => undefined,
+      warnings: async () => ["this bun is older than the one the coverage is proven on"],
+      run: async () => {
+        expect(logged.map((l) => [l.level, l.repo, l.msg])).toEqual([[40, repo.name, "this bun is older than the one the coverage is proven on"]]);
+        return result();
+      },
+      specPathFor: (_repo, rel) => rel,
+    };
+    // The suite run returns no lcov, which ends the audit: the warning has to be out by then.
+    await expect(runAudit({ config, repo, log: capture, deep: false, limit: 0, runner })).rejects.toThrow(/suite coverage run/);
+  });
+
+  it("keeps the warning in the report and markdown even when the log level hides warn", async () => {
+    const repo = await checkout();
+    const lcovPath = join(repo.cwd, "suite.info");
+    await writeFile(lcovPath, "SF:src/rates.ts\nDA:2,1\nend_of_record\n", "utf8");
+    const warning = "bun 1.3.7 is older than 1.4.5";
+    const runner: Runner = {
+      name: "bun",
+      preflight: async () => undefined,
+      warnings: async () => [warning],
+      unprovenCoverage: undefined,
+      run: async () => result({ lcovPath }),
+      specPathFor: (_repo, rel) => rel,
+    };
+    const report = await runAudit({ config, repo, log: pino({ level: "error" }), deep: false, limit: 0, runner });
+
+    expect(report.warnings).toEqual([warning]);
+    expect(auditMarkdown(report)).toContain(`WARNING: ${warning}`);
+    expect(JSON.parse(JSON.stringify(report)).warnings).toEqual([warning]);
   });
 });
 

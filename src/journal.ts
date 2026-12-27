@@ -125,6 +125,7 @@ export interface RewriteEntry {
   plantedBefore: number;
   caughtAfter?: number;
   plantedAfter?: number;
+  notJudgedAfter?: number;
   survivorsAfter?: number;
   coveredBefore: number;
   coveredAfter?: number;
@@ -530,8 +531,9 @@ export function auditFixBody(journal: RunJournal, uncommitted: ReadonlySet<strin
     );
     for (const e of rewrites) {
       const why = [e.flagsBefore.join(", "), e.reasonBefore ?? ""].filter(Boolean).join(": ");
+      const skipped = e.notJudgedAfter ? ` (${e.notJudgedAfter} not judged)` : "";
       out.push(
-        `| ${cell(`${e.spec}:${e.line}`)} | ${cell(e.case)} | ${cell(why)} | ${e.caughtBefore} of ${e.plantedBefore} -> ${e.caughtAfter ?? 0} of ${e.plantedAfter ?? 0} | ` +
+        `| ${cell(`${e.spec}:${e.line}`)} | ${cell(e.case)} | ${cell(why)} | ${e.caughtBefore} of ${e.plantedBefore} -> ${e.caughtAfter ?? 0} of ${e.plantedAfter ?? 0}${skipped} | ` +
           `${e.coveredBefore} -> ${e.coveredAfter ?? e.coveredBefore} | ${e.passes ?? 0} of ${e.passes ?? 0} | clean |`,
       );
     }

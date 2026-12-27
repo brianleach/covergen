@@ -49,3 +49,9 @@ export function createLogger(opts: LoggerOptions = {}): Logger {
 export function silentLogger(): Logger {
   return pino({ level: "silent" });
 }
+
+/** Log a warning, and write it to stderr when the configured level would hide it. */
+export function warnAlways(log: Logger, fields: Record<string, unknown>, message: string): void {
+  if (log.isLevelEnabled("warn")) log.warn(fields, message);
+  else process.stderr.write(`WARN ${message}\n`);
+}

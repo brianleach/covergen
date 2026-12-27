@@ -26,7 +26,9 @@ import { createLimits } from "./limits.js";
 import { createLogger } from "./logger.js";
 import type { CmdExec } from "./pr.js";
 import { planRemovals, type RemovalOutcome } from "./removal.js";
+import { createBunRunner } from "./runners/bun.js";
 import { casesIn, jsCases } from "./runners/cases.js";
+import { ALLOW_UNPROVEN_COVERAGE_ENV, coverageRefusal } from "./runners/index.js";
 import type { PromptBlocks, PromptMessage, RepoConfig, RunOptions, RunResult, Runner } from "./types.js";
 
 const log = createLogger({ level: "silent" });
@@ -221,6 +223,7 @@ interface Opts {
   /** Fire the signal on this listing of a spec's cases. */
   abortOnList?: number;
   resume?: string;
+  warnings?: string[];
 }
 
 async function fix(opts: Opts = {}) {
@@ -237,6 +240,7 @@ async function fix(opts: Opts = {}) {
   const inner = stubRunner(repo, pristine);
   const runner: Runner = {
     ...inner,
+    ...(opts.warnings ? { warnings: async () => opts.warnings! } : {}),
     listCases: async (r, spec) => {
       listings += 1;
       if (listings === opts.abortOnList) signals.fire("SIGINT");
@@ -595,6 +599,60 @@ describe("runAuditFix", () => {
     const other = journalPath(stateDirFor(baseConfig, repo), "other");
     await writeJournal(other, { ...newJournal("someone-else", "other"), kind: "audit" });
     await expect(fix({ repo, resume: other })).rejects.toThrow('belongs to repo "someone-else", not "audit-vitest"');
+  });
+});
+
+describe("unproven coverage", () => {
+  const oldBun = () =>
+    createBunRunner(async () => ({ exitCode: 0, stdout: "v1.3.7\n", stderr: "", durationMs: 1 }));
+
+  it("refuses audit --fix and --resume below bun 1.4.5, and names the override", async () => {
+    const repo = await checkout();
+    const base = {
+      config: baseConfig,
+      repo,
+      log,
+      limits: createLimits({}),
+      maxFixes: 10,
+      runner: oldBun(),
+      exec: clean,
+    };
+    await expect(runAuditFix({ ...base, report: report() })).rejects.toThrow(
+      /refusing to edit tests in audit-vitest: bun 1\.3\.7 is older than 1\.4\.5[\s\S]*COVERGEN_ALLOW_UNPROVEN_COVERAGE=1/,
+    );
+    await expect(runAuditFix({ ...base, resume: join(repo.cwd, "journal.json") })).rejects.toThrow(/refusing to edit tests/);
+    // Nothing was rewritten or removed before the refusal.
+    expect(await readFile(join(repo.cwd, SPEC), "utf8")).toBe(await fixtureSpec());
+  });
+
+  it("allows the edit when the override is set", async () => {
+    const repo = await checkout();
+    const previous = process.env[ALLOW_UNPROVEN_COVERAGE_ENV];
+    process.env[ALLOW_UNPROVEN_COVERAGE_ENV] = "1";
+    try {
+      expect(await coverageRefusal(oldBun(), repo)).toBeUndefined();
+    } finally {
+      if (previous === undefined) delete process.env[ALLOW_UNPROVEN_COVERAGE_ENV];
+      else process.env[ALLOW_UNPROVEN_COVERAGE_ENV] = previous;
+    }
+  });
+
+  it("carries a runner warning into a resumed run's output", async () => {
+    const cut = await fix({ abortOnCall: 2 });
+    const ownEdit = async (_c: string, args: string[]): Promise<GitExecResult> => ({
+      stdout: args.includes("status") ? ` M ${SPEC}\n` : "",
+      stderr: "",
+      exitCode: 0,
+    });
+    const resumed = await fix({
+      repo: cut.repo,
+      resume: cut.summary.journal,
+      replies: [exportsRewrite.code],
+      exec: ownEdit,
+      warnings: ["bun 1.3.7 is older than 1.4.5"],
+    });
+    expect(resumed.summary.warnings).toEqual(["bun 1.3.7 is older than 1.4.5"]);
+    expect(auditFixLines(resumed.summary)).toContain("WARN bun 1.3.7 is older than 1.4.5");
   });
 });
 

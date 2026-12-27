@@ -140,6 +140,8 @@ export async function applyAccepted(repo: RepoConfig, candidates: Candidate[]): 
 export interface MutationScore {
   killed: number;
   tried: number;
+  /** Planted runs that timed out and were not judged. */
+  notJudged?: number;
   /** killed/tried, rounded to three decimals. Null when nothing was mutated. */
   score: number | null;
 }
@@ -152,11 +154,13 @@ export interface MutationScore {
 export function mutationScore(candidates: Candidate[]): MutationScore {
   let killed = 0;
   let tried = 0;
+  let notJudged = 0;
   for (const c of candidates) {
     killed += c.mutation?.killed ?? 0;
     tried += c.mutation?.tried ?? 0;
+    notJudged += c.mutation?.notJudged ?? 0;
   }
-  return { killed, tried, score: tried === 0 ? null : Number((killed / tried).toFixed(3)) };
+  return { killed, tried, ...(notJudged > 0 ? { notJudged } : {}), score: tried === 0 ? null : Number((killed / tried).toFixed(3)) };
 }
 
 /** One accepted test, described by what it proves rather than by what it covers. */
@@ -183,10 +187,14 @@ export function specQuality(candidates: Candidate[]): SpecQuality[] {
 
 /** "caught 7 of 9 planted bugs (78%)", or the reason there is no figure. */
 export function mutationLine(score: MutationScore): string {
-  if (score.tried === 0)
-    return "Tests that catch regressions: no bug could be planted on the covered lines, so nothing was measured.";
+  const skipped = score.notJudged ? ` ${score.notJudged} planted ${score.notJudged === 1 ? "run" : "runs"} timed out and ${score.notJudged === 1 ? "was" : "were"} not judged.` : "";
+  if (score.tried === 0) {
+    return score.notJudged
+      ? `Tests that catch regressions:${skipped}`
+      : "Tests that catch regressions: no bug could be planted on the covered lines, so nothing was measured.";
+  }
   const percent = ((score.killed / score.tried) * 100).toFixed(0);
-  return `Tests that catch regressions: caught ${score.killed} of ${score.tried} planted bugs (${percent}%).`;
+  return `Tests that catch regressions: caught ${score.killed} of ${score.tried} planted bugs (${percent}%).${skipped}`;
 }
 
 function assertionsCell(kinds: string[]): string {
@@ -201,8 +209,10 @@ function pct(part: { covered: number; total: number } | undefined): string {
 
 /** killed/tried, or "n/a" when the spot-check found nothing to mutate or was off. */
 function mutantsCell(mutation: Candidate["mutation"]): string {
-  if (!mutation || mutation.tried === 0) return "n/a";
-  return `${mutation.killed}/${mutation.tried}`;
+  if (!mutation) return "n/a";
+  const skipped = mutation.notJudged ? ` (${mutation.notJudged} not judged)` : "";
+  if (mutation.tried === 0) return mutation.notJudged ? `${mutation.notJudged} not judged` : "n/a";
+  return `${mutation.killed}/${mutation.tried}${skipped}`;
 }
 
 function statusLabel(status: string): string {

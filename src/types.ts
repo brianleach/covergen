@@ -273,6 +273,8 @@ export interface RunResult {
   stdout: string;
   stderr: string;
   durationMs: number;
+  /** True when covergen's timeout killed the run, not a test failure. */
+  timedOut?: boolean;
   /** Absolute path to an lcov.info file when coverage was requested and produced. */
   lcovPath?: string;
 }
@@ -299,11 +301,17 @@ export interface Runner {
    */
   preflight(repo: RepoConfig, opts?: PreflightOptions): Promise<void>;
   /**
-   * Non-fatal preflight observations: things that will cost candidates and
-   * repair rounds rather than fail outright, such as a runner with no DOM
-   * environment configured while the source globs still match component files.
+   * Non-fatal observations shown to the user and recorded in reports, such as
+   * a runner with no DOM environment configured while the source globs still
+   * match component files or a toolchain whose line coverage is not proven.
    */
   warnings?(repo: RepoConfig): Promise<string[]>;
+  /**
+   * Why this runner's coverage cannot be trusted for a command that edits
+   * tests, or undefined when it can. Editing commands refuse on it unless the
+   * user sets COVERGEN_ALLOW_UNPROVEN_COVERAGE=1.
+   */
+  unprovenCoverage?(repo: RepoConfig): Promise<string | undefined>;
   /**
    * Per-runner check on the spliced spec file, run before the suite. A returned
    * string rejects the candidate as build_failed and goes into the repair loop.
@@ -435,6 +443,8 @@ export interface MutationSummary {
   /** Mutants that made the candidate fail, which is the outcome we want. */
   killed: number;
   survivors: MutantSummary[];
+  /** Planted runs that timed out and were not judged; they count for and against nothing. */
+  notJudged?: number;
 }
 
 export interface GateResult {

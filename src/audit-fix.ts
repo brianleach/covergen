@@ -40,7 +40,7 @@ import {
   type RunJournal,
 } from "./journal.js";
 import { ceilingHit, totalTokens, type LimitKind, type RunLimits } from "./limits.js";
-import type { Logger } from "./logger.js";
+import { warnAlways, type Logger } from "./logger.js";
 import { createGenerators, type Generators } from "./pipeline.js";
 import { runCmd, type CmdExec } from "./pr.js";
 import { dirtySpecs, keptEntryOf, proposable, proveRemoval, removalEntryOf, specTexts, type KeptCase, type RemovalCandidate } from "./removal.js";
@@ -48,7 +48,7 @@ import { rewriteCase, tokensOf } from "./rewrite.js";
 import { replaceCase } from "./rewrite-gate.js";
 import { coveredPaths } from "./rewrite-prompt.js";
 import type { runCommand } from "./runners/exec.js";
-import { getRunner } from "./runners/index.js";
+import { coverageRefusal, getRunner } from "./runners/index.js";
 import { blockSpanAt } from "./segments.js";
 import type { RepoConfig, Runner } from "./types.js";
 
@@ -148,6 +148,8 @@ export interface AuditFixSummary {
   kept: KeptCase[];
   /** Why no removal was made, when the removal step ran and made none. */
   removalNote?: string;
+  /** Runner warnings in force for this run, when there were any. */
+  warnings?: string[];
   untouched: FixPlan["untouched"];
   aborted?: NodeJS.Signals;
   limit?: LimitKind;
@@ -220,6 +222,7 @@ function rewriteEntry(c: AuditedCase, line: number, outcome: Awaited<ReturnType<
     caughtBefore: c.caught,
     plantedBefore: c.planted,
     ...(m ? { caughtAfter: m.killed, plantedAfter: m.tried, survivorsAfter: m.survivors.length } : {}),
+    ...(m?.notJudged ? { notJudgedAfter: m.notJudged } : {}),
     coveredBefore: c.coveredLines,
     ...(result.covered.length > 0 ? { coveredAfter: result.covered.length } : {}),
     ...(accepted ? { passes: k } : {}),
@@ -235,6 +238,10 @@ async function fixCases(args: AuditFixArgs, watch: AbortWatch): Promise<AuditFix
   const { config, repo, log, limits } = args;
   const exec = args.exec ?? runCmd;
   const runner = stoppable(args.runner ?? getRunner(repo.runner), watch);
+  const refusal = await coverageRefusal(runner, repo);
+  if (refusal !== undefined) throw new AuditFixRefused(refusal);
+  const warnings = (await runner.warnings?.(repo)) ?? [];
+  for (const warning of warnings) warnAlways(log, { repo: repo.name }, warning);
   const stateDir = stateDirFor(config, repo);
 
   let journal: RunJournal;
@@ -378,6 +385,7 @@ async function fixCases(args: AuditFixArgs, watch: AbortWatch): Promise<AuditFix
       removed: journal.removed ?? [],
       kept,
       ...(removalNote === undefined ? {} : { removalNote }),
+      ...(warnings.length > 0 ? { warnings } : {}),
       untouched: plan.untouched,
       ...(aborted ? { aborted } : {}),
       ...(limit ? { limit } : {}),
@@ -431,10 +439,12 @@ const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? "" 
 /** One line per decision, the journal path and the next step. What the CLI prints after the audit markdown. */
 export function auditFixLines(summary: AuditFixSummary): string {
   const out: string[] = [];
+  for (const warning of summary.warnings ?? []) out.push(`WARN ${warning}`);
   for (const e of summary.rewritten) {
     const at = `${e.spec}:${e.line} "${e.case}"`;
     if (e.status === "accepted") {
-      out.push(`rewritten ${at}: caught ${e.caughtBefore} of ${e.plantedBefore} -> ${e.caughtAfter ?? 0} of ${e.plantedAfter ?? 0}, passes ${e.passes ?? 0} of ${e.passes ?? 0}`);
+      const skipped = e.notJudgedAfter ? `, ${e.notJudgedAfter} not judged` : "";
+      out.push(`rewritten ${at}: caught ${e.caughtBefore} of ${e.plantedBefore} -> ${e.caughtAfter ?? 0} of ${e.plantedAfter ?? 0}${skipped}, passes ${e.passes ?? 0} of ${e.passes ?? 0}`);
     } else if (e.status === "frozen") {
       out.push(`frozen ${at}: ${e.reason ?? "no verdict"} after ${plural(e.attempts, "round")}`);
     } else {

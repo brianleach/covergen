@@ -163,6 +163,8 @@ interface Script {
   caseLines?: number[];
   /** Overrides for the k case runs, by index. */
   caseRuns?: Partial<RunResult>[];
+  /** Override for every planted-bug run. */
+  mutantRun?: Partial<RunResult>;
   wholeFile?: Partial<RunResult>;
   checkSpec?: string;
   /** Throw from the run that plants a bug. */
@@ -188,9 +190,10 @@ function scripted(repo: RepoConfig, script: Script): { runner: Runner; calls: Ru
       if (!opts.caseFilter) return ok(script.wholeFile);
       if (source !== original) {
         if (script.throwOnMutant) throw new Error("runner crashed");
+        if (script.mutantRun?.timedOut) return ok(script.mutantRun);
         try {
           (script.check ?? checksBothSides)(load(source));
-          return ok();
+          return ok(script.mutantRun);
         } catch (e) {
           return ok(fail(String(e)));
         }
@@ -267,6 +270,29 @@ describe("evaluateRewrite", () => {
     // Every case run is filtered to the case by name; the one whole-file run is not.
     expect(g.calls.filter((c) => !c.caseFilter)).toHaveLength(1);
     expect(g.calls.filter((c) => c.caseFilter).every((c) => c.caseFilter === "handles a high amount")).toBe(true);
+  });
+
+  it("does not count timed-out mutant runs as catching or missing, and leaves the rewrite unjudged", async () => {
+    const g = await gate({ script: { mutantRun: { ok: false, exitCode: 124, timedOut: true, stderr: "covergen: timed out" } } });
+    const result = await g.run();
+
+    expect(result.status).toBe("not_judged");
+    expect(result.error).toContain("timed out");
+    expect(result.mutation).toMatchObject({ tried: 0, killed: 0 });
+    expect(result.mutation?.notJudged).toBeGreaterThan(0);
+  });
+
+  it("does not read a timed-out replanted bug the original caught as kills_lost", async () => {
+    const target = { ...weakCase, caught: 1, caughtIds: ["src/rates.ts#m8-relational"] };
+    const g = await gate({
+      target,
+      script: { mutantRun: { ok: false, exitCode: 124, timedOut: true, stderr: "covergen: timed out" } },
+    });
+    const result = await g.run();
+
+    expect(result.status).toBe("not_judged");
+    expect(result.status).not.toBe("kills_lost");
+    expect(result.mutation?.notJudged).toBeGreaterThan(0);
   });
 
   it("returns the rule status before anything is written or run", async () => {

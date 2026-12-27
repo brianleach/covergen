@@ -34,6 +34,29 @@ function narrowLcov(lcovPath: string, source: string, cwd: string): void {
   writeFileSync(lcovPath, kept.map((record) => `${record.replace(/^\r?\n/, "")}end_of_record\n`).join(""));
 }
 
+/**
+ * The oldest bun this runner's line coverage is proven on. bun 1.3.7 marks a
+ * line of a function the run never called as covered, and the audit then spends
+ * its planted bugs there instead of on the lines the case runs.
+ */
+const PROVEN_BUN = "1.4.5";
+
+/** What to tell someone whose `bun --version` printed `version`, or undefined from PROVEN_BUN on. */
+export function unprovenBun(version: string): string | undefined {
+  // The version can sit anywhere in the output: wrappers print a banner first,
+  // and some print a v prefix. No version at all leaves nothing to warn about.
+  const m = /(\d+)\.(\d+)\.(\d+)/.exec(version);
+  if (!m) return undefined;
+  const rank = Number(m[1]) * 1e6 + Number(m[2]) * 1e3 + Number(m[3]);
+  const proven = PROVEN_BUN.split(".").map(Number);
+  const provenRank = proven[0]! * 1e6 + proven[1]! * 1e3 + proven[2]!;
+  if (rank >= provenRank) return undefined;
+  return (
+    `bun ${m[0]} is older than ${PROVEN_BUN}, the oldest bun whose line coverage is proven here. ` +
+    "bun 1.3.7 reports lines a test never ran as covered, which can change an audit verdict. Upgrade bun."
+  );
+}
+
 /** `coveragePathIgnorePatterns = "..."` or a list of them, comments between entries allowed. */
 const IGNORE_SETTING = /^[^\S\n]*coveragePathIgnorePatterns\s*=\s*(\[(?:\s|,|#.*|"[^"\n]*"|'[^'\n]*')*\]|"[^"\n]*"|'[^'\n]*')/m;
 
@@ -93,6 +116,17 @@ export function createBunRunner(exec: ExecFn = runCommand): Runner {
       }
     },
 
+    async warnings(repo: RepoConfig): Promise<string[]> {
+      const res = await exec(withPrefix(repo.commandPrefix, ["bun", "--version"]), { cwd: repo.cwd, timeoutMs: 60_000 });
+      const old = unprovenBun(res.stdout);
+      return old ? [old] : [];
+    },
+
+    async unprovenCoverage(repo: RepoConfig): Promise<string | undefined> {
+      const res = await exec(withPrefix(repo.commandPrefix, ["bun", "--version"]), { cwd: repo.cwd, timeoutMs: 60_000 });
+      return unprovenBun(res.stdout);
+    },
+
     async listCases(repo: RepoConfig, specPath: string): Promise<TestCase[]> {
       return casesIn(repo, specPath, jsCases);
     },
@@ -142,6 +176,7 @@ export function createBunRunner(exec: ExecFn = runCommand): Runner {
         stdout: res.stdout,
         stderr,
         durationMs: res.durationMs,
+        timedOut: res.timedOut,
         lcovPath,
       };
     },

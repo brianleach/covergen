@@ -46,7 +46,7 @@
     "hooks:install": "git config core.hooksPath .githooks",
     "leak-check": "scripts/leak-check.sh",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json",
-    "prepublishOnly": "npm run typecheck && npm test && npm run build"
+    "prepublishOnly": "npm run typecheck && npm test && npm run build && tsx scripts/require-proven-bun.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.123.0",

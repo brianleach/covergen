@@ -208,7 +208,8 @@ export function runFields(summary: RunSummary): Pick<RepoReport, "accepted" | "r
 export function totalMutation(repos: RepoReport[]): MutationScore {
   const killed = repos.reduce((sum, r) => sum + r.mutation.killed, 0);
   const tried = repos.reduce((sum, r) => sum + r.mutation.tried, 0);
-  return { killed, tried, score: tried === 0 ? null : Number((killed / tried).toFixed(3)) };
+  const notJudged = repos.reduce((sum, r) => sum + (r.mutation.notJudged ?? 0), 0);
+  return { killed, tried, ...(notJudged > 0 ? { notJudged } : {}), score: tried === 0 ? null : Number((killed / tried).toFixed(3)) };
 }
 
 /** Run every sweepable repo in config order under one set of ceilings. */

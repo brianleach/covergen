@@ -39,7 +39,7 @@ import { dirtyPaths, openDraftPrs, runCmd, type CmdExec } from "./pr.js";
 import { openPrFromJournal } from "./sweep.js";
 import { blockSpanAt } from "./segments.js";
 import { auditLead, plantBugs, sortedKeys, sourceLines, type AuditedCase, type AuditReport } from "./audit.js";
-import { getRunner } from "./runners/index.js";
+import { coverageRefusal, getRunner } from "./runners/index.js";
 import type { RepoConfig, Runner } from "./types.js";
 
 /** An audited case with the line span a cut would take out of its spec file. */
@@ -233,8 +233,18 @@ export async function recheckPlan(config: Config, repo: RepoConfig, runner: Runn
       kept.push({ candidate: c, caught: 0, rechecked: 0, reason: "kept: its coverage could not be measured again, so it was not cut on a guess" });
       continue;
     }
-    // Every compiled bug counts here, so attempts are bounded only by what the operators can produce.
-    const bugs = await plantBugs(repo, runner, c.spec, c.case, covered, { max, attempts: Number.MAX_SAFE_INTEGER, abort }, config.mutation.timeout_ms);
+    // Every compiled bug counts here, up to the bound, and one timeout ends the re-check.
+    const bugs = await plantBugs(repo, runner, c.spec, c.case, covered, { max, attempts: max, maxTimeouts: 1, abort }, config.mutation.timeout_ms);
+    if (bugs.notJudged) {
+      const n = bugs.notJudged;
+      kept.push({
+        candidate: c,
+        caught: bugs.caught,
+        rechecked: bugs.planted,
+        reason: `kept: ${n} planted ${n === 1 ? "run" : "runs"} timed out and ${n === 1 ? "was" : "were"} not judged`,
+      });
+      continue;
+    }
     if (bugs.caught > 0) {
       kept.push({ candidate: c, caught: bugs.caught, rechecked: bugs.planted, reason: `kept: caught ${bugs.caught} on the re-check` });
       continue;
@@ -348,6 +358,8 @@ async function removeAndOpen(args: RemovalArgs, abort: AbortWatch): Promise<Remo
   const { config, repo, log, report } = args;
   const exec = args.exec ?? runCmd;
   const runner = args.runner ?? getRunner(repo.runner);
+  const refusal = await coverageRefusal(runner, repo);
+  if (refusal !== undefined) throw new Error(refusal);
   const openPr = args.openPr ?? openDraftPrs;
   const texts = await specTexts(repo, report);
   const proposed = planRemovals(report, texts, repo, args.minSavingsMs);
