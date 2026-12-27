@@ -97,7 +97,7 @@ const RepoSchema = z.object({
       package: z.string().min(1).optional(),
       test_glob: z.string().min(1).default("tests/**/test_*.py"),
     })
-    .default({}),
+    .prefault({}),
   /** go only: how to invoke it, which packages to measure, and how to build them. */
   go: z
     .object({
@@ -108,7 +108,7 @@ const RepoSchema = z.object({
       race: z.boolean().default(true),
       build_tags: z.array(z.string().min(1)).min(1).optional(),
     })
-    .default({}),
+    .prefault({}),
   /** cargo only: how to invoke cargo-llvm-cov, which crates to measure, and what to pass the harness. */
   cargo: z
     .object({
@@ -117,7 +117,7 @@ const RepoSchema = z.object({
       packages: z.array(z.string().min(1)).default([]),
       test_args: z.array(z.string()).default([]),
     })
-    .default({}),
+    .prefault({}),
   /** node-test only: how to run the suite, where its tests live, and what coverage reports. */
   node_test: z
     .object({
@@ -126,7 +126,7 @@ const RepoSchema = z.object({
       /** Globs coverage is reported over. Default: the entry's `sources`. */
       coverage_include: z.array(z.string().min(1)).min(1).optional(),
     })
-    .default({}),
+    .prefault({}),
   /**
    * Explore mode's target. Absent means this repo has no explorable web app.
    * The URL and the session file are named, never written: both are environment
@@ -213,7 +213,7 @@ const ConfigSchema = z.object({
       max_tokens_per_sweep: z.number().int().min(0).default(2_000_000),
       timeout_ms: z.number().int().positive().default(600_000),
     })
-    .default({}),
+    .prefault({}),
   /**
    * Options for the `openai-compatible` backend: a local model served on an
    * OpenAI-compatible chat endpoint. `base_url` and `model` are required once any
@@ -230,7 +230,7 @@ const ConfigSchema = z.object({
       concurrency: z.number().int().min(1).default(1),
       seed: z.number().int().optional(),
     })
-    .default({}),
+    .prefault({}),
   anthropic: z
     .object({
       api_key_env: z.string().default("ANTHROPIC_API_KEY"),
@@ -238,7 +238,7 @@ const ConfigSchema = z.object({
       repair_model: z.string().default("claude-sonnet-5"),
       max_tokens: z.number().int().positive().default(16384),
     })
-    .default({}),
+    .prefault({}),
   gate: z
     .object({
       k: z.number().int().min(1).default(3),
@@ -247,7 +247,7 @@ const ConfigSchema = z.object({
       baseline_timeout_ms: z.number().int().positive().default(1_800_000),
       max_repair_rounds: z.number().int().min(0).default(3),
     })
-    .default({}),
+    .prefault({}),
   /** Bounded mutation spot-check on the lines an accepted candidate newly covered. */
   mutation: z
     .object({
@@ -262,7 +262,7 @@ const ConfigSchema = z.object({
       min_killed_ratio: z.number().min(0).max(1).default(0.6),
       timeout_ms: z.number().int().positive().default(300_000),
     })
-    .default({}),
+    .prefault({}),
   /**
    * Ceilings for one unattended run, counted across every repo in it and applied
    * on both backends. They sit above claude_code.max_tokens_per_sweep, which
@@ -291,13 +291,13 @@ const ConfigSchema = z.object({
        */
       reverify_max_commits: z.number().int().min(0).default(200),
     })
-    .default({}),
+    .prefault({}),
   segments: z
     .object({
       max_lines: z.number().int().positive().default(50),
       max_per_file: z.number().int().positive().default(8),
     })
-    .default({}),
+    .prefault({}),
   /**
    * Dollars per million tokens, per model id, merged over the shipped defaults.
    * Prices move; this is the escape hatch that keeps the summary honest without
@@ -305,6 +305,7 @@ const ConfigSchema = z.object({
    */
   price_per_mtok: z
     .record(
+      z.string(),
       z.object({
         input: z.number().nonnegative(),
         output: z.number().nonnegative(),
@@ -335,6 +336,18 @@ const ConfigSchema = z.object({
     }
   }
 });
+
+/**
+ * Zod 4's own wording for a missing key is "expected string, received undefined",
+ * for a fraction where a whole number belongs "expected int, received number",
+ * and for a value outside a fixed list it no longer repeats the value.
+ */
+const explain: z.core.$ZodErrorMap = (issue) => {
+  if (issue.code === "invalid_type" && issue.input === undefined) return "Required";
+  if (issue.code === "invalid_type" && issue.expected === "int") return "Expected integer, received float";
+  if (issue.code === "invalid_value") return `Invalid value ${JSON.stringify(issue.input)}. Expected one of: ${issue.values.join(", ")}`;
+  return undefined;
+};
 
 export type Config = Omit<z.infer<typeof ConfigSchema>, "repos"> & {
   repos: RepoConfig[];
@@ -376,7 +389,7 @@ export function specPathFromTemplate(template: string, relSource: string): strin
 
 export function loadConfig(path: string): Config {
   const raw = parse(readFileSync(path, "utf8"));
-  const parsed = ConfigSchema.parse(raw);
+  const parsed = ConfigSchema.parse(raw, { error: explain });
   const configDir = dirname(resolve(path));
   const warnings: string[] = [];
   const repos: RepoConfig[] = parsed.repos.map((r) => {
