@@ -222,6 +222,7 @@ function rewriteEntry(c: AuditedCase, line: number, outcome: Awaited<ReturnType<
     caughtBefore: c.caught,
     plantedBefore: c.planted,
     ...(m ? { caughtAfter: m.killed, plantedAfter: m.tried, survivorsAfter: m.survivors.length } : {}),
+    ...(m?.notJudged ? { notJudgedAfter: m.notJudged } : {}),
     coveredBefore: c.coveredLines,
     ...(result.covered.length > 0 ? { coveredAfter: result.covered.length } : {}),
     ...(accepted ? { passes: k } : {}),
@@ -442,7 +443,8 @@ export function auditFixLines(summary: AuditFixSummary): string {
   for (const e of summary.rewritten) {
     const at = `${e.spec}:${e.line} "${e.case}"`;
     if (e.status === "accepted") {
-      out.push(`rewritten ${at}: caught ${e.caughtBefore} of ${e.plantedBefore} -> ${e.caughtAfter ?? 0} of ${e.plantedAfter ?? 0}, passes ${e.passes ?? 0} of ${e.passes ?? 0}`);
+      const skipped = e.notJudgedAfter ? `, ${e.notJudgedAfter} not judged` : "";
+      out.push(`rewritten ${at}: caught ${e.caughtBefore} of ${e.plantedBefore} -> ${e.caughtAfter ?? 0} of ${e.plantedAfter ?? 0}${skipped}, passes ${e.passes ?? 0} of ${e.passes ?? 0}`);
     } else if (e.status === "frozen") {
       out.push(`frozen ${at}: ${e.reason ?? "no verdict"} after ${plural(e.attempts, "round")}`);
     } else {

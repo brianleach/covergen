@@ -131,9 +131,9 @@ Things to know when reading it:
 
 - Some planted bugs change nothing a test could see, so an entry is a place to
   look, not a failure.
-- A run that fails or times out counts as caught, so a test that fails now and
-  then can hide a missed bug and make the list too short. Each entry on the list
-  did pass the whole suite.
+- A run that fails without timing out counts as caught, so a test that fails now
+  and then can hide a missed bug and make the list too short. A timed-out run is
+  left untried. Each entry on the list did pass the whole suite.
 - After each source, what failed on its bugs is run again with nothing planted. If
   that fails too, those bugs are not counted, the run stops, the report is marked
   unreliable and the exit code is `1`. A test that fails only now and then

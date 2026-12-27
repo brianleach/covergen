@@ -125,6 +125,21 @@ describe("the report", () => {
     });
   });
 
+  it("prints how many planted runs timed out and were not judged", () => {
+    const cases = [one({ case: "a case", planted: 2, caught: 0, notJudged: 2 })];
+    const totals = totalsOf(cases);
+    expect(totals.notJudged).toBe(2);
+    const markdown = auditMarkdown({
+      startedAt: "x",
+      endedAt: "x",
+      durationMs: 1,
+      deep: false,
+      totals,
+      repos: [{ repo: "r", runner: "vitest", granularity: "case", specs: 1, suiteLines: 2, auditedCases: cases, slowestSpecs: [] }],
+    });
+    expect(markdown).toContain("2 planted runs timed out and were not judged.");
+  });
+
   it("leads with a sentence naming the count, the redundant share and the seconds", () => {
     const markdown = auditMarkdown({
       startedAt: "2026-09-19T00:00:00.000Z",
@@ -195,6 +210,28 @@ describe("plantBugs", () => {
       },
     });
     expect(await readFile(join(repo.cwd, SOURCE), "utf8")).toBe(pristine);
+  });
+
+  it("does not count a timed-out mutant run as caught, and refills the slot", async () => {
+    const repo = await checkout();
+    const { runner } = bugRunner((n) =>
+      n === 1 ? { ok: false, exitCode: 124, timedOut: true, stderr: "covergen: timed out" } : {},
+    );
+    const bugs = await plantBugs(repo, runner, "src/rates.test.ts", "a case", ALL_LINES, { max: 1, attempts: 3, abort }, 1000);
+
+    expect(bugs.planted).toBe(1);
+    expect(bugs.caught).toBe(0);
+    expect(bugs.notJudged).toBe(1);
+    expect(bugs.plantedIds).toEqual(["src/rates.ts#m3-return"]);
+  });
+
+  it("counts every timed-out run as not judged and plants none of them", async () => {
+    const repo = await checkout();
+    const { runner, runs } = bugRunner(() => ({ ok: false, exitCode: 124, timedOut: true, stderr: "covergen: timed out" }));
+    const bugs = await plantBugs(repo, runner, "src/rates.test.ts", "a case", ALL_LINES, { max: 1, attempts: 2, abort }, 1000);
+
+    expect(bugs).toMatchObject({ planted: 0, caught: 0, notJudged: 2, plantedIds: [], caughtIds: [] });
+    expect(runs).toHaveLength(2);
   });
 
   it("puts back the exact bytes of a source that is not UTF-8", async () => {

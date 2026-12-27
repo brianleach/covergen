@@ -30,6 +30,8 @@ export interface ExecResult {
   stdout: string;
   stderr: string;
   durationMs: number;
+  /** True when covergen's timeout killed the process group, not a failure of the command itself. */
+  timedOut?: boolean;
 }
 
 export type ExecFn = (cmd: string[], opts: ExecOptions) => Promise<ExecResult>;
@@ -133,6 +135,7 @@ export function runCommand(cmd: string[], opts: ExecOptions): Promise<ExecResult
         stdout: stdout.toString(),
         stderr: stderr.toString(),
         durationMs: Date.now() - started,
+        timedOut,
       });
     };
 

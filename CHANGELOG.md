@@ -15,6 +15,10 @@ What changed for someone using covergen, newest release first.
   `audit --resume` and `audit --pr` refuse to edit tests unless
   `COVERGEN_ALLOW_UNPROVEN_COVERAGE=1` is set. bun 1.3.7 reports lines a test
   never ran as covered, which can change a verdict.
+- A planted bug whose test run times out is reported as not judged instead of
+  counting as caught or killed, and it does not trigger a repair, rewrite,
+  removal or gap verdict. Reports and PR bodies print how many planted runs
+  were not judged.
 
 ## 0.2.0
 

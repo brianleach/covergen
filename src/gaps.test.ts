@@ -127,6 +127,20 @@ describe("runGaps", () => {
     expect(report.gaps[0]).toMatchObject({ path: PARKING, line: 5, description: "numeric: 20 to 21", text: "if (fee > 20) return 20;" });
   });
 
+  it("leaves a timed-out bug untried instead of counting it caught", async () => {
+    const repo = await checkout();
+    const { runner } = suite(repo, { [PARKING]: [5] }, (c) =>
+      planted(c) ? { ...FAILED, timedOut: true, stderr: "covergen: timed out" } : {},
+    );
+    const report = await gaps(repo, runner);
+
+    expect(report.caught).toBe(0);
+    expect(report.planted).toBe(0);
+    expect(report.untried).toBe(4);
+    expect(report.gaps).toEqual([]);
+    expect(gapsMarkdown(report)).toContain("4 bugs not judged");
+  });
+
   it("does not run the whole suite for a bug the source's own spec catches", async () => {
     const repo = await checkout();
     const { runner, calls } = suite(repo, { [PARKING]: [5] }, (c) => (planted(c) ? FAILED : {}));

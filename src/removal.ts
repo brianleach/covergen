@@ -233,8 +233,18 @@ export async function recheckPlan(config: Config, repo: RepoConfig, runner: Runn
       kept.push({ candidate: c, caught: 0, rechecked: 0, reason: "kept: its coverage could not be measured again, so it was not cut on a guess" });
       continue;
     }
-    // Every compiled bug counts here, so attempts are bounded only by what the operators can produce.
-    const bugs = await plantBugs(repo, runner, c.spec, c.case, covered, { max, attempts: Number.MAX_SAFE_INTEGER, abort }, config.mutation.timeout_ms);
+    // Every compiled bug counts here, up to the bound, and one timeout ends the re-check.
+    const bugs = await plantBugs(repo, runner, c.spec, c.case, covered, { max, attempts: max, maxTimeouts: 1, abort }, config.mutation.timeout_ms);
+    if (bugs.notJudged) {
+      const n = bugs.notJudged;
+      kept.push({
+        candidate: c,
+        caught: bugs.caught,
+        rechecked: bugs.planted,
+        reason: `kept: ${n} planted ${n === 1 ? "run" : "runs"} timed out and ${n === 1 ? "was" : "were"} not judged`,
+      });
+      continue;
+    }
     if (bugs.caught > 0) {
       kept.push({ candidate: c, caught: bugs.caught, rechecked: bugs.planted, reason: `kept: caught ${bugs.caught} on the re-check` });
       continue;

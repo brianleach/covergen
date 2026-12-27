@@ -236,7 +236,7 @@ export function createGoRunner(exec: ExecFn = runCommand): Runner {
       args.push(...(opts.files.length > 0 ? packagesForFiles(opts.files) : packages));
 
       const res = await exec(withPrefix(repo.commandPrefix, args), { cwd: repo.cwd, timeoutMs: opts.timeoutMs, env: opts.env });
-      const out: RunResult = { ok: res.exitCode === 0, exitCode: res.exitCode, stdout: res.stdout, stderr: res.stderr, durationMs: res.durationMs };
+      const out: RunResult = { ok: res.exitCode === 0, exitCode: res.exitCode, stdout: res.stdout, stderr: res.stderr, durationMs: res.durationMs, timedOut: res.timedOut };
       if (!profile || !dir) return out;
 
       if (!existsSync(profile)) {
