@@ -339,10 +339,12 @@ const ConfigSchema = z.object({
 
 /**
  * Zod 4's own wording for a missing key is "expected string, received undefined",
+ * for a fraction where a whole number belongs "expected int, received number",
  * and for a value outside a fixed list it no longer repeats the value.
  */
 const explain: z.core.$ZodErrorMap = (issue) => {
   if (issue.code === "invalid_type" && issue.input === undefined) return "Required";
+  if (issue.code === "invalid_type" && issue.expected === "int") return "Expected integer, received float";
   if (issue.code === "invalid_value") return `Invalid value ${JSON.stringify(issue.input)}. Expected one of: ${issue.values.join(", ")}`;
   return undefined;
 };

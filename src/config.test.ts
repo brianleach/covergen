@@ -419,4 +419,27 @@ describe("what a config gives when a block is left out or a key is wrong", () =>
   test("a wrong type is refused by its path with what was expected and what was given", () => {
     expect(refusal(`gate:\n  k: "3"\n${repo}`)).toEqual([{ path: "gate.k", message: "Invalid input: expected number, received string" }]);
   });
+
+  test("a fraction where a whole number belongs is refused as a float", () => {
+    expect(refusal(`gate:\n  k: 1.5\n${repo}`)).toEqual([{ path: "gate.k", message: "Expected integer, received float" }]);
+  });
+
+  test("a whole number too large or too small to be exact is refused by its path", () => {
+    expect(refusal(`gate:\n  k: 9007199254740992\n${repo}`)).toEqual([{ path: "gate.k", message: "Too big: expected int to be <=9007199254740991" }]);
+    expect(refusal(`openai_compatible:\n  seed: -9007199254740992\n${repo}`)).toEqual([
+      { path: "openai_compatible.seed", message: "Too small: expected int to be >=-9007199254740991" },
+    ]);
+  });
+
+  test("an infinite price is refused by its path", () => {
+    const price = "{ input: .inf, output: 2, cache_read: 0.1, cache_write: 1.5 }";
+    expect(refusal(`price_per_mtok:\n  model-x: ${price}\n${repo}`)).toEqual([
+      { path: "price_per_mtok.model-x.input", message: "Invalid input: expected number, received Infinity" },
+    ]);
+  });
+
+  test("spaces around openai_compatible.base_url are dropped", () => {
+    const cfg = loadConfig(write(`openai_compatible:\n  base_url: " http://h/v1 "\n${repo}`));
+    expect(cfg.openai_compatible.base_url).toBe("http://h/v1");
+  });
 });

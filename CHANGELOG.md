@@ -4,10 +4,8 @@ What changed for someone using covergen, newest release first.
 
 ## Unreleased
 
-- Installing covergen no longer prints a high security warning for `zod`. Every
-  `covergen.yaml` that loaded still loads the same way, except that a whole
-  number above 9007199254740991 and a price of `.inf` are now refused, and spaces
-  around `openai_compatible.base_url` are dropped.
+- A `covergen.yaml` with a whole number too large or too small to be exact, or
+  an infinite price, is now refused with a message that names the key.
 
 ## 0.2.0
 
