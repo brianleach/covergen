@@ -60,8 +60,10 @@ read "Breaking or changed" before you upgrade an unattended job.
   cannot go back without losing an edit, no PR opens. The checkout stays where it is
   and the way back is printed.
 - `sweep --pr` leaves alone any file an open covergen PR already writes.
-- With vitest, a gate or audit run of one spec file starts faster, and on vitest 1.1
-  to 3 it uses one worker instead of one per core. Whole-suite runs are unchanged.
+- With vitest, runs skip the npx step when vitest is installed in the repo and no
+  `command_prefix` is set. On vitest 1.1 to 3 a gate or audit run of one spec file
+  then uses one worker instead of one per core. Whole-suite runs keep vitest's own
+  pool.
 - `covergen pr --from <journal>` opens the draft PR for a run that ended without one,
   without generating anything again. When only some parts of a large run opened, it
   opens the missing ones.
