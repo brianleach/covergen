@@ -331,8 +331,8 @@ export async function plantBugs(repo: RepoConfig, runner: Runner, spec: string, 
       } finally {
         planted.undo();
       }
-      // A bug the parser rejected says nothing about the test, exactly as in the gate.
-      if (!mutantCompiled(run)) continue;
+      // A timeout says nothing about the test, exactly as a rejected mutant does not.
+      if (run.timedOut || !mutantCompiled(run)) continue;
       const id = qualifiedMutantId(path, bug.id);
       out.planted += 1;
       out.plantedIds.push(id);

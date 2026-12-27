@@ -94,6 +94,7 @@ interface Scripted {
   ok: boolean;
   stdout?: string;
   stderr?: string;
+  timedOut?: boolean;
   /** Line hits written to an lcov file for this run. */
   coverage?: Record<number, number>;
 }
@@ -137,6 +138,7 @@ function fakeRunner(script: Scripted[], runner: RunnerName = "rspec", specRel: s
         stdout: step.stdout ?? "",
         stderr: step.stderr ?? "",
         durationMs: 1,
+        ...(step.timedOut ? { timedOut: true } : {}),
         ...(lcovPath ? { lcovPath } : {}),
       };
     },
@@ -653,6 +655,21 @@ describe("evaluate mutation spot-check", () => {
     expect(result.error).toContain("line 2: relational: == to !=");
     expect(result.error).toContain("line 2: condition: if to unless");
     expect(readFileSync(join(tmp, SOURCE), "utf8")).toBe(MUTABLE);
+  });
+
+  it("does not count a timed-out mutant run as killing the bug", async () => {
+    writeRel(SPEC, "RSpec.describe Charger do\nend\n");
+    writeRel(SOURCE, MUTABLE);
+    const runner = fakeRunner([
+      { ok: true, coverage: { 2: 1 } },
+      { ok: false, timedOut: true, stderr: "covergen: timed out after 2222ms" },
+      { ok: false, timedOut: true, stderr: "covergen: timed out after 2222ms" },
+    ]);
+    const result = await evaluate(args({ runner, mutation: on }));
+
+    expect(result.status).toBe("weak_assertions");
+    expect(result.mutation).toMatchObject({ tried: 0, killed: 0 });
+    expect(result.error).toContain("timed out");
   });
 
   it("rejects when no operator applies to the covered lines, rather than accepting on coverage", async () => {

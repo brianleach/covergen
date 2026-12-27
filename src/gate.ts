@@ -327,6 +327,7 @@ export async function evaluate(args: EvaluateArgs): Promise<GateResult> {
 
     let killed = 0;
     let tried = 0;
+    let timedOut = 0;
     const survivors: MutationSummary["survivors"] = [];
     for (const mutant of mutants) {
       if (tried >= mutation.maxMutants) break;
@@ -344,6 +345,12 @@ export async function evaluate(args: EvaluateArgs): Promise<GateResult> {
         bug.undo();
       }
       runs.push(run);
+      // A timeout says nothing about the test: under load a slow run must not
+      // count as killing the mutant.
+      if (run.timedOut) {
+        timedOut += 1;
+        continue;
+      }
       // Not applicable, not killed: a mutant the parser rejected is dropped from
       // the count rather than scored, the way a build failure is not a test result.
       if (!mutantCompiled(run)) continue;
@@ -363,8 +370,10 @@ export async function evaluate(args: EvaluateArgs): Promise<GateResult> {
           delta,
           mutation: summary,
           error:
-            `${shortfall}: nothing on lines ${delta.newlyCovered.join(", ")} of ${sourceRel} can be broken in a way this test could notice. ` +
-            "Target a line with a branch, a comparison or a returned value, and assert on what it produces.",
+            timedOut > 0
+              ? `no planted bug could be judged: ${timedOut} run${timedOut === 1 ? "" : "s"} timed out; raise mutation.timeout_ms or reduce load`
+              : `${shortfall}: nothing on lines ${delta.newlyCovered.join(", ")} of ${sourceRel} can be broken in a way this test could notice. ` +
+                "Target a line with a branch, a comparison or a returned value, and assert on what it produces.",
         };
       }
       const list = survivors.map((s) => `line ${s.line}: ${s.description}`).join("\n");

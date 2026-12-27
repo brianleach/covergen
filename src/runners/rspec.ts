@@ -127,6 +127,7 @@ export function createRspecRunner(exec: ExecFn = runCommand): Runner {
         stdout: res.stdout,
         stderr,
         durationMs: res.durationMs,
+        timedOut: res.timedOut,
         lcovPath,
       };
     },

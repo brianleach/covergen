@@ -274,8 +274,8 @@ export async function evaluateRewrite(args: RewriteArgs): Promise<RewriteGateRes
       try {
         const run = await caseRun(false, mutation.timeoutMs);
         runs.push(run);
-        // A bug the parser rejected says nothing about the test, as in the unit gate.
-        if (!mutantCompiled(run)) return false;
+        // A timeout or a parser-rejected bug says nothing about the test, as in the unit gate.
+        if (run.timedOut || !mutantCompiled(run)) return false;
         tried += 1;
         if (run.ok) survivors.push({ id: bug.id, line: bug.mutant.line, description: bug.mutant.description });
         else caughtIds.push(bug.id);

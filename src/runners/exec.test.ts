@@ -61,6 +61,7 @@ describe("runCommand", () => {
     expect(res.stdout).toBe("out");
     expect(res.stderr).toBe("err");
     expect(res.durationMs).toBeGreaterThanOrEqual(0);
+    expect(res.timedOut).toBe(false);
   });
 
   it("reports a non-zero exit code without throwing", async () => {
@@ -113,6 +114,7 @@ describe("runCommand", () => {
     });
     expect(res.stderr).toContain("timed out after 300ms");
     expect(res.exitCode).not.toBe(0);
+    expect(res.timedOut).toBe(true);
     expect(res.durationMs).toBeLessThan(30_000);
   });
 

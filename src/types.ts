@@ -273,6 +273,8 @@ export interface RunResult {
   stdout: string;
   stderr: string;
   durationMs: number;
+  /** True when covergen's timeout killed the run, not a test failure. */
+  timedOut?: boolean;
   /** Absolute path to an lcov.info file when coverage was requested and produced. */
   lcovPath?: string;
 }

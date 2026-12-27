@@ -27,7 +27,16 @@ function packages() {
   return parsePackageList(`${MODULE}\t${cwd}\n${MODULE}/cmd/gomin\t${join(cwd, "cmd", "gomin")}\n`);
 }
 
-type Options = { version?: string; versionExit?: number; vetExit?: number; writeProfile?: boolean; runExit?: number; gofmtList?: string };
+type Options = {
+  version?: string;
+  versionExit?: number;
+  vetExit?: number;
+  writeProfile?: boolean;
+  runExit?: number;
+  gofmtList?: string;
+  buildExit?: number;
+  buildStderr?: string;
+};
 
 function fakeExec(opts: Options = {}) {
   const calls: string[][] = [];
@@ -38,6 +47,18 @@ function fakeExec(opts: Options = {}) {
     if (cmd[1] === "vet") return ok("", opts.vetExit ?? 0);
     if (cmd[1] === "list") return ok(`${MODULE}\t${o.cwd}\n${MODULE}/cmd/gomin\t${join(o.cwd, "cmd", "gomin")}\n`);
     if (cmd[0] === "gofmt") return ok(cmd[1] === "-l" ? (opts.gofmtList ?? "") : "--- a\n+++ b\n-  x := 1\n+\tx := 1\n");
+    if (cmd[1] === "test" && cmd.includes("-c")) {
+      if ((opts.buildExit ?? 0) !== 0) {
+        return { exitCode: opts.buildExit!, stdout: "", stderr: opts.buildStderr ?? "compile error", durationMs: 1 };
+      }
+      writeFileSync(cmd[cmd.indexOf("-o") + 1]!, "binary");
+      return ok("", 0);
+    }
+    if (cmd[0]?.includes("/.covergen/go-bin/")) {
+      const flag = cmd.find((a) => a.startsWith("-test.coverprofile="));
+      if (flag && opts.writeProfile !== false) writeFileSync(flag.slice("-test.coverprofile=".length), profile());
+      return ok("", opts.runExit ?? 0);
+    }
     const flag = cmd.find((a) => a.startsWith("-coverprofile="));
     if (flag && opts.writeProfile !== false) writeFileSync(flag.slice("-coverprofile=".length), profile());
     return ok("ok\t" + MODULE, opts.runExit ?? 0);
@@ -159,6 +180,68 @@ describe("go run", () => {
     await createGoRunner(execOff).run(repo, { files: ["rates_test.go"], coverage: false, timeoutMs: 1000, gate: true });
     expect(off.find((c) => c[1] === "test")!).not.toContain("-race");
   });
+
+  it("builds one test binary per single package and reuses it while sources are unchanged", async () => {
+    const { calls, exec } = fakeExec();
+    const runner = createGoRunner(exec);
+    const opts = { files: ["rates_test.go"], coverage: true, timeoutMs: 1000, gate: true };
+    const first = await runner.run(makeRepo(), opts);
+    const second = await runner.run(makeRepo(), opts);
+    const third = await runner.run(makeRepo(), { ...opts, coverage: false });
+
+    expect(first.ok).toBe(true);
+    expect(second.ok).toBe(true);
+    expect(third.ok).toBe(true);
+    expect(first.lcovPath).toBeTruthy();
+    expect(second.lcovPath).toBeTruthy();
+    expect(calls.filter((c) => c[1] === "test" && c.includes("-c"))).toHaveLength(1);
+    expect(calls.filter((c) => c[0]?.includes("/.covergen/go-bin/"))).toHaveLength(3);
+  });
+
+  it("rebuilds when a source in the package changes", async () => {
+    const { calls, exec } = fakeExec();
+    const runner = createGoRunner(exec);
+    const opts = { files: ["rates_test.go"], coverage: false, timeoutMs: 1000, gate: true };
+    await runner.run(makeRepo(), opts);
+    writeFileSync(join(cwd, "rates.go"), "package rates\nvar x = 1\n");
+    await runner.run(makeRepo(), opts);
+
+    expect(calls.filter((c) => c[1] === "test" && c.includes("-c"))).toHaveLength(2);
+  });
+
+  it("reports a compile failure from the test build as build failed with no lcov", async () => {
+    const { exec } = fakeExec({ buildExit: 1, buildStderr: "# rates\n./rates.go:1: syntax error" });
+    const res = await createGoRunner(exec).run(makeRepo(), { files: ["rates_test.go"], coverage: true, timeoutMs: 1000, gate: true });
+
+    expect(res.ok).toBe(false);
+    expect(res.lcovPath).toBeUndefined();
+    expect(res.stderr).toContain("[build failed]");
+  });
+
+  it("keeps go test when a command_prefix runs in another environment", async () => {
+    const { calls, exec } = fakeExec();
+    await createGoRunner(exec).run(makeRepo({ commandPrefix: ["docker", "exec", "web"] }), {
+      files: ["rates_test.go"],
+      coverage: false,
+      timeoutMs: 1000,
+      gate: true,
+    });
+
+    expect(calls.some((c) => c[1] === "test" && c.includes("-c"))).toBe(false);
+    const test = calls.find((c) => c.includes("test"))!;
+    expect(test.slice(0, 5)).toEqual(["docker", "exec", "web", "go", "test"]);
+  });
+
+  it.skipIf(process.platform !== "darwin")(
+    "keeps go test for a non-gate run on macOS, where a fresh binary is revalidated",
+    async () => {
+      const { calls, exec } = fakeExec();
+      await createGoRunner(exec).run(makeRepo(), { files: ["rates_test.go"], coverage: false, timeoutMs: 1000 });
+
+      expect(calls.some((c) => c[1] === "test" && c.includes("-c"))).toBe(false);
+      expect(calls.find((c) => c.includes("test"))).toContain(".");
+    },
+  );
 
   it("keeps the exit code and reports the missing profile rather than failing the run", async () => {
     const { exec } = fakeExec({ writeProfile: false, runExit: 1 });

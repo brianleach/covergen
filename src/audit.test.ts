@@ -196,6 +196,18 @@ describe("plantBugs", () => {
     expect(await readFile(join(repo.cwd, SOURCE), "utf8")).toBe(pristine);
   });
 
+  it("does not count a timed-out mutant run as caught, and refills the slot", async () => {
+    const repo = await checkout();
+    const { runner } = bugRunner((n) =>
+      n === 1 ? { ok: false, exitCode: 124, timedOut: true, stderr: "covergen: timed out" } : {},
+    );
+    const bugs = await plantBugs(repo, runner, "src/rates.test.ts", "a case", ALL_LINES, { max: 1, attempts: 3, abort }, 1000);
+
+    expect(bugs.planted).toBe(1);
+    expect(bugs.caught).toBe(0);
+    expect(bugs.plantedIds).toEqual(["src/rates.ts#m3-return"]);
+  });
+
   it("puts back the exact bytes of a source that is not UTF-8", async () => {
     const repo = await checkout();
     const abs = join(repo.cwd, SOURCE);

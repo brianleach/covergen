@@ -295,7 +295,7 @@ export function createNodeTestRunner(exec: ExecFn = runCommand): Runner {
         }
       }
 
-      return { ok: res.exitCode === 0, exitCode: res.exitCode, stdout: res.stdout, stderr, durationMs: res.durationMs, lcovPath };
+      return { ok: res.exitCode === 0, exitCode: res.exitCode, stdout: res.stdout, stderr, durationMs: res.durationMs, timedOut: res.timedOut, lcovPath };
     },
 
     async listCases(repo: RepoConfig, specPath: string): Promise<TestCase[]> {

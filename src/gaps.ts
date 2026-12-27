@@ -99,7 +99,7 @@ export interface GapsArgs {
 
 const NOTES = [
   "Some planted bugs change nothing a test could see, so an entry here is a place to look, not a failure.",
-  "A bug counts as caught when a run fails or times out. A test that fails now and then can hide a missed bug, so with flaky tests this list can be too short. One that fails while nothing is planted ends the run as unreliable.",
+  "A bug counts as caught when a run fails without timing out. A timed-out run is left untried. A test that fails now and then can hide a missed bug, so with flaky tests this list can be too short. One that fails while nothing is planted ends the run as unreliable.",
 ];
 
 /** Each source file's covered lines, the most valuable file first. */
@@ -174,7 +174,7 @@ async function findGaps(args: GapsArgs, watch: AbortWatch): Promise<GapsReport> 
   await discardCoverageDir(measured.lcovPath);
   report.coverage = scopeCoverage(repo, suite).sources;
 
-  // A timed-out run counts as caught, so a run slower than the bug timeout even
+  // A timed-out run is left untried, so a run slower than the bug timeout even
   // with nothing planted has to be given longer.
   const patience = (unbroken: RunResult): number => Math.max(config.mutation.timeout_ms, 2 * unbroken.durationMs);
   const suitePatience = patience(clean);
@@ -252,6 +252,11 @@ async function findGaps(args: GapsArgs, watch: AbortWatch): Promise<GapsReport> 
       }
       // A signal or an edit changed the source while the tests ran, so their result is about neither version.
       if (verdict === undefined || watch.aborted() || report.edited) {
+        report.untried += 1;
+        continue;
+      }
+      // A timeout says nothing about the bug: leave it untried rather than caught.
+      if (verdict.timedOut) {
         report.untried += 1;
         continue;
       }
