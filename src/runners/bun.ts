@@ -2,14 +2,20 @@
  * bun test runner. lcov via --coverage-reporter=lcov into a per-run directory.
  * No extra dependency is needed in the target repo. bun has no coverage include
  * flag, so COVERGEN_SOURCE narrows the lcov after the run instead.
+ *
+ * bun reports only the files a test loaded, so a whole-project run adds the source
+ * files it left out, at 0%, and every record is cut down to the lines that hold code,
+ * both as on node:test (`measured-lines.ts`).
  */
 
-import { readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { join, relative } from "node:path";
+import { globToRegExp } from "../git.js";
 import { normalizePath } from "../lcov.js";
 import type { RepoConfig, RunOptions, RunResult, Runner, TestCase } from "../types.js";
 import { casesIn, escapeRegExp, jsCases } from "./cases.js";
 import { coverageOutDir, resolveLcov, runCommand, withPrefix, type ExecFn } from "./exec.js";
+import { addUnloadedFiles, correctLines } from "./measured-lines.js";
 
 /**
  * Keep only the lcov record for `source`, relative to cwd. bun reports every file the spec
@@ -26,6 +32,43 @@ function narrowLcov(lcovPath: string, source: string, cwd: string): void {
     return sf !== undefined && normalizePath(sf, { cwd }) === target;
   });
   writeFileSync(lcovPath, kept.map((record) => `${record.replace(/^\r?\n/, "")}end_of_record\n`).join(""));
+}
+
+/** `coveragePathIgnorePatterns = "..."` or a list of them, comments between entries allowed. */
+const IGNORE_SETTING = /^[^\S\n]*coveragePathIgnorePatterns\s*=\s*(\[(?:\s|,|#.*|"[^"\n]*"|'[^'\n]*')*\]|"[^"\n]*"|'[^'\n]*')/m;
+
+/**
+ * Whether the repo's bunfig.toml keeps a file out of coverage. bun leaves such a file
+ * out even when a test loads it, so at 0% it would be a target no test can improve.
+ */
+function ignoredByBunfig(cwd: string): (path: string) => boolean {
+  let text: string;
+  try {
+    text = readFileSync(join(cwd, "bunfig.toml"), "utf8");
+  } catch {
+    return () => false;
+  }
+  const setting = IGNORE_SETTING.exec(text)?.[1] ?? "";
+  const patterns = [...setting.matchAll(/#.*|"([^"\n]*)"|'([^'\n]*)'/g)].flatMap((m) => m[1] ?? m[2] ?? []).map(globToRegExp);
+  return (path) => patterns.some((re) => re.test(path));
+}
+
+/** The other two test file names bun runs. The rest are never sources for any runner (`isTestFile`). */
+const UNDERSCORE_TEST = /_(?:test|spec)\.[cm]?[jt]sx?$/;
+
+/** True when `path` goes through a link. bun reports the real path only, so the link would stay at 0%. */
+function isLinked(cwd: string, path: string): boolean {
+  try {
+    return normalizePath(relative(realpathSync(cwd), realpathSync(join(cwd, path)))) !== path;
+  } catch {
+    return false;
+  }
+}
+
+/** The files bun never reports even when a test loads them, which no test could raise. */
+function neverReported(repo: RepoConfig): (path: string) => boolean {
+  const ignored = ignoredByBunfig(repo.cwd);
+  return (path) => UNDERSCORE_TEST.test(path) || ignored(path) || isLinked(repo.cwd, path);
 }
 
 export function createBunRunner(exec: ExecFn = runCommand): Runner {
@@ -77,11 +120,20 @@ export function createBunRunner(exec: ExecFn = runCommand): Runner {
       let lcovPath: string | undefined;
       let stderr = res.stderr;
       if (lcovTarget) {
+        // A passing suite that loads no source file makes bun write no lcov at all. Behind
+        // a command prefix a missing file can also be one the container kept, so it stays missing.
+        if (opts.wholeProject && res.exitCode === 0 && !repo.commandPrefix?.length && !existsSync(lcovTarget)) {
+          writeFileSync(lcovTarget, "");
+        }
         const resolved = resolveLcov(lcovTarget);
         lcovPath = resolved.lcovPath;
         if (resolved.note) stderr += resolved.note;
         const source = opts.env?.COVERGEN_SOURCE;
         if (lcovPath && source) narrowLcov(lcovPath, source, repo.cwd);
+        if (lcovPath) {
+          correctLines(lcovPath, repo.cwd);
+          if (opts.wholeProject) await addUnloadedFiles(lcovPath, repo, neverReported(repo));
+        }
       }
 
       return {
