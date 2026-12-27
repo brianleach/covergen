@@ -5,7 +5,7 @@
  */
 
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import type { RepoConfig, RunOptions, RunResult, Runner, TestCase } from "../types.js";
 import { casesIn, jsCases } from "./cases.js";
 import { coverageOutDir, resolveLcov, runCommand, withPrefix, type ExecFn } from "./exec.js";
@@ -31,18 +31,53 @@ function providerPaths(repo: RepoConfig): string[] {
 }
 
 /**
- * Run the installed vitest entry directly when it is on this machine. npx adds
- * an npm exec process and about 130ms per invocation, which a gate repeats many
- * times. A commandPrefix runs in another environment, so it keeps npx.
+ * The installed vitest package, when its entry can be run without npx. npx adds
+ * an npm exec process and a noticeable start-up delay to every invocation, and a
+ * gate repeats them many times. A commandPrefix runs in another environment, and
+ * a vitest that sits above both cwd and root is npx's to find, so both keep npx.
  */
-function vitestCommand(repo: RepoConfig): string[] {
-  if (!repo.commandPrefix || repo.commandPrefix.length === 0) {
-    for (const base of moduleBases(repo)) {
-      const entry = join(base, "node_modules", "vitest", "vitest.mjs");
-      if (existsSync(entry)) return [process.execPath, entry];
-    }
+function installedVitest(repo: RepoConfig): string | undefined {
+  if (repo.commandPrefix && repo.commandPrefix.length > 0) return undefined;
+  return moduleBases(repo)
+    .map((base) => join(base, "node_modules", "vitest"))
+    .find((dir) => existsSync(join(dir, "vitest.mjs")));
+}
+
+/** Vitest releases from 1.1.0 up to, not including, 4.0.0. */
+const WORKER_PER_CORE = /^(?:1\.[1-9]\d*|[23]\.\d+)\.\d+$/;
+
+/**
+ * The flags that keep a run of one spec file to one worker on the vitest in
+ * `vitestDir`. The releases above start a worker per core whatever the number
+ * of files, and --no-file-parallelism is the one flag all of them accept that
+ * also holds when the repo's config sizes its own pool. Older releases reject
+ * the flag and newer ones start workers as files need them, so every other
+ * version, and one that cannot be read, gets no flag: a run must not fail on a
+ * flag the repo never asked for.
+ */
+function oneWorkerFlags(vitestDir: string): string[] {
+  try {
+    const { version } = JSON.parse(readFileSync(join(vitestDir, "package.json"), "utf8")) as { version?: unknown };
+    return WORKER_PER_CORE.test(String(version)) ? ["--no-file-parallelism"] : [];
+  } catch {
+    return [];
   }
-  return ["npx", "vitest"];
+}
+
+/**
+ * PATH as `npx vitest` hands it to the tests: node_modules/.bin beside the
+ * vitest it found, then under cwd and every folder above it, ahead of the
+ * caller's own PATH. A test that calls a tool the project installed by its bare
+ * name passes under `npm test` only because of these folders.
+ */
+function pathWithLocalBins(vitestDir: string, cwd: string, path: string | undefined): string {
+  const dirs = [join(dirname(vitestDir), ".bin")];
+  for (let dir = cwd; ; dir = dirname(dir)) {
+    dirs.push(join(dir, "node_modules", ".bin"));
+    if (dirname(dir) === dir) break;
+  }
+  if (path) dirs.push(path);
+  return dirs.join(delimiter);
 }
 
 /** The first vitest or vite config in cwd, as text. */
@@ -119,16 +154,17 @@ export function createVitestRunner(exec: ExecFn = runCommand): Runner {
     },
 
     async run(repo: RepoConfig, opts: RunOptions): Promise<RunResult> {
-      const args = [...vitestCommand(repo), "run", ...opts.files];
+      const vitestDir = installedVitest(repo);
+      // `node` is looked up on the PATH the run is given, which is how the entry's
+      // own shebang finds it under npx: the tests run on the node the project
+      // would pick, not on the one running covergen.
+      const args = [...(vitestDir ? ["node", join(vitestDir, "vitest.mjs")] : ["npx", "vitest"]), "run", ...opts.files];
       // -t matches against the full name, so the `it` name alone selects the case
       // whatever describe blocks it sits in.
       if (opts.caseFilter) args.push("-t", opts.caseFilter);
-      // A gate or audit run measures one spec file, repeatedly. Vitest sizes its
-      // fork pool from CPU count, so one file still spawns a full pool (20
-      // processes and 1.36GiB summed RSS on an 18-core machine). One worker keeps
-      // the result and cuts the pool to a handful of processes. Whole-project
-      // baselines keep the default pool.
-      if (opts.files.length === 1) args.push("--minWorkers=1", "--maxWorkers=1");
+      // A gate or audit run measures one spec file, repeatedly, and one worker is
+      // all it can use. Whole-project baselines keep the default pool.
+      if (vitestDir && opts.files.length === 1) args.push(...oneWorkerFlags(vitestDir));
 
       let lcovTarget: string | undefined;
       if (opts.coverage) {
@@ -155,7 +191,9 @@ export function createVitestRunner(exec: ExecFn = runCommand): Runner {
       const res = await exec(withPrefix(repo.commandPrefix, args), {
         cwd: repo.cwd,
         timeoutMs: opts.timeoutMs,
-        env: opts.env,
+        env: vitestDir
+          ? { ...opts.env, PATH: pathWithLocalBins(vitestDir, repo.cwd, opts.env?.PATH ?? process.env.PATH) }
+          : opts.env,
       });
 
       let lcovPath: string | undefined;

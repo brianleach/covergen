@@ -60,6 +60,8 @@ read "Breaking or changed" before you upgrade an unattended job.
   cannot go back without losing an edit, no PR opens. The checkout stays where it is
   and the way back is printed.
 - `sweep --pr` leaves alone any file an open covergen PR already writes.
+- With vitest, a gate or audit run of one spec file starts faster, and on vitest 1.1
+  to 3 it uses one worker instead of one per core. Whole-suite runs are unchanged.
 - `covergen pr --from <journal>` opens the draft PR for a run that ended without one,
   without generating anything again. When only some parts of a large run opened, it
   opens the missing ones.
