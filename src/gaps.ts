@@ -137,6 +137,7 @@ async function findGaps(args: GapsArgs, watch: AbortWatch): Promise<GapsReport> 
   const started = Date.now();
   const runner = args.runner ?? getRunner(repo.runner);
   await runner.preflight(repo);
+  for (const warning of (await runner.warnings?.(repo)) ?? []) log.warn({ repo: repo.name }, warning);
 
   const run = (files: string[], coverage: boolean, timeoutMs: number): Promise<RunResult> => runner.run(repo, { files, coverage, timeoutMs });
   const report: GapsReport = {

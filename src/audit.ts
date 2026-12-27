@@ -355,6 +355,8 @@ async function auditRepo(args: AuditArgs, watch: AbortWatch): Promise<AuditRepor
   const started = Date.now();
   const runner = stoppable(args.runner ?? getRunner(repo.runner), watch);
   await runner.preflight(repo);
+  // A verdict is only as good as the coverage under it, and the runner knows when that is in doubt.
+  for (const warning of (await runner.warnings?.(repo)) ?? []) log.warn({ repo: repo.name }, warning);
 
   // One whole-suite run: what every other test already reaches, which is the
   // denominator the redundancy check subtracts from.

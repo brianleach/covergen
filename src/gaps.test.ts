@@ -9,6 +9,7 @@ import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import pino from "pino";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EXIT_ABORTED, watchForAbort, type SignalSource } from "./abort.js";
 import { auditCommand, EXIT_ERROR, EXIT_NONE_ACCEPTED, EXIT_OK, type AuditOpts } from "./cli.js";
@@ -104,6 +105,15 @@ const ids = (report: GapsReport): string[] => report.gaps.map((g) => g.id);
 const LINE_5 = ["m5-relational", "m5-condition", "m5-numeric", "m5-return"].map((id) => `${PARKING}#${id}`);
 
 describe("runGaps", () => {
+  it("logs what the runner warns about", async () => {
+    const repo = await checkout();
+    const logged: { level: number; repo: string; msg: string }[] = [];
+    const capture = pino({ level: "warn" }, { write: (line: string) => logged.push(JSON.parse(line) as (typeof logged)[number]) });
+    const { runner } = suite(repo, { [PARKING]: [] }, () => ({}));
+    await gaps(repo, { ...runner, warnings: async () => ["this bun is older than the one the coverage is proven on"] }, { log: capture });
+    expect(logged.map((l) => [l.level, l.repo, l.msg])).toEqual([[40, repo.name, "this bun is older than the one the coverage is proven on"]]);
+  });
+
   it("lists a bug only when the whole suite passes with it, not when its own spec does", async () => {
     const repo = await checkout();
     // The source's own spec misses everything. The suite notices all but 20 to 21.

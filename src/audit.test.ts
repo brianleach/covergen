@@ -1,6 +1,7 @@
 import { cp, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import pino from "pino";
 import { describe, expect, it } from "vitest";
 import { Stopped, watchForAbort } from "./abort.js";
 import { auditMarkdown, caseBody, plantBugs, runAudit, sortedKeys, sourceLines, staticReason, totalsOf, verdictFor, type AuditedCase, type AuditReport } from "./audit.js";
@@ -265,6 +266,26 @@ describe("plantBugs", () => {
 describe("sortedKeys", () => {
   it("orders by path, then by line as a number", () => {
     expect(sortedKeys(["b.ts:1", "a.ts:10", "a.ts:9"])).toEqual(["a.ts:9", "a.ts:10", "b.ts:1"]);
+  });
+});
+
+describe("runAudit warnings", () => {
+  it("logs what the runner warns about before the first run", async () => {
+    const repo = await checkout();
+    const logged: { level: number; repo: string; msg: string }[] = [];
+    const capture = pino({ level: "warn" }, { write: (line: string) => logged.push(JSON.parse(line) as (typeof logged)[number]) });
+    const runner: Runner = {
+      name: "bun",
+      preflight: async () => undefined,
+      warnings: async () => ["this bun is older than the one the coverage is proven on"],
+      run: async () => {
+        expect(logged.map((l) => [l.level, l.repo, l.msg])).toEqual([[40, repo.name, "this bun is older than the one the coverage is proven on"]]);
+        return result();
+      },
+      specPathFor: (_repo, rel) => rel,
+    };
+    // The suite run returns no lcov, which ends the audit: the warning has to be out by then.
+    await expect(runAudit({ config, repo, log: capture, deep: false, limit: 0, runner })).rejects.toThrow(/suite coverage run/);
   });
 });
 

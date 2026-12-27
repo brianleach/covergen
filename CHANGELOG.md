@@ -22,6 +22,9 @@ read "Breaking or changed" before you upgrade an unattended job.
   changed when both are given.
 - `audit --gaps` lists the planted bugs on covered lines that the whole suite
   misses.
+- With a bun older than 1.4.5, `audit`, `run`, `sweep` and `preflight` warn that
+  its line coverage is not proven. bun 1.3.7 reports lines a test never ran as
+  covered, which can change a verdict.
 
 ### Write end to end specs for a live app
 

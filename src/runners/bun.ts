@@ -28,6 +28,27 @@ function narrowLcov(lcovPath: string, source: string, cwd: string): void {
   writeFileSync(lcovPath, kept.map((record) => `${record.replace(/^\r?\n/, "")}end_of_record\n`).join(""));
 }
 
+/**
+ * The oldest bun this runner's line coverage is proven on. bun 1.3.7 marks a
+ * line of a function the run never called as covered, and the audit then spends
+ * its planted bugs there instead of on the lines the case runs.
+ */
+const PROVEN_BUN = "1.4.5";
+
+/** What to tell someone whose `bun --version` printed `version`, or undefined from PROVEN_BUN on. */
+export function unprovenBun(version: string): string | undefined {
+  // Output that is not a version ranks above everything: there is nothing to say about it.
+  const rank = (v: string): number => {
+    const m = /^(\d+)\.(\d+)\.(\d+)/.exec(v.trim());
+    return m ? Number(m[1]) * 1e6 + Number(m[2]) * 1e3 + Number(m[3]) : Infinity;
+  };
+  if (rank(version) >= rank(PROVEN_BUN)) return undefined;
+  return (
+    `bun ${version.trim()} is older than ${PROVEN_BUN}, the oldest bun whose line coverage is proven here. ` +
+    "bun 1.3.7 reports lines a test never ran as covered, which can change an audit verdict. Upgrade bun."
+  );
+}
+
 export function createBunRunner(exec: ExecFn = runCommand): Runner {
   return {
     name: "bun",
@@ -48,6 +69,12 @@ export function createBunRunner(exec: ExecFn = runCommand): Runner {
             .join("\n"),
         );
       }
+    },
+
+    async warnings(repo: RepoConfig): Promise<string[]> {
+      const res = await exec(withPrefix(repo.commandPrefix, ["bun", "--version"]), { cwd: repo.cwd, timeoutMs: 60_000 });
+      const old = unprovenBun(res.stdout);
+      return old ? [old] : [];
     },
 
     async listCases(repo: RepoConfig, specPath: string): Promise<TestCase[]> {
