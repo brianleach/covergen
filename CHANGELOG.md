@@ -2,6 +2,13 @@
 
 What changed for someone using covergen, newest release first.
 
+## Unreleased
+
+- Installing covergen no longer prints a high security warning for `zod`. Every
+  `covergen.yaml` that loaded still loads the same way, except that a whole
+  number above 9007199254740991 and a price of `.inf` are now refused, and spaces
+  around `openai_compatible.base_url` are dropped.
+
 ## 0.2.0
 
 0.1.0 could write unit tests. 0.2.0 can also judge the tests a repo already has,

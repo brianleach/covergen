@@ -359,3 +359,64 @@ describe("generatorBackend", () => {
     expect(() => loadConfig(write(`openai_compatible:\n  base_url: http://h/v1\n${perRepo}`))).toThrow(/openai_compatible.model/);
   });
 });
+
+describe("what a config gives when a block is left out or a key is wrong", () => {
+  const repo = `repos:\n  - name: a\n    root: .\n    runner: vitest\n    sources: ["src/**/*.ts"]\n`;
+  const write = (yaml: string) => {
+    const path = join(mkdtempSync(join(tmpdir(), "covergen-")), "covergen.yaml");
+    writeFileSync(path, yaml);
+    return path;
+  };
+  const refusal = (yaml: string): { path: string; message: string }[] => {
+    try {
+      loadConfig(write(yaml));
+    } catch (err) {
+      return (JSON.parse((err as Error).message) as { path: (string | number)[]; message: string }[]).map((i) => ({
+        path: i.path.join("."),
+        message: i.message,
+      }));
+    }
+    throw new Error("the config loaded");
+  };
+
+  test("every block left out comes back whole, with each of its defaults", () => {
+    const cfg = loadConfig(write(repo));
+    expect(cfg.claude_code).toEqual({ binary: "claude", concurrency: 1, max_tokens_per_sweep: 2_000_000, timeout_ms: 600_000 });
+    expect(cfg.openai_compatible).toEqual({ timeout_ms: 600_000, max_tokens: 16384, concurrency: 1 });
+    expect(cfg.anthropic).toEqual({ api_key_env: "ANTHROPIC_API_KEY", generator_model: "claude-opus-5", repair_model: "claude-sonnet-5", max_tokens: 16384 });
+    expect(cfg.gate).toEqual({ k: 3, timeout_ms: 300_000, baseline_timeout_ms: 1_800_000, max_repair_rounds: 3 });
+    expect(cfg.mutation).toEqual({ enabled: true, max_mutants: 5, min_killed: 2, min_killed_ratio: 0.6, timeout_ms: 300_000 });
+    expect(cfg.sweep).toEqual({ max_tokens_per_run: 0, max_minutes: 300, pr_max_lines: 600, pr_max_lines_per_file: 500, reverify_max_commits: 200 });
+    expect(cfg.segments).toEqual({ max_lines: 50, max_per_file: 8 });
+    expect(cfg.price_per_mtok).toEqual({});
+    const a = findRepo(cfg, "a");
+    expect(a.pytest).toEqual({ command: ["python", "-m", "pytest"], package: undefined, testGlob: "tests/**/test_*.py" });
+    expect(a.go).toEqual({ command: ["go", "test"], packages: ["./..."], race: true, buildTags: undefined });
+    expect(a.cargo).toEqual({ command: ["cargo", "llvm-cov"], packages: [], testArgs: [] });
+    expect(a.nodeTest).toEqual({ command: ["node", "--import", "tsx", "--test"], testGlob: "**/*.test.ts", coverageInclude: undefined });
+  });
+
+  test("a block with one key set keeps the defaults of its other keys", () => {
+    expect(loadConfig(write(`gate:\n  k: 5\n${repo}`)).gate).toEqual({ k: 5, timeout_ms: 300_000, baseline_timeout_ms: 1_800_000, max_repair_rounds: 3 });
+  });
+
+  test("a price is read per model id", () => {
+    const price = { input: 1, output: 2, cache_read: 0.1, cache_write: 1.5 };
+    const cfg = loadConfig(write(`price_per_mtok:\n  model-x: ${JSON.stringify(price)}\n${repo}`));
+    expect(cfg.price_per_mtok).toEqual({ "model-x": price });
+  });
+
+  test("a missing key is refused by its path as Required", () => {
+    expect(refusal(`repos:\n  - name: a\n    root: .\n    runner: vitest\n`)).toEqual([{ path: "repos.0.sources", message: "Required" }]);
+  });
+
+  test("a value outside a fixed list is refused with the value and the list", () => {
+    expect(refusal(`generator: ollama\n${repo}`)).toEqual([
+      { path: "generator", message: 'Invalid value "ollama". Expected one of: api, claude-code, openai-compatible' },
+    ]);
+  });
+
+  test("a wrong type is refused by its path with what was expected and what was given", () => {
+    expect(refusal(`gate:\n  k: "3"\n${repo}`)).toEqual([{ path: "gate.k", message: "Invalid input: expected number, received string" }]);
+  });
+});
