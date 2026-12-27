@@ -6,7 +6,8 @@ A command line tool that raises line coverage in an existing repo by generating
 tests and discarding the ones that do not earn their place. It points at a
 sibling checkout, finds uncovered lines, asks Claude for a candidate test per
 chunk, and gates it. Supports RSpec, Vitest, bun test and Jest. Modeled on Uber
-AutoCover, Meta TestGen-LLM, and CoverUp. Details in the README.
+AutoCover, Meta TestGen-LLM, and CoverUp. Details in
+[what gets accepted](what-gets-accepted.md) and the [design notes](DESIGN.md).
 
 ## How a test earns acceptance
 
@@ -21,8 +22,10 @@ chat-continuation repair rounds, then is frozen and never generated again.
    against the whole suite, loss against a pre-splice run of the same spec.
 4. The repo's own `validate` commands pass with the candidate in place
    (typecheck, lint). A nonzero exit sends the output into a repair round.
-5. It kills at least one mutant. covergen breaks the lines the test just covered,
-   up to 5 mutants, and re-runs. Killing none is rejected as `weak_assertions`.
+5. By default it kills at least two mutants, or the only one when just one could
+   be planted, and 60% of those tried. covergen breaks the lines the test just
+   covered, up to 5 mutants, and re-runs. Killing too few is rejected as
+   `weak_assertions`.
 
 ## What it found on six real repos
 
@@ -55,8 +58,9 @@ sets was re-run by hand and passed its repo's typecheck and lint.
 ## What it will never do
 
 - Run a model in CI. Generation is a local, human-initiated step.
-- Open a pull request, from any mode, or push a branch. The nightly job commits
-  locally and stops.
+- Open a pull request or push a branch without an explicit go-ahead. Only
+  `sweep --pr`, `audit --pr` and `pr --from` do either, and the PR is always a
+  draft. The nightly job commits locally and stops.
 - Touch a repo with a dirty working tree, or overwrite an existing spec file.
 
 ## What a reviewer should look for

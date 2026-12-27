@@ -1,6 +1,6 @@
 {
   "name": "covergen",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Coverage-gated LLM test generation. Generates candidate tests, keeps only those that build, pass repeatedly, and strictly raise coverage.",
   "keywords": [
     "coverage",

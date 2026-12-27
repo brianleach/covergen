@@ -44,6 +44,9 @@ export const EXIT_OK = 0;
 export const EXIT_ERROR = 1;
 export const EXIT_NONE_ACCEPTED = 2;
 
+/** package.json always ships, one level above both dist/ and src/. */
+const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
+
 const DEFAULT_CONFIG = "./covergen.yaml";
 const DEFAULT_SWEEP_LIMIT = 10;
 const MAX_EXPLORE_SPECS = 20;
@@ -402,6 +405,7 @@ export function buildProgram(): Command {
   program
     .name("covergen")
     .description("Coverage-gated LLM test generation. Keeps only tests that build, pass k times, and raise coverage.")
+    .version(version, "--version", "print the installed covergen version")
     .option("--config <path>", "path to covergen.yaml", DEFAULT_CONFIG)
     .option("--log-level <level>", "trace, debug, info, warn, error, fatal or silent")
     .showHelpAfterError();
