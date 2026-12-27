@@ -30,6 +30,21 @@ function providerPaths(repo: RepoConfig): string[] {
   return out;
 }
 
+/**
+ * Run the installed vitest entry directly when it is on this machine. npx adds
+ * an npm exec process and about 130ms per invocation, which a gate repeats many
+ * times. A commandPrefix runs in another environment, so it keeps npx.
+ */
+function vitestCommand(repo: RepoConfig): string[] {
+  if (!repo.commandPrefix || repo.commandPrefix.length === 0) {
+    for (const base of moduleBases(repo)) {
+      const entry = join(base, "node_modules", "vitest", "vitest.mjs");
+      if (existsSync(entry)) return [process.execPath, entry];
+    }
+  }
+  return ["npx", "vitest"];
+}
+
 /** The first vitest or vite config in cwd, as text. */
 function readVitestConfig(repo: RepoConfig): string | undefined {
   for (const name of CONFIG_NAMES) {
@@ -104,10 +119,16 @@ export function createVitestRunner(exec: ExecFn = runCommand): Runner {
     },
 
     async run(repo: RepoConfig, opts: RunOptions): Promise<RunResult> {
-      const args = ["npx", "vitest", "run", ...opts.files];
+      const args = [...vitestCommand(repo), "run", ...opts.files];
       // -t matches against the full name, so the `it` name alone selects the case
       // whatever describe blocks it sits in.
       if (opts.caseFilter) args.push("-t", opts.caseFilter);
+      // A gate or audit run measures one spec file, repeatedly. Vitest sizes its
+      // fork pool from CPU count, so one file still spawns a full pool (20
+      // processes and 1.36GiB summed RSS on an 18-core machine). One worker keeps
+      // the result and cuts the pool to a handful of processes. Whole-project
+      // baselines keep the default pool.
+      if (opts.files.length === 1) args.push("--minWorkers=1", "--maxWorkers=1");
 
       let lcovTarget: string | undefined;
       if (opts.coverage) {

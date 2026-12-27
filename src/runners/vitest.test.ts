@@ -124,6 +124,8 @@ describe("vitest runner run", () => {
     });
     const cmd = calls[0]!.cmd;
     expect(cmd.slice(0, 4)).toEqual(["npx", "vitest", "run", "src/a.test.ts"]);
+    expect(cmd).toContain("--minWorkers=1");
+    expect(cmd).toContain("--maxWorkers=1");
     expect(cmd).toContain("--coverage");
     expect(cmd).toContain("--coverage.reporter=lcov");
     expect(cmd).toContain("--coverage.all=false");
@@ -150,8 +152,35 @@ describe("vitest runner run", () => {
       coverage: false,
       timeoutMs: 1000,
     });
-    expect(calls[0]!.cmd).toEqual(["npx", "vitest", "run", "src/a.test.ts"]);
+    expect(calls[0]!.cmd).toEqual(["npx", "vitest", "run", "src/a.test.ts", "--minWorkers=1", "--maxWorkers=1"]);
     expect(res.lcovPath).toBeUndefined();
+  });
+
+  it("runs the installed vitest entry directly when it is present", async () => {
+    const entry = join(root, "node_modules", "vitest", "vitest.mjs");
+    mkdirSync(join(root, "node_modules", "vitest"), { recursive: true });
+    writeFileSync(entry, "");
+    const { calls, exec } = fakeExec();
+    await createVitestRunner(exec).run(makeRepo(), {
+      files: ["src/a.test.ts"],
+      coverage: false,
+      timeoutMs: 1000,
+    });
+    expect(calls[0]!.cmd.slice(0, 3)).toEqual([process.execPath, entry, "run"]);
+    expect(calls[0]!.cmd).not.toContain("npx");
+  });
+
+  it("keeps npx when a commandPrefix runs in another environment", async () => {
+    const entry = join(root, "node_modules", "vitest", "vitest.mjs");
+    mkdirSync(join(root, "node_modules", "vitest"), { recursive: true });
+    writeFileSync(entry, "");
+    const { calls, exec } = fakeExec();
+    await createVitestRunner(exec).run(makeRepo({ commandPrefix: ["docker", "exec", "web"] }), {
+      files: ["src/a.test.ts"],
+      coverage: false,
+      timeoutMs: 1000,
+    });
+    expect(calls[0]!.cmd.slice(0, 7)).toEqual(["docker", "exec", "web", "npx", "vitest", "run", "src/a.test.ts"]);
   });
 
   it("reports every matched file when wholeProject is set", async () => {
@@ -164,6 +193,7 @@ describe("vitest runner run", () => {
     });
     expect(calls[0]!.cmd).toContain("--coverage.all=true");
     expect(calls[0]!.cmd).not.toContain("--coverage.all=false");
+    expect(calls[0]!.cmd).not.toContain("--minWorkers=1");
   });
 
   it("restricts coverage to COVERGEN_SOURCE when set", async () => {
