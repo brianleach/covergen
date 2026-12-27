@@ -287,6 +287,26 @@ describe("runAudit warnings", () => {
     // The suite run returns no lcov, which ends the audit: the warning has to be out by then.
     await expect(runAudit({ config, repo, log: capture, deep: false, limit: 0, runner })).rejects.toThrow(/suite coverage run/);
   });
+
+  it("keeps the warning in the report and markdown even when the log level hides warn", async () => {
+    const repo = await checkout();
+    const lcovPath = join(repo.cwd, "suite.info");
+    await writeFile(lcovPath, "SF:src/rates.ts\nDA:2,1\nend_of_record\n", "utf8");
+    const warning = "bun 1.3.7 is older than 1.4.5";
+    const runner: Runner = {
+      name: "bun",
+      preflight: async () => undefined,
+      warnings: async () => [warning],
+      unprovenCoverage: undefined,
+      run: async () => result({ lcovPath }),
+      specPathFor: (_repo, rel) => rel,
+    };
+    const report = await runAudit({ config, repo, log: pino({ level: "error" }), deep: false, limit: 0, runner });
+
+    expect(report.warnings).toEqual([warning]);
+    expect(auditMarkdown(report)).toContain(`WARNING: ${warning}`);
+    expect(JSON.parse(JSON.stringify(report)).warnings).toEqual([warning]);
+  });
 });
 
 describe("runAudit evidence", () => {

@@ -30,7 +30,7 @@ import { mutantCompiled, tailOf } from "./gate.js";
 import { matchesSources } from "./git.js";
 import { discardCoverageDir, readLcov } from "./lcov.js";
 import { ceilingHit, type LimitKind, type RunLimits } from "./limits.js";
-import type { Logger } from "./logger.js";
+import { warnAlways, type Logger } from "./logger.js";
 import { generateMutants } from "./mutate.js";
 import { lineFingerprint, qualifiedMutantId } from "./replant.js";
 import { getRunner } from "./runners/index.js";
@@ -78,6 +78,8 @@ export interface GapsReport {
   unreliable?: { path: string; command: string; output: string };
   /** A source someone changed during the run. It was left as it is, and the run stopped there. */
   edited?: { path: string; planted?: string };
+  /** Runner warnings in force for this run, when there were any. */
+  warnings?: string[];
   /** What a reader has to know before trusting the lists above. */
   notes: string[];
   /** By path, then line. */
@@ -137,7 +139,8 @@ async function findGaps(args: GapsArgs, watch: AbortWatch): Promise<GapsReport> 
   const started = Date.now();
   const runner = args.runner ?? getRunner(repo.runner);
   await runner.preflight(repo);
-  for (const warning of (await runner.warnings?.(repo)) ?? []) log.warn({ repo: repo.name }, warning);
+  const warnings = (await runner.warnings?.(repo)) ?? [];
+  for (const warning of warnings) warnAlways(log, { repo: repo.name }, warning);
 
   const run = (files: string[], coverage: boolean, timeoutMs: number): Promise<RunResult> => runner.run(repo, { files, coverage, timeoutMs });
   const report: GapsReport = {
@@ -155,6 +158,7 @@ async function findGaps(args: GapsArgs, watch: AbortWatch): Promise<GapsReport> 
     untried: 0,
     unusable: [],
     notes: NOTES,
+    ...(warnings.length > 0 ? { warnings } : {}),
     gaps: [],
   };
   const finish = (): GapsReport => {
@@ -294,6 +298,7 @@ const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? "" 
 export function gapsMarkdown(report: GapsReport): string {
   const { gaps, planted, unreliable, edited } = report;
   const out = ["# Planted bugs no test catches", ""];
+  for (const warning of report.warnings ?? []) out.push(`WARNING: ${warning}`, "");
   const left = `${plural(report.untried, "bug")} not judged`;
   if (unreliable) {
     out.push(

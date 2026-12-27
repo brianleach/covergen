@@ -43,14 +43,16 @@ const PROVEN_BUN = "1.4.5";
 
 /** What to tell someone whose `bun --version` printed `version`, or undefined from PROVEN_BUN on. */
 export function unprovenBun(version: string): string | undefined {
-  // Output that is not a version ranks above everything: there is nothing to say about it.
-  const rank = (v: string): number => {
-    const m = /^(\d+)\.(\d+)\.(\d+)/.exec(v.trim());
-    return m ? Number(m[1]) * 1e6 + Number(m[2]) * 1e3 + Number(m[3]) : Infinity;
-  };
-  if (rank(version) >= rank(PROVEN_BUN)) return undefined;
+  // The version can sit anywhere in the output: wrappers print a banner first,
+  // and some print a v prefix. No version at all leaves nothing to warn about.
+  const m = /(\d+)\.(\d+)\.(\d+)/.exec(version);
+  if (!m) return undefined;
+  const rank = Number(m[1]) * 1e6 + Number(m[2]) * 1e3 + Number(m[3]);
+  const proven = PROVEN_BUN.split(".").map(Number);
+  const provenRank = proven[0]! * 1e6 + proven[1]! * 1e3 + proven[2]!;
+  if (rank >= provenRank) return undefined;
   return (
-    `bun ${version.trim()} is older than ${PROVEN_BUN}, the oldest bun whose line coverage is proven here. ` +
+    `bun ${m[0]} is older than ${PROVEN_BUN}, the oldest bun whose line coverage is proven here. ` +
     "bun 1.3.7 reports lines a test never ran as covered, which can change an audit verdict. Upgrade bun."
   );
 }
@@ -118,6 +120,11 @@ export function createBunRunner(exec: ExecFn = runCommand): Runner {
       const res = await exec(withPrefix(repo.commandPrefix, ["bun", "--version"]), { cwd: repo.cwd, timeoutMs: 60_000 });
       const old = unprovenBun(res.stdout);
       return old ? [old] : [];
+    },
+
+    async unprovenCoverage(repo: RepoConfig): Promise<string | undefined> {
+      const res = await exec(withPrefix(repo.commandPrefix, ["bun", "--version"]), { cwd: repo.cwd, timeoutMs: 60_000 });
+      return unprovenBun(res.stdout);
     },
 
     async listCases(repo: RepoConfig, specPath: string): Promise<TestCase[]> {

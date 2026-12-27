@@ -94,11 +94,12 @@ function runs(cmd: string, args: string[], cwd?: string): boolean {
  * undefined when it can. The same probes src/fixtures.test.ts makes. Used to
  * skip, never to fail.
  */
+export function bunProbeFailure(res: { status: number | null; stdout?: string | null }): string | undefined {
+  return res.status === 0 ? unprovenBun(res.stdout ?? "") : "`bun --version` failed: bun is not on PATH";
+}
+
 export function probeFailure(name: FixtureName): string | undefined {
-  if (name === "audit-bun") {
-    const res = spawnSync("bun", ["--version"], { encoding: "utf8" });
-    return res.status === 0 ? unprovenBun(res.stdout) : "`bun --version` failed: bun is not on PATH";
-  }
+  if (name === "audit-bun") return bunProbeFailure(spawnSync("bun", ["--version"], { encoding: "utf8" }));
   if (name === "audit-pytest") {
     const [file, ...rest] = pytestSettings(findRepo(config, name)).command;
     const command = [file, ...rest, "--version", "--version"].join(" ");

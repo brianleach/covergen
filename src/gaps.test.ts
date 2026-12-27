@@ -105,13 +105,16 @@ const ids = (report: GapsReport): string[] => report.gaps.map((g) => g.id);
 const LINE_5 = ["m5-relational", "m5-condition", "m5-numeric", "m5-return"].map((id) => `${PARKING}#${id}`);
 
 describe("runGaps", () => {
-  it("logs what the runner warns about", async () => {
+  it("logs what the runner warns about and keeps it in the report and markdown", async () => {
     const repo = await checkout();
     const logged: { level: number; repo: string; msg: string }[] = [];
     const capture = pino({ level: "warn" }, { write: (line: string) => logged.push(JSON.parse(line) as (typeof logged)[number]) });
+    const warning = "this bun is older than the one the coverage is proven on";
     const { runner } = suite(repo, { [PARKING]: [] }, () => ({}));
-    await gaps(repo, { ...runner, warnings: async () => ["this bun is older than the one the coverage is proven on"] }, { log: capture });
-    expect(logged.map((l) => [l.level, l.repo, l.msg])).toEqual([[40, repo.name, "this bun is older than the one the coverage is proven on"]]);
+    const report = await gaps(repo, { ...runner, warnings: async () => [warning] }, { log: capture });
+    expect(logged.map((l) => [l.level, l.repo, l.msg])).toEqual([[40, repo.name, warning]]);
+    expect(report.warnings).toEqual([warning]);
+    expect(gapsMarkdown(report)).toContain(`WARNING: ${warning}`);
   });
 
   it("lists a bug only when the whole suite passes with it, not when its own spec does", async () => {
