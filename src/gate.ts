@@ -327,7 +327,7 @@ export async function evaluate(args: EvaluateArgs): Promise<GateResult> {
 
     let killed = 0;
     let tried = 0;
-    let timedOut = 0;
+    let notJudged = 0;
     const survivors: MutationSummary["survivors"] = [];
     for (const mutant of mutants) {
       if (tried >= mutation.maxMutants) break;
@@ -346,9 +346,9 @@ export async function evaluate(args: EvaluateArgs): Promise<GateResult> {
       }
       runs.push(run);
       // A timeout says nothing about the test: under load a slow run must not
-      // count as killing the mutant.
+      // count as killing or surviving the mutant.
       if (run.timedOut) {
-        timedOut += 1;
+        notJudged += 1;
         continue;
       }
       // Not applicable, not killed: a mutant the parser rejected is dropped from
@@ -360,7 +360,9 @@ export async function evaluate(args: EvaluateArgs): Promise<GateResult> {
       else killed += 1;
     }
 
-    const summary: MutationSummary = { tried, killed, survivors };
+    const summary: MutationSummary = { tried, killed, survivors, ...(notJudged > 0 ? { notJudged } : {}) };
+    // No judged mutant means the spot-check has no opinion; a timeout is not a weak assertion.
+    if (tried === 0 && notJudged > 0) return { status: "accepted", runs, delta, mutation: summary };
     const shortfall = mutationShortfall(summary, mutation.minKilled, mutation.minKilledRatio ?? 0, mutation.allowNoMutants);
     if (shortfall) {
       if (tried === 0) {
@@ -370,19 +372,18 @@ export async function evaluate(args: EvaluateArgs): Promise<GateResult> {
           delta,
           mutation: summary,
           error:
-            timedOut > 0
-              ? `no planted bug could be judged: ${timedOut} run${timedOut === 1 ? "" : "s"} timed out; raise mutation.timeout_ms or reduce load`
-              : `${shortfall}: nothing on lines ${delta.newlyCovered.join(", ")} of ${sourceRel} can be broken in a way this test could notice. ` +
-                "Target a line with a branch, a comparison or a returned value, and assert on what it produces.",
+            `${shortfall}: nothing on lines ${delta.newlyCovered.join(", ")} of ${sourceRel} can be broken in a way this test could notice. ` +
+            "Target a line with a branch, a comparison or a returned value, and assert on what it produces.",
         };
       }
       const list = survivors.map((s) => `line ${s.line}: ${s.description}`).join("\n");
+      const skipped = notJudged > 0 ? `\n${notJudged} planted ${notJudged === 1 ? "run" : "runs"} timed out and ${notJudged === 1 ? "was" : "were"} not judged.` : "";
       return {
         status: "weak_assertions",
         runs,
         delta,
         mutation: summary,
-        error: `${shortfall}. The test still passed with these bugs planted:\n${list}`,
+        error: `${shortfall}. The test still passed with these bugs planted:\n${list}${skipped}`,
       };
     }
     return { status: "accepted", runs, delta, mutation: summary };

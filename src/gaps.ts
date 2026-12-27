@@ -323,6 +323,7 @@ export function gapsMarkdown(report: GapsReport): string {
   );
   if (report.aborted) out.push(`Stopped early by ${report.aborted}: ${left}.`, "");
   else if (report.ceilingHit) out.push(`Stopped early at the wall-clock ceiling: ${left}.`, "");
+  else if (report.untried > 0 && !unreliable && !edited) out.push(`${left}.`, "");
   if (report.filesSkipped > 0) out.push(`${plural(report.filesSkipped, "source file")} of ${report.files} left out by --limit.`, "");
   if (report.unusable.length > 0) out.push(`Skipped, nothing planted: ${report.unusable.map((u) => `${u.path} (${u.reason})`).join(", ")}.`, "");
   if (report.notCompiled > 0) out.push(`${plural(report.notCompiled, "more bug")} did not compile and ${report.notCompiled === 1 ? "is" : "are"} not counted.`, "");

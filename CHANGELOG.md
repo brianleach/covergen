@@ -10,6 +10,10 @@ What changed for someone using covergen, newest release first.
   one per core on vitest releases from 1.1.0 before 4.0.0. Whole-suite runs,
   `command_prefix` runs and repos where the installed version cannot be read
   keep vitest's own pool.
+- A planted bug whose test run times out is reported as not judged instead of
+  counting as caught or killed, and it does not trigger a repair, rewrite,
+  removal or gap verdict. Reports and PR bodies print how many planted runs
+  were not judged.
 
 ## 0.2.0
 

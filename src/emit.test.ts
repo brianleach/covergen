@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
   applyAccepted,
   appendJs,
+  mutationLine,
   mutationScore,
   prBody,
   specQuality,
@@ -224,6 +225,15 @@ describe("mutationScore and specQuality", () => {
   it("reports a null score when nothing was mutated", () => {
     expect(mutationScore([candidate()])).toEqual({ killed: 0, tried: 0, score: null });
     expect(mutationScore([])).toEqual({ killed: 0, tried: 0, score: null });
+  });
+
+  it("carries the count of planted runs that timed out and were not judged", () => {
+    const score = mutationScore([candidate({ mutation: { tried: 2, killed: 1, survivors: [], notJudged: 1 } })]);
+    expect(score).toEqual({ killed: 1, tried: 2, score: 0.5, notJudged: 1 });
+    expect(mutationLine(score)).toContain("1 planted run timed out and was not judged");
+    expect(mutationLine({ killed: 0, tried: 0, score: null, notJudged: 2 })).toBe(
+      "Tests that catch regressions: 2 planted runs timed out and were not judged.",
+    );
   });
 
   it("describes each accepted test by what it asserts", () => {

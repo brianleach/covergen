@@ -657,7 +657,7 @@ describe("evaluate mutation spot-check", () => {
     expect(readFileSync(join(tmp, SOURCE), "utf8")).toBe(MUTABLE);
   });
 
-  it("does not count a timed-out mutant run as killing the bug", async () => {
+  it("does not count timed-out mutant runs as killing or surviving, and accepts when none was judged", async () => {
     writeRel(SPEC, "RSpec.describe Charger do\nend\n");
     writeRel(SOURCE, MUTABLE);
     const runner = fakeRunner([
@@ -667,9 +667,26 @@ describe("evaluate mutation spot-check", () => {
     ]);
     const result = await evaluate(args({ runner, mutation: on }));
 
-    expect(result.status).toBe("weak_assertions");
-    expect(result.mutation).toMatchObject({ tried: 0, killed: 0 });
-    expect(result.error).toContain("timed out");
+    expect(result.status).toBe("accepted");
+    expect(result.error).toBeUndefined();
+    expect(result.mutation).toMatchObject({ tried: 0, killed: 0, survivors: [] });
+    expect(result.mutation?.notJudged).toBeGreaterThan(0);
+  });
+
+  it("judges only the mutants that ran when one timed out", async () => {
+    writeRel(SPEC, "RSpec.describe Charger do\nend\n");
+    writeRel(SOURCE, MUTABLE);
+    const runner = fakeRunner([
+      { ok: true, coverage: { 2: 1 } },
+      { ok: false, timedOut: true, stderr: "covergen: timed out after 2222ms" },
+      { ok: false, stderr: "AssertionError" },
+    ]);
+    const result = await evaluate(args({ runner, mutation: on }));
+
+    expect(result.status).toBe("accepted");
+    expect(result.mutation?.killed).toBe(result.mutation?.tried);
+    expect(result.mutation?.notJudged).toBe(1);
+    expect(result.mutation?.survivors).toEqual([]);
   });
 
   it("rejects when no operator applies to the covered lines, rather than accepting on coverage", async () => {

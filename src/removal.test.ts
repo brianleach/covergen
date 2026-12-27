@@ -130,6 +130,7 @@ interface Script {
   suite: (number[] | Partial<RunResult>)[];
   caseLines?: number[];
   catches?: (opts: RunOptions, source: string) => boolean;
+  timeout?: (opts: RunOptions, source: string) => boolean;
 }
 
 function scripted(dir: string, script: Script): { runner: Runner; calls: RunOptions[] } {
@@ -147,6 +148,7 @@ function scripted(dir: string, script: Script): { runner: Runner; calls: RunOpti
       }
       if (opts.coverage) return ok({ lcovPath: await lcov(dir, script.caseLines ?? []) });
       const source = await readFile(join(dir, "src/rates.ts"), "utf8");
+      if (script.timeout?.(opts, source)) return ok({ ok: false, exitCode: 124, timedOut: true, stderr: "covergen: timed out" });
       return script.catches?.(opts, source) ? ok({ ok: false, exitCode: 1, stderr: "AssertionError: expected 110" }) : ok();
     },
     specPathFor: (_repo, relSource) => relSource,
@@ -163,6 +165,20 @@ const refuse = async (): Promise<string[]> => {
 const ALL = [2, 3, 8, 9, 11];
 
 describe("runRemoval", () => {
+  it("keeps a case when the re-check times out, and stops after one timeout", async () => {
+    const repo = await checkout();
+    const before = await readFile(join(repo.cwd, SPEC), "utf8");
+    const { runner, calls } = scripted(repo.cwd, { suite: [ALL, ALL], timeout: () => true });
+    const outcome = await runRemoval({ config, repo, log, report: report(), minSavingsMs: 0, runner, exec: noExec, openPr: refuse });
+
+    expect(outcome.status).toBe("none");
+    expect(outcome.removed).toEqual([]);
+    expect(outcome.kept).toHaveLength(1);
+    expect(outcome.kept[0]?.reason).toBe("kept: 1 planted run timed out and was not judged");
+    expect(calls.filter((c) => !c.coverage)).toHaveLength(1);
+    expect(await readFile(join(repo.cwd, SPEC), "utf8")).toBe(before);
+  });
+
   it("re-checks the case, cuts it, proves the coverage a superset and opens one draft PR", async () => {
     const repo = await checkout();
     const pristine = await readFile(join(repo.cwd, "src/rates.ts"), "utf8");

@@ -272,12 +272,27 @@ describe("evaluateRewrite", () => {
     expect(g.calls.filter((c) => c.caseFilter).every((c) => c.caseFilter === "handles a high amount")).toBe(true);
   });
 
-  it("does not count a timed-out mutant run as catching the bug", async () => {
+  it("does not count timed-out mutant runs as catching or missing, and leaves the rewrite unjudged", async () => {
     const g = await gate({ script: { mutantRun: { ok: false, exitCode: 124, timedOut: true, stderr: "covergen: timed out" } } });
     const result = await g.run();
 
-    expect(result.status).toBe("weak_assertions");
+    expect(result.status).toBe("not_judged");
+    expect(result.error).toContain("timed out");
     expect(result.mutation).toMatchObject({ tried: 0, killed: 0 });
+    expect(result.mutation?.notJudged).toBeGreaterThan(0);
+  });
+
+  it("does not read a timed-out replanted bug the original caught as kills_lost", async () => {
+    const target = { ...weakCase, caught: 1, caughtIds: ["src/rates.ts#m8-relational"] };
+    const g = await gate({
+      target,
+      script: { mutantRun: { ok: false, exitCode: 124, timedOut: true, stderr: "covergen: timed out" } },
+    });
+    const result = await g.run();
+
+    expect(result.status).toBe("not_judged");
+    expect(result.status).not.toBe("kills_lost");
+    expect(result.mutation?.notJudged).toBeGreaterThan(0);
   });
 
   it("returns the rule status before anything is written or run", async () => {

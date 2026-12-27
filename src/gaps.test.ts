@@ -125,6 +125,7 @@ describe("runGaps", () => {
     expect(report.planted).toBe(0);
     expect(report.untried).toBe(4);
     expect(report.gaps).toEqual([]);
+    expect(gapsMarkdown(report)).toContain("4 bugs not judged");
   });
 
   it("does not run the whole suite for a bug the source's own spec catches", async () => {

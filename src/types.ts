@@ -437,6 +437,8 @@ export interface MutationSummary {
   /** Mutants that made the candidate fail, which is the outcome we want. */
   killed: number;
   survivors: MutantSummary[];
+  /** Planted runs that timed out and were not judged; they count for and against nothing. */
+  notJudged?: number;
 }
 
 export interface GateResult {

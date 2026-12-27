@@ -19,7 +19,7 @@ The accepted-tests table has these columns:
 | Lines newly covered | How many source lines went from zero hits to nonzero, with the first eight line numbers |
 | Before | Line coverage of the source file before the test |
 | After | Before plus the measured gain |
-| Planted bugs caught | `killed/tried`, or `n/a` when the spot-check was off or no operator applied |
+| Planted bugs caught | `killed/tried`, with a not judged count when planted runs timed out; `n/a` when the spot-check was off or no operator applied |
 | Assertions | The matcher names the test uses, so a row of `toBeDefined` is visible without opening the file |
 
 Rejected candidates are grouped by status, largest group first, each entry
@@ -52,7 +52,7 @@ any of them off with `disable_rules`.
 | `test_failed` | Ran and failed, after its repair rounds |
 | `flaky` | Passed at least once but not `gate.k` times in a row |
 | `no_coverage_gain` | Covered no new line, or lost one another spec had |
-| `weak_assertions` | Kept passing while the lines it covers were broken, missing `mutation.min_killed` or `mutation.min_killed_ratio`, or covered only lines no operator could break at all ("no bug could be planted", unless the entry sets `allow_no_mutants`) |
+| `weak_assertions` | Kept passing while the lines it covers were broken, missing `mutation.min_killed` or `mutation.min_killed_ratio`, or covered only lines no operator could break at all ("no bug could be planted", unless the entry sets `allow_no_mutants`). Timed-out planted runs are not judged and never count as weak |
 
 The rejection that matters most is the last one. A test that raises coverage
 without noticing a broken line is worse than no test: it costs a review, it costs

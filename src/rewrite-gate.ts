@@ -50,6 +50,7 @@ export type RewriteStatus =
   | "coverage_lost"
   | "kills_lost"
   | "weak_assertions"
+  | "not_judged"
   | "source_moved";
 
 export interface RewriteMutation extends MutationSummary {
@@ -267,6 +268,8 @@ export async function evaluateRewrite(args: RewriteArgs): Promise<RewriteGateRes
 
     let tried = 0;
     let freshTried = 0;
+    let notJudged = 0;
+    const notJudgedIds = new Set<string>();
     const caughtIds: string[] = [];
     const survivors: MutationSummary["survivors"] = [];
     const compiles = async (bug: ReplantedMutant): Promise<boolean> => {
@@ -274,8 +277,13 @@ export async function evaluateRewrite(args: RewriteArgs): Promise<RewriteGateRes
       try {
         const run = await caseRun(false, mutation.timeoutMs);
         runs.push(run);
-        // A timeout or a parser-rejected bug says nothing about the test, as in the unit gate.
-        if (run.timedOut || !mutantCompiled(run)) return false;
+        // A timeout says nothing about the test; it is neither a catch nor a survivor.
+        if (run.timedOut) {
+          notJudged += 1;
+          notJudgedIds.add(bug.id);
+          return false;
+        }
+        if (!mutantCompiled(run)) return false;
         tried += 1;
         if (run.ok) survivors.push({ id: bug.id, line: bug.mutant.line, description: bug.mutant.description });
         else caughtIds.push(bug.id);
@@ -295,19 +303,33 @@ export async function evaluateRewrite(args: RewriteArgs): Promise<RewriteGateRes
       tried,
       killed: caughtIds.length,
       survivors,
+      ...(notJudged > 0 ? { notJudged } : {}),
       replanted: replanted.mutants.length,
       caughtIds,
       survivorIds: survivors.map((s) => s.id),
     };
-    const lost = (target.caughtIds ?? []).filter((id) => !caughtIds.includes(id));
+    const lost = (target.caughtIds ?? []).filter((id) => !caughtIds.includes(id) && !notJudgedIds.has(id));
     if (lost.length > 0) {
       return { status: "kills_lost", runs, covered, mutation: summary, error: `no longer catches ${lost.join(", ")}` };
     }
+    // A replanted bug the original caught, or every bug in the set, timed out:
+    // the rewrite was not judged, so the original stays and nothing is repaired.
+    const timedOutReplanted = (target.caughtIds ?? []).some((id) => notJudgedIds.has(id));
+    if (notJudged > 0 && (tried === 0 || timedOutReplanted)) {
+      return {
+        status: "not_judged",
+        runs,
+        covered,
+        mutation: summary,
+        error: `${notJudged} planted ${notJudged === 1 ? "run" : "runs"} timed out and ${notJudged === 1 ? "was" : "were"} not judged`,
+      };
+    }
     const list = survivors.map((s) => `${s.id} line ${s.line}: ${s.description}`).join("\n");
+    const skipped = notJudged > 0 ? `\n${notJudged} planted ${notJudged === 1 ? "run" : "runs"} timed out and ${notJudged === 1 ? "was" : "were"} not judged.` : "";
     const shortfall = mutationShortfall(summary, mutation.minKilled, mutation.minKilledRatio, repo.allowNoMutants);
     if (shortfall) {
       const tail = tried === 0 ? "" : `. The rewrite still passed with these bugs planted:\n${list}`;
-      return { status: "weak_assertions", runs, covered, mutation: summary, error: `${shortfall}${tail}` };
+      return { status: "weak_assertions", runs, covered, mutation: summary, error: `${shortfall}${tail}${skipped}` };
     }
     if (summary.killed <= target.caught) {
       return {
@@ -317,7 +339,8 @@ export async function evaluateRewrite(args: RewriteArgs): Promise<RewriteGateRes
         mutation: summary,
         error:
           `caught ${summary.killed} planted bugs, the original caught ${target.caught}; a rewrite has to catch more` +
-          (list ? `. The rewrite still passed with these bugs planted:\n${list}` : ""),
+          (list ? `. The rewrite still passed with these bugs planted:\n${list}` : "") +
+          skipped,
       };
     }
     return { status: "accepted", runs, covered, mutation: summary };

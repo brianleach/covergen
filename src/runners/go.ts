@@ -11,8 +11,7 @@
  * code as a failure, so an unformatted candidate is rejected before the suite runs.
  */
 
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { GoOptions, PreflightOptions, RepoConfig, RunOptions, RunResult, Runner, TestCase } from "../types.js";
@@ -139,7 +138,6 @@ export function packagesForFiles(files: string[]): string[] {
 }
 
 export function createGoRunner(exec: ExecFn = runCommand): Runner {
-
   /** The local package list, needed to map profile import paths back to files. */
   async function listPackages(repo: RepoConfig, timeoutMs: number): Promise<GoPackage[]> {
     const { command, packages } = goSettings(repo);
@@ -149,134 +147,6 @@ export function createGoRunner(exec: ExecFn = runCommand): Runner {
       timeoutMs,
     });
     return res.exitCode === 0 ? parsePackageList(res.stdout) : [];
-  }
-
-  /** Hash the package's Go files plus the build inputs, so an edited source or spec rebuilds. */
-  function packageHash(repo: RepoConfig, dir: string, extra: string): string {
-    const hash = createHash("sha256").update(extra);
-    for (const mod of [join(repo.cwd, "go.mod"), join(repo.root, "go.mod")]) {
-      if (existsSync(mod)) hash.update("\0go.mod\0").update(readFileSync(mod));
-    }
-    let names: string[] = [];
-    try {
-      names = readdirSync(dir).filter((n) => n.endsWith(".go")).sort();
-    } catch {
-      return hash.digest("hex");
-    }
-    for (const name of names) {
-      hash.update("\0").update(name).update("\0");
-      try {
-        hash.update(readFileSync(join(dir, name)));
-      } catch {
-        // An unreadable file still changes the hash by name.
-      }
-    }
-    return hash.digest("hex");
-  }
-
-  /**
-   * `go test` recompiles and links the package on every invocation, which the
-   * gate repeats k times plus once per mutant. Build the test binary once per
-   * package and source state, then run the binary directly.
-   */
-  async function runBinary(
-    repo: RepoConfig,
-    opts: RunOptions,
-    settings: { command: string[]; packages: string[]; race: boolean; buildTags?: string[]; pkg: string },
-  ): Promise<RunResult> {
-    const { command, packages, race, buildTags, pkg } = settings;
-    const rel = pkg === "." ? "" : pkg.replace(/^\.\//, "");
-    const dir = rel ? join(repo.cwd, rel) : repo.cwd;
-    const withRace = race && Boolean(opts.gate);
-    const extra = JSON.stringify({
-      cwd: repo.cwd,
-      pkg,
-      race: withRace,
-      coverpkg: packages.join(","),
-      buildTags: buildTags ?? [],
-      env: opts.env ?? {},
-    });
-    const hash = packageHash(repo, dir, extra);
-    // Coverage instrumentation is compile-time, but an instrumented binary runs
-    // fine without writing a profile, so gate repeats can reuse it.
-    const key = `${repo.cwd}|${pkg}|${withRace}|${packages.join(",")}|${(buildTags ?? []).join(",")}`;
-    const name = createHash("sha256").update(key).digest("hex").slice(0, 12);
-    const binDir = join(repo.root, ".covergen", "go-bin");
-    const suffix = hash.slice(0, 12);
-    const ext = process.platform === "win32" ? ".exe" : "";
-    const covBinary = join(binDir, `${name}-cov-${suffix}.test${ext}`);
-    const plainBinary = join(binDir, `${name}-plain-${suffix}.test${ext}`);
-    const binary = opts.coverage ? covBinary : existsSync(covBinary) ? covBinary : plainBinary;
-    let buildMs = 0;
-    if (!existsSync(binary)) {
-      mkdirSync(binDir, { recursive: true });
-      // A fresh path per content hash: rewriting an executable in place can make
-      // macOS kill the next run with SIGKILL. Prune older binaries for this key.
-      for (const file of readdirSync(binDir)) {
-        if (file.startsWith(`${name}-`) && join(binDir, file) !== binary) rmSync(join(binDir, file), { force: true });
-      }
-      const args = [...command, "-c", "-o", binary];
-      if (opts.coverage) args.push("-cover", `-coverpkg=${packages.join(",")}`);
-      if (withRace) args.push("-race");
-      if (buildTags && buildTags.length > 0) args.push(`-tags=${buildTags.join(",")}`);
-      args.push(pkg);
-      const build = await exec(withPrefix(repo.commandPrefix, args), {
-        cwd: repo.cwd,
-        timeoutMs: opts.timeoutMs,
-        env: opts.env,
-      });
-      buildMs = build.durationMs;
-      if (build.exitCode !== 0 || !existsSync(binary)) {
-        rmSync(binary, { force: true });
-        const stderr = /\[(?:build|setup) failed\]|could not compile/.test(build.stderr)
-          ? build.stderr
-          : `${build.stderr}\nFAIL\t${pkg} [build failed]\n`;
-        return {
-          ok: false,
-          exitCode: build.exitCode || 1,
-          stdout: build.stdout,
-          stderr,
-          durationMs: build.durationMs,
-          timedOut: build.timedOut,
-        };
-      }
-    }
-
-    const args = [binary];
-    if (opts.caseFilter) args.push("-test.run", `^${opts.caseFilter}$`);
-    let dirOut: string | undefined;
-    let profile: string | undefined;
-    if (opts.coverage) {
-      dirOut = coverageOutDir(repo);
-      profile = join(dirOut, "cover.out");
-      args.push(`-test.coverprofile=${profile}`);
-    }
-    const res = await exec(withPrefix(repo.commandPrefix, args), {
-      cwd: repo.cwd,
-      timeoutMs: opts.timeoutMs,
-      env: opts.env,
-    });
-    const out: RunResult = {
-      ok: res.exitCode === 0,
-      exitCode: res.exitCode,
-      stdout: res.stdout,
-      stderr: res.stderr,
-      durationMs: buildMs + res.durationMs,
-      timedOut: res.timedOut,
-    };
-    if (!profile || !dirOut) return out;
-    if (!existsSync(profile)) {
-      await rm(dirOut, { recursive: true, force: true }).catch(() => {});
-      return { ...out, stderr: `${out.stderr}\ncovergen: expected a Go cover profile at ${profile} but it was not written\n` };
-    }
-    const lcov = profileToLcov(await readFile(profile, "utf8"), repo.cwd, await listPackages(repo, opts.timeoutMs));
-    if (lcov.length === 0) {
-      await rm(dirOut, { recursive: true, force: true }).catch(() => {});
-      return { ...out, stderr: `${out.stderr}\ncovergen: the Go cover profile at ${profile} held no block inside ${repo.cwd}\n` };
-    }
-    const lcovPath = join(dirOut, "lcov.info");
-    await writeFile(lcovPath, lcov, "utf8");
-    return { ...out, lcovPath };
   }
 
   return {
@@ -341,22 +211,6 @@ export function createGoRunner(exec: ExecFn = runCommand): Runner {
 
     async run(repo: RepoConfig, opts: RunOptions): Promise<RunResult> {
       const { command, packages, race, buildTags } = goSettings(repo);
-      const targetPackages = opts.files.length > 0 ? packagesForFiles(opts.files) : packages;
-      const defaultCommand = command.length === 2 && command[0] === "go" && command[1] === "test";
-      const canBuildBinary =
-        defaultCommand &&
-        (!repo.commandPrefix || repo.commandPrefix.length === 0) &&
-        opts.files.length > 0 &&
-        targetPackages.length === 1 &&
-        !targetPackages[0]!.includes("...");
-      // macOS revalidates each newly linked binary on its first run, about 200ms,
-      // which cancels the build saving for a one-shot run. Gate runs reuse the
-      // same binary across pass^k, so they still win there.
-      const useBinary = canBuildBinary && (Boolean(opts.gate) || process.platform !== "darwin");
-      if (useBinary) {
-        return runBinary(repo, opts, { command, packages, race, buildTags, pkg: targetPackages[0]! });
-      }
-
       // -count=1 defeats the test cache: without it the repeat runs behind pass^k
       // and every mutant re-run would replay the first result.
       const args = [...command, "-count=1"];
@@ -379,17 +233,10 @@ export function createGoRunner(exec: ExecFn = runCommand): Runner {
         // from a one-package gate run is comparable to the whole-suite baseline.
         args.push(`-coverprofile=${profile}`, `-coverpkg=${packages.join(",")}`);
       }
-      args.push(...targetPackages);
+      args.push(...(opts.files.length > 0 ? packagesForFiles(opts.files) : packages));
 
       const res = await exec(withPrefix(repo.commandPrefix, args), { cwd: repo.cwd, timeoutMs: opts.timeoutMs, env: opts.env });
-      const out: RunResult = {
-        ok: res.exitCode === 0,
-        exitCode: res.exitCode,
-        stdout: res.stdout,
-        stderr: res.stderr,
-        durationMs: res.durationMs,
-        timedOut: res.timedOut,
-      };
+      const out: RunResult = { ok: res.exitCode === 0, exitCode: res.exitCode, stdout: res.stdout, stderr: res.stderr, durationMs: res.durationMs, timedOut: res.timedOut };
       if (!profile || !dir) return out;
 
       if (!existsSync(profile)) {
