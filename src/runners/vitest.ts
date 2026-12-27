@@ -4,8 +4,8 @@
  * delta stays attributable to it.
  */
 
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import type { RepoConfig, RunOptions, RunResult, Runner, TestCase } from "../types.js";
 import { casesIn, jsCases } from "./cases.js";
 import { coverageOutDir, resolveLcov, runCommand, withPrefix, type ExecFn } from "./exec.js";
@@ -28,6 +28,78 @@ function providerPaths(repo: RepoConfig): string[] {
     for (const p of PROVIDERS) out.push(join(base, "node_modules", p));
   }
   return out;
+}
+
+/** Vitest releases from 1.1.0 up to, not including, 4.0.0. */
+const WORKER_PER_CORE = /^(?:1\.[1-9]\d*|[23]\.\d+)\.\d+$/;
+
+/**
+ * The version of the vitest that `npx vitest` starts from `cwd`. npx takes the
+ * nearest node_modules/.bin/vitest going up, and the package it links to sits
+ * beside it. Undefined when there is none on the way up, or when its version
+ * cannot be read.
+ */
+function npxVitestVersion(cwd: string): string | undefined {
+  for (let dir = cwd; ; dir = dirname(dir)) {
+    const modules = join(dir, "node_modules");
+    if (existsSync(join(modules, ".bin", "vitest"))) {
+      try {
+        const { version } = JSON.parse(readFileSync(join(modules, "vitest", "package.json"), "utf8")) as { version?: unknown };
+        return String(version);
+      } catch {
+        return undefined;
+      }
+    }
+    if (dirname(dir) === dir) return undefined;
+  }
+}
+
+/**
+ * Whether exactly one file under `cwd` has `filter` in its path. Vitest reads a
+ * file argument as a filter and runs every test file whose path contains it,
+ * whatever the case, so `src/a.test.ts` also selects `src/a.test.tsx` and
+ * `lib/src/a.test.ts`. node_modules and .git are the two folders vitest never
+ * looks in. A tree that cannot be read counts as not one file.
+ */
+function namesOneFile(cwd: string, filter: string): boolean {
+  const wanted = filter.toLocaleLowerCase();
+  let matches = 0;
+  const walk = (dir: string, rel: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (matches > 1) return;
+      if (!entry.isDirectory()) {
+        if (`${rel}${entry.name}`.toLocaleLowerCase().includes(wanted)) matches++;
+      } else if (entry.name !== "node_modules" && entry.name !== ".git") {
+        walk(join(dir, entry.name), `${rel}${entry.name}/`);
+      }
+    }
+  };
+  try {
+    walk(cwd, "");
+  } catch {
+    return false;
+  }
+  return matches === 1;
+}
+
+/**
+ * Whether this run can be given one worker without changing its result. From
+ * 1.1.0 until 4.0.0 vitest starts a worker per core however few files it runs,
+ * and --no-file-parallelism is the one flag all of those releases accept that
+ * also holds when the repo's config sizes its own pool. One worker costs a
+ * single file nothing. It does change a run of several files: they stop
+ * running side by side, and with isolation off they share one module state. So
+ * the answer is yes only for one argument that names one file, on a vitest
+ * known to take the flag and to need it. Older releases reject the flag, newer
+ * ones start workers as files need them, and a commandPrefix runs somewhere
+ * this process cannot look.
+ */
+function oneWorkerIsEnough(repo: RepoConfig, files: string[]): boolean {
+  const [file, ...others] = files;
+  if (file === undefined || others.length > 0) return false;
+  if (repo.commandPrefix?.length) return false;
+  if (!WORKER_PER_CORE.test(npxVitestVersion(repo.cwd) ?? "")) return false;
+  return namesOneFile(repo.cwd, file);
 }
 
 /** The first vitest or vite config in cwd, as text. */
@@ -108,6 +180,9 @@ export function createVitestRunner(exec: ExecFn = runCommand): Runner {
       // -t matches against the full name, so the `it` name alone selects the case
       // whatever describe blocks it sits in.
       if (opts.caseFilter) args.push("-t", opts.caseFilter);
+      // A gate or audit run measures one spec file, repeatedly. Whole-project
+      // baselines keep the default pool.
+      if (oneWorkerIsEnough(repo, opts.files)) args.push("--no-file-parallelism");
 
       let lcovTarget: string | undefined;
       if (opts.coverage) {

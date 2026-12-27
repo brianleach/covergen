@@ -1,9 +1,10 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { RepoConfig } from "../types.js";
-import type { ExecOptions, ExecResult } from "./exec.js";
+import { runCommand, type ExecOptions, type ExecResult } from "./exec.js";
 import { componentEnvironmentWarning, configuredEnvironment, createVitestRunner } from "./vitest.js";
 
 interface Call {
@@ -41,6 +42,30 @@ function makeRepo(over: Partial<RepoConfig> = {}): RepoConfig {
     ...over,
   };
 }
+
+/**
+ * A vitest install under `base` as npx finds one: the package, and unless left
+ * out the node_modules/.bin/vitest entry that decides which install runs.
+ */
+function installVitest(base: string, version?: string, opts: { entry?: boolean } = {}): string {
+  const modules = join(base, "node_modules");
+  const dir = join(modules, "vitest");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "vitest.mjs"), "");
+  if (version !== undefined) writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "vitest", version }));
+  if (opts.entry !== false) {
+    mkdirSync(join(modules, ".bin"), { recursive: true });
+    writeFileSync(join(modules, ".bin", "vitest"), "");
+  }
+  return dir;
+}
+
+function writeSpec(rel = "src/a.test.ts", base = root): void {
+  mkdirSync(dirname(join(base, rel)), { recursive: true });
+  writeFileSync(join(base, rel), "");
+}
+
+const ONE_FILE = { files: ["src/a.test.ts"], coverage: false, timeoutMs: 1000 };
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "covergen-vitest-"));
@@ -124,6 +149,7 @@ describe("vitest runner run", () => {
     });
     const cmd = calls[0]!.cmd;
     expect(cmd.slice(0, 4)).toEqual(["npx", "vitest", "run", "src/a.test.ts"]);
+    expect(cmd).not.toContain("--no-file-parallelism");
     expect(cmd).toContain("--coverage");
     expect(cmd).toContain("--coverage.reporter=lcov");
     expect(cmd).toContain("--coverage.all=false");
@@ -154,6 +180,179 @@ describe("vitest runner run", () => {
     expect(res.lcovPath).toBeUndefined();
   });
 
+  it("keeps npx and the caller's env untouched when one file runs", async () => {
+    installVitest(root, "2.1.9");
+    writeSpec();
+    const env = { CI: "1", PATH: "/opt/tools/bin" };
+    const { calls, exec } = fakeExec();
+    await createVitestRunner(exec).run(makeRepo(), { ...ONE_FILE, env });
+
+    expect(calls[0]!.cmd).toEqual(["npx", "vitest", "run", "src/a.test.ts", "--no-file-parallelism"]);
+    expect(calls[0]!.opts.env).toBe(env);
+    expect(calls[0]!.opts.env!.PATH).toBe("/opt/tools/bin");
+  });
+
+  it("keeps npx and leaves env unset when the caller sets none", async () => {
+    installVitest(root, "2.1.9");
+    writeSpec();
+    const { calls, exec } = fakeExec();
+    await createVitestRunner(exec).run(makeRepo(), ONE_FILE);
+
+    expect(calls[0]!.cmd).toEqual(["npx", "vitest", "run", "src/a.test.ts", "--no-file-parallelism"]);
+    expect(calls[0]!.opts.env).toBeUndefined();
+  });
+
+  it("keeps npx and adds no flag when a commandPrefix runs in another environment", async () => {
+    installVitest(root, "2.1.9");
+    writeSpec();
+    const { calls, exec } = fakeExec();
+    await createVitestRunner(exec).run(makeRepo({ commandPrefix: ["docker", "exec", "web"] }), ONE_FILE);
+    expect(calls[0]!.cmd).toEqual(["docker", "exec", "web", "npx", "vitest", "run", "src/a.test.ts"]);
+    expect(calls[0]!.opts.env).toBeUndefined();
+  });
+
+  it.each(["1.1.0", "1.10.0", "1.6.1", "2.1.9", "3.2.7"])("keeps a one file run on vitest %s to one worker", async (version) => {
+    installVitest(root, version);
+    writeSpec();
+    const { calls, exec } = fakeExec();
+    await createVitestRunner(exec).run(makeRepo(), ONE_FILE);
+    expect(calls[0]!.cmd).toEqual(["npx", "vitest", "run", "src/a.test.ts", "--no-file-parallelism"]);
+  });
+
+  // 0.x and 1.0 reject the flag, 4 and later size the pool by the files in the run, and a
+  // release nobody has tried is not guessed at.
+  it.each(["0.34.6", "1.0.4", "4.0.0", "5.1.2", "6.0.0", "12.3.0", "3.0.0-beta.4", "v2.1.9"])(
+    "adds no worker flag on vitest %s",
+    async (version) => {
+      installVitest(root, version);
+      writeSpec();
+      const { calls, exec } = fakeExec();
+      await createVitestRunner(exec).run(makeRepo(), ONE_FILE);
+      expect(calls[0]!.cmd).toEqual(["npx", "vitest", "run", "src/a.test.ts"]);
+    },
+  );
+
+  it("adds no worker flag when the installed version cannot be read", async () => {
+    const dir = installVitest(root);
+    writeSpec();
+    const { calls, exec } = fakeExec();
+    const runner = createVitestRunner(exec);
+    await runner.run(makeRepo(), ONE_FILE);
+    writeFileSync(join(dir, "package.json"), "{ not json");
+    await runner.run(makeRepo(), ONE_FILE);
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "vitest" }));
+    await runner.run(makeRepo(), ONE_FILE);
+    expect(calls.map((c) => c.cmd)).toEqual(Array(3).fill(["npx", "vitest", "run", "src/a.test.ts"]));
+  });
+
+  it("finds the repo root vitest from a nested cwd", async () => {
+    installVitest(root, "2.1.9");
+    const cwd = join(root, "apps", "web");
+    writeSpec("src/a.test.ts", cwd);
+    const { calls, exec } = fakeExec();
+    await createVitestRunner(exec).run(makeRepo({ cwd }), ONE_FILE);
+    expect(calls[0]!.cmd).toContain("--no-file-parallelism");
+  });
+
+  it("uses the nearest .bin walking up from cwd, not the repo root", async () => {
+    installVitest(root, "2.1.9");
+    installVitest(join(root, "apps"), "4.1.12");
+    const cwd = join(root, "apps", "web");
+    writeSpec("src/a.test.ts", cwd);
+    const { calls, exec } = fakeExec();
+    await createVitestRunner(exec).run(makeRepo({ cwd }), ONE_FILE);
+    expect(calls[0]!.cmd).toEqual(["npx", "vitest", "run", "src/a.test.ts"]);
+  });
+
+  it("finds a vitest hoisted above both cwd and root", async () => {
+    installVitest(root, "2.1.9");
+    const repoRoot = join(root, "checkout");
+    const cwd = join(repoRoot, "apps", "web");
+    writeSpec("src/a.test.ts", cwd);
+    const { calls, exec } = fakeExec();
+    await createVitestRunner(exec).run(makeRepo({ root: repoRoot, cwd }), ONE_FILE);
+    expect(calls[0]!.cmd).toContain("--no-file-parallelism");
+  });
+
+  it("reads the version beside the .bin entry npx runs, not beside cwd", async () => {
+    installVitest(root, "2.1.9");
+    const repoRoot = join(root, "checkout");
+    const cwd = join(repoRoot, "apps", "web");
+    installVitest(cwd, "4.1.12", { entry: false });
+    writeSpec("src/a.test.ts", cwd);
+    const { calls, exec } = fakeExec();
+    await createVitestRunner(exec).run(makeRepo({ root: repoRoot, cwd }), ONE_FILE);
+    expect(calls[0]!.cmd).toContain("--no-file-parallelism");
+  });
+
+  it("ignores a vitest folder with no .bin entry when no ancestor has one", async () => {
+    installVitest(root, "2.1.9", { entry: false });
+    writeSpec();
+    const { calls, exec } = fakeExec();
+    await createVitestRunner(exec).run(makeRepo(), ONE_FILE);
+    expect(calls[0]!.cmd).toEqual(["npx", "vitest", "run", "src/a.test.ts"]);
+  });
+
+  it("leaves the pool alone when the run names more than one file", async () => {
+    installVitest(root, "2.1.9");
+    writeSpec("src/a.test.ts");
+    writeSpec("src/b.test.ts");
+    const { calls, exec } = fakeExec();
+    await createVitestRunner(exec).run(makeRepo(), { ...ONE_FILE, files: ["src/a.test.ts", "src/b.test.ts"] });
+    expect(calls[0]!.cmd).toEqual(["npx", "vitest", "run", "src/a.test.ts", "src/b.test.ts"]);
+  });
+
+  it("leaves the pool alone when the file argument matches two spec files", async () => {
+    installVitest(root, "2.1.9");
+    writeSpec("src/a.test.ts");
+    writeSpec("src/a.test.tsx");
+    const { calls, exec } = fakeExec();
+    await createVitestRunner(exec).run(makeRepo(), ONE_FILE);
+    expect(calls[0]!.cmd).toEqual(["npx", "vitest", "run", "src/a.test.ts"]);
+  });
+
+  it("leaves the pool alone when the file argument matches a spec in another folder too", async () => {
+    installVitest(root, "2.1.9");
+    writeSpec("src/a.test.ts");
+    writeSpec("lib/src/a.test.ts");
+    const { calls, exec } = fakeExec();
+    await createVitestRunner(exec).run(makeRepo(), ONE_FILE);
+    expect(calls[0]!.cmd).toEqual(["npx", "vitest", "run", "src/a.test.ts"]);
+  });
+
+  // The whole path for real: npx runs the project's vitest, the one worker flag
+  // is passed on the installed version, and a test calls a project tool by name.
+  it.skipIf(process.platform === "win32")("lets a test call a tool from node_modules/.bin by its bare name", async () => {
+    const installed = dirname(createRequire(import.meta.url).resolve("vitest/package.json"));
+    symlinkSync(installed, join(root, "node_modules", "vitest"), "dir");
+    mkdirSync(join(root, "node_modules", ".bin"));
+    symlinkSync(join(root, "node_modules", "vitest", "vitest.mjs"), join(root, "node_modules", ".bin", "vitest"));
+    const tool = join(root, "node_modules", ".bin", "covergen-fixture-tool");
+    writeFileSync(tool, "#!/bin/sh\necho from-the-project\n");
+    chmodSync(tool, 0o755);
+    mkdirSync(join(root, "src"));
+    writeFileSync(
+      join(root, "src", "tool.test.ts"),
+      [
+        `import { execFileSync } from "node:child_process";`,
+        `import { expect, it } from "vitest";`,
+        `it("calls the tool", () => {`,
+        `  expect(execFileSync("covergen-fixture-tool", { encoding: "utf8" })).toBe("from-the-project\\n");`,
+        `});`,
+        "",
+      ].join("\n"),
+    );
+    const calls: Call[] = [];
+    const res = await createVitestRunner((cmd, opts) => {
+      calls.push({ cmd, opts });
+      return runCommand(cmd, opts);
+    }).run(makeRepo(), { files: ["src/tool.test.ts"], coverage: false, timeoutMs: 60_000 });
+    expect(calls[0]!.cmd[0]).toBe("npx");
+    expect(calls[0]!.cmd).toContain("--no-file-parallelism");
+    expect(res.stdout + res.stderr).toMatch(/1 passed/);
+    expect(res.ok).toBe(true);
+  });
+
   it("reports every matched file when wholeProject is set", async () => {
     const { calls, exec } = fakeExec();
     await createVitestRunner(exec).run(makeRepo(), {
@@ -164,6 +363,13 @@ describe("vitest runner run", () => {
     });
     expect(calls[0]!.cmd).toContain("--coverage.all=true");
     expect(calls[0]!.cmd).not.toContain("--coverage.all=false");
+  });
+
+  it("leaves the pool alone for a whole project run", async () => {
+    installVitest(root, "2.1.9");
+    const { calls, exec } = fakeExec();
+    await createVitestRunner(exec).run(makeRepo(), { files: [], coverage: false, timeoutMs: 1000, wholeProject: true });
+    expect(calls[0]!.cmd).toEqual(["npx", "vitest", "run"]);
   });
 
   it("restricts coverage to COVERGEN_SOURCE when set", async () => {

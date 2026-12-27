@@ -84,6 +84,14 @@ repos:
     runner: node-test
     sources: ["src/**/*.ts"]
     sweep: false
+  # The same on bun, which also reports only the files a test loaded.
+  - name: untested-bun
+    root: ..
+    cwd: fixtures/untested-bun
+    runner: bun
+    sources: ["src/**/*.ts"]
+    spec_template: "{dir}/{base}.test{ext}"
+    sweep: false
   # The audit fixtures. Unlike the others, these ship deliberately bad tests:
   # one case of every shape `covergen audit` has a verdict for.
   - name: audit-vitest

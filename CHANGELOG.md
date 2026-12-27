@@ -2,6 +2,15 @@
 
 What changed for someone using covergen, newest release first.
 
+## Unreleased
+
+- A `covergen.yaml` with a whole number too large or too small to be exact, or
+  an infinite price, is now refused with a message that names the key.
+- With vitest, a gate or audit run of one spec file uses one worker instead of
+  one per core on vitest releases from 1.1.0 before 4.0.0. Whole-suite runs,
+  `command_prefix` runs and repos where the installed version cannot be read
+  keep vitest's own pool.
+
 ## 0.2.0
 
 0.1.0 could write unit tests. 0.2.0 can also judge the tests a repo already has,
