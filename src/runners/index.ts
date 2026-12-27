@@ -3,7 +3,7 @@
  * vitest, bun, jest, pytest, go, cargo or node-test.
  */
 
-import type { Runner, RunnerName } from "../types.js";
+import type { RepoConfig, Runner, RunnerName } from "../types.js";
 import { bunRunner } from "./bun.js";
 import { cargoRunner } from "./cargo.js";
 import { goRunner } from "./go.js";
@@ -28,6 +28,24 @@ export function getRunner(name: RunnerName): Runner {
   const runner = runners[name];
   if (!runner) throw new Error(`Unknown runner "${name}". Known: ${Object.keys(runners).join(", ")}`);
   return runner;
+}
+
+/** Explicit escape hatch for editing commands on a runner whose coverage is not proven. */
+export const ALLOW_UNPROVEN_COVERAGE_ENV = "COVERGEN_ALLOW_UNPROVEN_COVERAGE";
+
+/**
+ * The refusal message for a command that edits tests on a runner whose coverage
+ * is not proven, or undefined when the runner is proven or the user opted in.
+ */
+export async function coverageRefusal(
+  runner: Runner,
+  repo: RepoConfig,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<string | undefined> {
+  if (env[ALLOW_UNPROVEN_COVERAGE_ENV] === "1") return undefined;
+  const why = await runner.unprovenCoverage?.(repo);
+  if (why === undefined) return undefined;
+  return `refusing to edit tests in ${repo.name}: ${why} Set ${ALLOW_UNPROVEN_COVERAGE_ENV}=1 to override.`;
 }
 
 export { runCommand, withPrefix, coverageOutDir, resolveLcov, OUTPUT_CAP_BYTES } from "./exec.js";

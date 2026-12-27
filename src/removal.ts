@@ -39,7 +39,7 @@ import { dirtyPaths, openDraftPrs, runCmd, type CmdExec } from "./pr.js";
 import { openPrFromJournal } from "./sweep.js";
 import { blockSpanAt } from "./segments.js";
 import { auditLead, plantBugs, sortedKeys, sourceLines, type AuditedCase, type AuditReport } from "./audit.js";
-import { getRunner } from "./runners/index.js";
+import { coverageRefusal, getRunner } from "./runners/index.js";
 import type { RepoConfig, Runner } from "./types.js";
 
 /** An audited case with the line span a cut would take out of its spec file. */
@@ -358,6 +358,8 @@ async function removeAndOpen(args: RemovalArgs, abort: AbortWatch): Promise<Remo
   const { config, repo, log, report } = args;
   const exec = args.exec ?? runCmd;
   const runner = args.runner ?? getRunner(repo.runner);
+  const refusal = await coverageRefusal(runner, repo);
+  if (refusal !== undefined) throw new Error(refusal);
   const openPr = args.openPr ?? openDraftPrs;
   const texts = await specTexts(repo, report);
   const proposed = planRemovals(report, texts, repo, args.minSavingsMs);

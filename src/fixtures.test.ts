@@ -16,7 +16,7 @@ import { join, resolve } from "node:path";
 import pino from "pino";
 import { beforeAll, describe, expect, it } from "vitest";
 import { replayGenerator, type ReplayCall } from "../fixtures/audit-fix/replay.js";
-import { entriesOf } from "../scripts/audit-cases-demo.js";
+import { entriesOf, probeFailure } from "../scripts/audit-cases-demo.js";
 import { watchForAbort, type SignalSource } from "./abort.js";
 import { runAudit, type AuditReport } from "./audit.js";
 import { auditFixLines, planFixes, runAuditFix, type AuditFixSummary } from "./audit-fix.js";
@@ -295,8 +295,9 @@ describe("a bun spec that loads a second source file", () => {
  * the plan left it untouched as "spec granularity".
  */
 describe("the audit on a bun spec", () => {
-  const run = onPath("bun") ? it : it.skip;
-  const skipped = onPath("bun") ? "" : " (skipped: `bun --version` failed: bun is not on PATH)";
+  const probe = probeFailure("audit-bun");
+  const run = probe === undefined ? it : it.skip;
+  const skipped = probe === undefined ? "" : ` (skipped: ${probe})`;
 
   run(
     `judges each case of audit-bun on its own, and the fix plan acts on them one by one${skipped}`,

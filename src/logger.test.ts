@@ -9,7 +9,7 @@ const { pinoMock } = vi.hoisted(() => {
 
 vi.mock("pino", () => ({ default: pinoMock }));
 
-import { createLogger } from "./logger.js";
+import { createLogger, warnAlways } from "./logger.js";
 
 describe("createLogger with pretty output", () => {
   beforeEach(() => {
@@ -43,5 +43,27 @@ describe("createLogger with pretty output", () => {
     const logger = createLogger({ pretty: true, level: "warn" });
 
     expect(logger).toEqual({ opts: { level: "warn" }, dest: { fd: 2 } });
+  });
+});
+
+describe("warnAlways", () => {
+  it("uses the logger when warn is enabled", () => {
+    const warn = vi.fn();
+    const log = { isLevelEnabled: () => true, warn } as never;
+    warnAlways(log, { repo: "r" }, "old bun");
+    expect(warn).toHaveBeenCalledWith({ repo: "r" }, "old bun");
+  });
+
+  it("writes to stderr when the log level hides warn", () => {
+    const warn = vi.fn();
+    const log = { isLevelEnabled: () => false, warn } as never;
+    const write = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      warnAlways(log, { repo: "r" }, "old bun");
+      expect(warn).not.toHaveBeenCalled();
+      expect(write).toHaveBeenCalledWith("WARN old bun\n");
+    } finally {
+      write.mockRestore();
+    }
   });
 });

@@ -757,6 +757,7 @@ export function buildProgram(): Command {
       const { config } = context(program);
       const scope = parseScope(opts.scope);
       const repo = findRepo(config, opts.repo);
+      for (const warning of (await getRunner(repo.runner).warnings?.(repo)) ?? []) process.stdout.write(`WARN ${warning}\n`);
       const map = await baselineCoverage(repo, config.gate.timeout_ms);
       // Ranking the whole map would offer targets the repo does not claim as
       // sources, which the sweep would then refuse to touch.
