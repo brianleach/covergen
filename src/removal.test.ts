@@ -17,6 +17,7 @@ import { findRepo, loadConfig } from "./config.js";
 import type { GitExecResult } from "./git.js";
 import { createLogger } from "./logger.js";
 import { cutSpans, planRemovals, proposable, repairable, runRemoval } from "./removal.js";
+import { createBunRunner } from "./runners/bun.js";
 import { createRspecRunner } from "./runners/rspec.js";
 import type { RepoConfig, RunOptions, RunResult, Runner } from "./types.js";
 
@@ -163,6 +164,16 @@ const refuse = async (): Promise<string[]> => {
 const ALL = [2, 3, 8, 9, 11];
 
 describe("runRemoval", () => {
+  it("refuses to cut on an old bun and leaves the spec alone", async () => {
+    const repo = await checkout();
+    const before = await readFile(join(repo.cwd, SPEC), "utf8");
+    const oldBun = createBunRunner(async () => ({ exitCode: 0, stdout: "bun 1.3.7\n", stderr: "", durationMs: 1 }));
+    await expect(
+      runRemoval({ config, repo, log, report: report(), minSavingsMs: 0, runner: oldBun, exec: noExec, openPr: refuse }),
+    ).rejects.toThrow(/refusing to edit tests in audit-vitest: bun 1\.3\.7 is older than 1\.4\.5[\s\S]*COVERGEN_ALLOW_UNPROVEN_COVERAGE=1/);
+    expect(await readFile(join(repo.cwd, SPEC), "utf8")).toBe(before);
+  });
+
   it("re-checks the case, cuts it, proves the coverage a superset and opens one draft PR", async () => {
     const repo = await checkout();
     const pristine = await readFile(join(repo.cwd, "src/rates.ts"), "utf8");

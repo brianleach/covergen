@@ -29,6 +29,7 @@ import { findRepo, loadConfig, type Config } from "../src/config.js";
 import { readJournal, type RunJournal } from "../src/journal.js";
 import { createLimits } from "../src/limits.js";
 import type { Logger } from "../src/logger.js";
+import { unprovenBun } from "../src/runners/bun.js";
 import { pytestSettings } from "../src/runners/pytest.js";
 import type { RepoConfig } from "../src/types.js";
 
@@ -93,8 +94,12 @@ function runs(cmd: string, args: string[], cwd?: string): boolean {
  * undefined when it can. The same probes src/fixtures.test.ts makes. Used to
  * skip, never to fail.
  */
+export function bunProbeFailure(res: { status: number | null; stdout?: string | null }): string | undefined {
+  return res.status === 0 ? unprovenBun(res.stdout ?? "") : "`bun --version` failed: bun is not on PATH";
+}
+
 export function probeFailure(name: FixtureName): string | undefined {
-  if (name === "audit-bun") return runs("bun", ["--version"]) ? undefined : "`bun --version` failed: bun is not on PATH";
+  if (name === "audit-bun") return bunProbeFailure(spawnSync("bun", ["--version"], { encoding: "utf8" }));
   if (name === "audit-pytest") {
     const [file, ...rest] = pytestSettings(findRepo(config, name)).command;
     const command = [file, ...rest, "--version", "--version"].join(" ");
@@ -186,7 +191,7 @@ export interface KillResume {
 
 export interface CasesDemo {
   audits: FixtureAudit[];
-  /** Absent when bun is not on PATH. */
+  /** Absent when the bun probe fails. */
   bun?: { fix: BunFix; killResume: KillResume };
   /** Absent when pytest-cov is missing. */
   pytest?: FixRun;
@@ -354,8 +359,9 @@ export function demoOutput(run: CasesDemo, temp: (text: string) => string = (t) 
       `same journal entries as the uninterrupted run: ${JSON.stringify(entriesOf(k.resumedJournal)) === JSON.stringify(entriesOf(fix.journal))}`,
       "",
     );
-  } else {
-    out.push("## bun audit --fix: skipped, bun is not on PATH", "");
+  }
+  for (const a of run.audits) {
+    if (a.fixture === "audit-bun" && "skipped" in a) out.push(`## bun audit --fix: skipped, ${a.skipped}`, "");
   }
   if (run.pytest) out.push(...fixLines("audit-pytest", run.pytest, temp));
   for (const a of run.audits) {

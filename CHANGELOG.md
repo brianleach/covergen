@@ -10,6 +10,11 @@ What changed for someone using covergen, newest release first.
   one per core on vitest releases from 1.1.0 before 4.0.0. Whole-suite runs,
   `command_prefix` runs and repos where the installed version cannot be read
   keep vitest's own pool.
+- With a bun older than 1.4.5, `audit`, `run`, `sweep`, `baseline` and
+  `preflight` warn that its line coverage is not proven, and `audit --fix`,
+  `audit --resume` and `audit --pr` refuse to edit tests unless
+  `COVERGEN_ALLOW_UNPROVEN_COVERAGE=1` is set. bun 1.3.7 reports lines a test
+  never ran as covered, which can change a verdict.
 
 ## 0.2.0
 

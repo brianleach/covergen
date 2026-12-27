@@ -262,7 +262,7 @@ describe("isEntryPoint", () => {
     }));
     vi.doMock("./runners/index.js", async (orig) => ({
       ...(await orig<typeof import("./runners/index.js")>()),
-      getRunner: () => ({ preflight: async () => {}, run }),
+      getRunner: () => ({ preflight: async () => {}, run, warnings: async () => ["bun 1.3.7 is older than 1.4.5"] }),
     }));
     vi.doMock("./lcov.js", async (orig) => ({
       ...(await orig<typeof import("./lcov.js")>()),
@@ -291,6 +291,8 @@ describe("isEntryPoint", () => {
       expect(written).toContain("web whole report: 1/4 lines covered (25.0%) across 2 files");
       expect(written).toContain("src/a.ts");
       expect(written).not.toContain("vite.config.ts");
+      // Printed to stdout, so --log-level silent cannot hide it.
+      expect(written).toContain("WARN bun 1.3.7 is older than 1.4.5");
     } finally {
       out.mockRestore();
       process.exitCode = undefined;

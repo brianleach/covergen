@@ -15,6 +15,7 @@ import { describe, expect, it } from "vitest";
 import {
   BUN_SOURCE,
   BUN_SPEC,
+  bunProbeFailure,
   demoOutput,
   entriesOf,
   EXPECTED_VERDICTS,
@@ -30,6 +31,7 @@ import {
   runCasesDemo,
   verdicts,
   WEAK,
+  type CasesDemo,
   type FixtureName,
 } from "../scripts/audit-cases-demo.js";
 
@@ -58,6 +60,20 @@ function skipFor(name: FixtureName): string | undefined {
   if ((name === "audit-bun" || name === "audit-pytest") && !hasGit) return "`git --version` failed: the bun and pytest fixes commit their temp copies";
   return undefined;
 }
+
+describe("bun probe and skipped output", () => {
+  it("names an old bun as a probe failure on any machine", () => {
+    expect(bunProbeFailure({ status: 0, stdout: "v1.3.7\n" })).toMatch(/^bun 1\.3\.7 is older than 1\.4\.5/);
+    expect(bunProbeFailure({ status: 0, stdout: "bun 1.5.0\n" })).toBeUndefined();
+    expect(bunProbeFailure({ status: 1, stdout: "" })).toContain("`bun --version` failed");
+  });
+
+  it("prints the skipped bun fix section when the audit-bun fixture was skipped", () => {
+    const out = demoOutput({ audits: [{ fixture: "audit-bun", skipped: "bun 1.3.7 is older than 1.4.5" }] } as CasesDemo);
+    expect(out).toContain("fixtures/audit-bun: skipped, bun 1.3.7 is older than 1.4.5");
+    expect(out).toContain("## bun audit --fix: skipped, bun 1.3.7 is older than 1.4.5");
+  });
+});
 
 describe("the case-by-case audit demo", () => {
   for (const name of FIXTURE_NAMES) {

@@ -67,6 +67,39 @@ describe("bun preflight", () => {
   });
 });
 
+describe("bun warnings", () => {
+  const printing = (stdout: string) => async (): Promise<ExecResult> => ({ exitCode: 0, stdout, stderr: "", durationMs: 3 });
+
+  it("warns on a bun older than the one its line coverage is proven on, wherever the version sits", async () => {
+    for (const output of ["1.3.7\n", "v1.3.7\n", "bun 1.3.7\n", "some wrapper line\n1.3.7\n"]) {
+      const warnings = await createBunRunner(printing(output)).warnings!(makeRepo());
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toMatch(/^bun 1\.3\.7 is older than 1\.4\.5, /);
+    }
+  });
+
+  it("reports the same reason for editing commands to refuse on", async () => {
+    expect(await createBunRunner(printing("v1.3.7\n")).unprovenCoverage!(makeRepo())).toMatch(/^bun 1\.3\.7 is older than 1\.4\.5/);
+    expect(await createBunRunner(printing("1.5.0\n")).unprovenCoverage!(makeRepo())).toBeUndefined();
+  });
+
+  it("says nothing from that version on, comparing numbers and not text", async () => {
+    for (const version of ["1.4.5\n", "1.4.6-canary.2\n", "1.10.0\n", "2.0.0\n"]) {
+      expect(await createBunRunner(printing(version)).warnings!(makeRepo())).toEqual([]);
+    }
+  });
+
+  it("says nothing when the probe printed no version", async () => {
+    expect(await createBunRunner(printing("")).warnings!(makeRepo())).toEqual([]);
+  });
+
+  it("honors commandPrefix on the probe", async () => {
+    const { calls, exec } = fakeExec();
+    await createBunRunner(exec).warnings!(makeRepo({ commandPrefix: ["docker", "exec", "fe"] }));
+    expect(calls[0]!.cmd).toEqual(["docker", "exec", "fe", "bun", "--version"]);
+  });
+});
+
 describe("bun run", () => {
   it("builds the coverage command with a per-run coverage dir", async () => {
     const { calls, exec } = fakeExec();

@@ -32,7 +32,7 @@ import { MUTANT_ATTEMPT_FACTOR, mutantCompiled } from "./gate.js";
 import { listSources, matchesSources } from "./git.js";
 import { discardCoverageDir, readLcov } from "./lcov.js";
 import { ceilingHit, type RunLimits } from "./limits.js";
-import type { Logger } from "./logger.js";
+import { warnAlways, type Logger } from "./logger.js";
 import { generateMutants } from "./mutate.js";
 import { lineFingerprint, qualifiedMutantId } from "./replant.js";
 import { ruleViolations } from "./rules.js";
@@ -114,6 +114,8 @@ export interface AuditReport {
   endedAt: string;
   durationMs: number;
   deep: boolean;
+  /** Runner warnings in force for this run, when there were any. */
+  warnings?: string[];
   /** Set when the wall-clock ceiling stopped the audit before every file was read. */
   ceilingHit?: string;
   totals: AuditTotals;
@@ -355,6 +357,9 @@ async function auditRepo(args: AuditArgs, watch: AbortWatch): Promise<AuditRepor
   const started = Date.now();
   const runner = stoppable(args.runner ?? getRunner(repo.runner), watch);
   await runner.preflight(repo);
+  // A verdict is only as good as the coverage under it, and the runner knows when that is in doubt.
+  const warnings = (await runner.warnings?.(repo)) ?? [];
+  for (const warning of warnings) warnAlways(log, { repo: repo.name }, warning);
 
   // One whole-suite run: what every other test already reaches, which is the
   // denominator the redundancy check subtracts from.
@@ -447,6 +452,7 @@ async function auditRepo(args: AuditArgs, watch: AbortWatch): Promise<AuditRepor
     endedAt: new Date(ended).toISOString(),
     durationMs: ended - started,
     deep,
+    ...(warnings.length > 0 ? { warnings } : {}),
     ceilingHit: args.limits?.hit,
     totals: totalsOf(audited),
     repos: [{ repo: repo.name, runner: repo.runner, granularity, specs: order.length, suiteLines: suiteCovered.size, auditedCases: audited, slowestSpecs: costs.slice(0, 10) }],
@@ -490,6 +496,7 @@ export function auditMarkdown(report: AuditReport): string {
     `${plural(t.cases, "case")} audited, ${t.keeps} kept. Planted bugs caught: ${t.caught}/${t.planted}. Nothing was changed: this report proposes, it does not edit.`,
     "",
   ];
+  for (const warning of report.warnings ?? []) out.push(`WARNING: ${warning}`, "");
   if (report.ceilingHit) out.push("Stopped early: the wall-clock ceiling was reached, so later spec files were not audited.", "");
   for (const repo of report.repos) {
     out.push(`## ${repo.repo} (${repo.runner}, ${plural(repo.specs, "spec file")}, ${repo.granularity} granularity)`, "");

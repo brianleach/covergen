@@ -29,7 +29,7 @@ import { createOpenAICompatibleGenerator, preflightOpenAICompatible } from "./op
 import { evaluate, tailOf } from "./gate.js";
 import { discardCoverageDir, mergeCoverage, readLcov } from "./lcov.js";
 import { ceilingHit, totalTokens, type RunLimits } from "./limits.js";
-import type { Logger } from "./logger.js";
+import { warnAlways, type Logger } from "./logger.js";
 import { buildPromptBlocks, findNearestSpec, loadIdiomPack } from "./prompt.js";
 import { repairLoop } from "./repair.js";
 import { ruleViolations, rulesText, verdictFor } from "./rules.js";
@@ -588,7 +588,7 @@ async function prepare(args: PipelineArgs, runner: Runner, watch: AbortWatch) {
   const { config, repo, targets, log } = args;
   const fast = args.fast ?? false;
   await preflightRepo({ config, repo, runner, log });
-  for (const warning of (await runner.warnings?.(repo)) ?? []) log.warn({ repo: repo.name }, warning);
+  for (const warning of (await runner.warnings?.(repo)) ?? []) warnAlways(log, { repo: repo.name }, warning);
 
   const exists = (rel: string): boolean => existsSync(resolve(repo.cwd, rel));
 

@@ -299,11 +299,17 @@ export interface Runner {
    */
   preflight(repo: RepoConfig, opts?: PreflightOptions): Promise<void>;
   /**
-   * Non-fatal preflight observations: things that will cost candidates and
-   * repair rounds rather than fail outright, such as a runner with no DOM
-   * environment configured while the source globs still match component files.
+   * Non-fatal observations shown to the user and recorded in reports, such as
+   * a runner with no DOM environment configured while the source globs still
+   * match component files or a toolchain whose line coverage is not proven.
    */
   warnings?(repo: RepoConfig): Promise<string[]>;
+  /**
+   * Why this runner's coverage cannot be trusted for a command that edits
+   * tests, or undefined when it can. Editing commands refuse on it unless the
+   * user sets COVERGEN_ALLOW_UNPROVEN_COVERAGE=1.
+   */
+  unprovenCoverage?(repo: RepoConfig): Promise<string | undefined>;
   /**
    * Per-runner check on the spliced spec file, run before the suite. A returned
    * string rejects the candidate as build_failed and goes into the repair loop.
