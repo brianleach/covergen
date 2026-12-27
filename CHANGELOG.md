@@ -2,6 +2,11 @@
 
 What changed for someone using covergen, newest release first.
 
+## Unreleased
+
+- A `covergen.yaml` with a whole number too large or too small to be exact, or
+  an infinite price, is now refused with a message that names the key.
+
 ## 0.2.0
 
 0.1.0 could write unit tests. 0.2.0 can also judge the tests a repo already has,

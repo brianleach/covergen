@@ -1,8 +1,8 @@
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
-import type { RepoConfig } from "../types.js";
+import type { RepoConfig, RunOptions } from "../types.js";
 import type { ExecOptions, ExecResult } from "./exec.js";
 import { parseLcov } from "../lcov.js";
 import { createBunRunner } from "./bun.js";
@@ -152,6 +152,55 @@ describe("bun run", () => {
       const { exec } = fakeExec({ lcov: twoFiles });
       const res = await createBunRunner(exec).run(makeRepo(), opts);
       expect([...parseLcov(readFileSync(res.lcovPath!, "utf8"), { cwd: root }).keys()]).toEqual(["src/a.ts", "src/b.ts"]);
+    });
+  });
+
+  describe("lcov lines", () => {
+    const source = (rel: string, text: string): void => {
+      mkdirSync(dirname(join(root, rel)), { recursive: true });
+      writeFileSync(join(root, rel), text);
+    };
+    const lcovOf = async (over: Partial<RunOptions> = {}, fake: Parameters<typeof fakeExec>[0] = {}, repo = makeRepo()) => {
+      const res = await createBunRunner(fakeExec(fake).exec).run(repo, { files: [], coverage: true, timeoutMs: 1000, ...over });
+      return res.lcovPath === undefined ? undefined : readFileSync(res.lcovPath, "utf8");
+    };
+    const paths = (lcov?: string) => [...(lcov ?? "").matchAll(/^SF:(.*)$/gm)].map((m) => m[1]);
+    const whole = { wholeProject: true };
+
+    it("keeps code lines and drops the totals that no longer match, on every kind of run", async () => {
+      source("src/a.ts", 'import { b } from "./b.js";\n\nexport const a = [\n  b,\n];\n');
+      const lcov = "TN:\nSF:src/a.ts\nFNF:0\nDA:1,1\nDA:3,1\nDA:4,1\nDA:5,1\nLF:4\nLH:4\nend_of_record\n";
+      const cut = "TN:\nSF:src/a.ts\nFNF:0\nDA:3,1\nDA:4,1\nend_of_record\n";
+      expect(await lcovOf({}, { lcov })).toBe(cut);
+      expect(await lcovOf({ files: ["src/a.test.ts"], env: { COVERGEN_SOURCE: "src/a.ts" } }, { lcov })).toBe(cut);
+    });
+
+    it("adds the files bun did not report at 0%, only on a whole-project run", async () => {
+      source("src/a.ts", "export const a = 1;\n");
+      source("src/alone.ts", '// doc\nthrow new Error("this module was loaded");\n');
+      source("src/alone.test.ts", "1;\n");
+      const lcov = "TN:\nSF:src/a.ts\nDA:1,1\nend_of_record\n";
+      expect(await lcovOf({}, { lcov })).toBe(lcov);
+      expect(await lcovOf(whole, { lcov })).toBe(`${lcov}TN:\nSF:src/alone.ts\nDA:2,0\nend_of_record\n`);
+    });
+
+    it.each([
+      ['coveragePathIgnorePatterns = "src/gen/**"', ["src/a.ts", "src/b.ts"]],
+      ["coveragePathIgnorePatterns = [\n  'src/gen/**', # generated\n  # \"src/a.ts\",\n  \"src/b.ts\",\n]", ["src/a.ts"]],
+      ['# coveragePathIgnorePatterns = "src/**"', ["src/a.ts", "src/b.ts", "src/gen/out.ts"]],
+    ])("leaves out what bunfig.toml keeps out of coverage: %s", async (setting, expected) => {
+      for (const rel of ["src/a.ts", "src/b.ts", "src/gen/out.ts"]) source(rel, "1;\n");
+      source("bunfig.toml", `[test]\n${setting}\n`);
+      expect(paths(await lcovOf(whole, { lcov: "" }))).toEqual(expected);
+    });
+
+    // bun writes no lcov when the tests load no source file.
+    it("lists every source when a passing suite loaded none, and reports a missing lcov otherwise", async () => {
+      source("src/a.ts", "1;\n");
+      expect(paths(await lcovOf(whole, { writeLcov: false }))).toEqual(["src/a.ts"]);
+      expect(await lcovOf({}, { writeLcov: false })).toBeUndefined();
+      expect(await lcovOf(whole, { writeLcov: false, exitCode: 1 })).toBeUndefined();
+      expect(await lcovOf(whole, { writeLcov: false }, makeRepo({ commandPrefix: ["docker", "exec", "fe"] }))).toBeUndefined();
     });
   });
 
