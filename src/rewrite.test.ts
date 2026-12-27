@@ -160,7 +160,7 @@ function scriptedGenerator(replies: string[]) {
   };
 }
 
-async function run(replies: string[], opts: { maxRounds?: number; target?: AuditedCase; editSource?: boolean } = {}) {
+async function run(replies: string[], opts: { maxRounds?: number; target?: AuditedCase; editSource?: boolean; timeoutMutants?: boolean } = {}) {
   const repo = await checkout();
   if (opts.editSource) {
     const path = join(repo.cwd, SOURCE);
@@ -170,10 +170,23 @@ async function run(replies: string[], opts: { maxRounds?: number; target?: Audit
   const sourceBefore = await readFile(join(repo.cwd, SOURCE));
   const config: Config = { ...baseConfig, gate: { ...baseConfig.gate, max_repair_rounds: opts.maxRounds ?? 3 } };
   const generator = scriptedGenerator(replies);
+  const inner = stubRunner(repo, sourceBefore.toString("utf8"));
+  const runner: Runner = opts.timeoutMutants
+    ? {
+        ...inner,
+        run: async (r, o) => {
+          const source = await readFile(join(repo.cwd, SOURCE), "utf8");
+          if (source !== sourceBefore.toString("utf8") && !o.coverage && o.caseFilter) {
+            return ok({ ok: false, exitCode: 124, timedOut: true, stderr: "covergen: timed out" });
+          }
+          return inner.run(r, o);
+        },
+      }
+    : inner;
   const outcome = await rewriteCase({
     config,
     repo,
-    runner: stubRunner(repo, sourceBefore.toString("utf8")),
+    runner,
     target: opts.target ?? weakCase,
     generator,
     repairer: generator,
@@ -229,6 +242,14 @@ describe("rewriteCase", () => {
     expect(r.candidate.status).toBe("frozen");
     expect(r.calls).toHaveLength(3);
     expect(r.calls[1]?.message).toContain("That rewrite built but failed");
+    expect(r.unchanged).toBe(true);
+  });
+
+  it("does not repair a rewrite whose planted runs all timed out", async () => {
+    const r = await run([bothSides.code, failing.code], { timeoutMutants: true });
+    expect(r.result.status).toBe("not_judged");
+    expect(r.candidate.status).toBe("not_judged");
+    expect(r.calls).toHaveLength(1);
     expect(r.unchanged).toBe(true);
   });
 

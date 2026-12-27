@@ -242,8 +242,8 @@ export async function repairLoop<C extends RepairableCandidate = Candidate, R ex
  */
 export const REWRITE_SHARED_ROUNDS: readonly (readonly string[])[] = [["flaky"], ["weak_assertions", "tautological", "declaration_snapshot", "kills_lost"]];
 
-/** Verdicts a rewrite is never repaired from: a rule hit, and evidence that went stale under it. */
-export const REWRITE_UNREPAIRED: readonly string[] = ["rule_violation", "tautological", "declaration_snapshot", "os_specific", "source_moved"];
+/** Verdicts a rewrite is never repaired from: a rule hit, evidence that went stale, or planted runs not judged. */
+export const REWRITE_UNREPAIRED: readonly string[] = ["rule_violation", "tautological", "declaration_snapshot", "os_specific", "source_moved", "not_judged"];
 
 const ONE_CASE = "Return the whole rewritten case, under the same name, in exactly one fenced code block, and nothing else.";
 
