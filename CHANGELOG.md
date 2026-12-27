@@ -6,6 +6,10 @@ What changed for someone using covergen, newest release first.
 
 - A `covergen.yaml` with a whole number too large or too small to be exact, or
   an infinite price, is now refused with a message that names the key.
+- With vitest, a gate or audit run of one spec file uses one worker instead of
+  one per core on vitest releases from 1.1.0 before 4.0.0. Whole-suite runs,
+  `command_prefix` runs and repos where the installed version cannot be read
+  keep vitest's own pool.
 
 ## 0.2.0
 
@@ -65,10 +69,6 @@ read "Breaking or changed" before you upgrade an unattended job.
   cannot go back without losing an edit, no PR opens. The checkout stays where it is
   and the way back is printed.
 - `sweep --pr` leaves alone any file an open covergen PR already writes.
-- With vitest, a gate or audit run of one spec file uses one worker instead of
-  one per core on vitest releases from 1.1.0 before 4.0.0. Whole-suite runs,
-  `command_prefix` runs and repos where the installed version cannot be read
-  keep vitest's own pool.
 - `covergen pr --from <journal>` opens the draft PR for a run that ended without one,
   without generating anything again. When only some parts of a large run opened, it
   opens the missing ones.
