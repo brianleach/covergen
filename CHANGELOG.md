@@ -4,6 +4,9 @@ What changed for someone using covergen, newest release first.
 
 ## Unreleased
 
+- `audit --gaps --fix` adds a test for each planted bug the suite misses. A test
+  is kept when it passes on the code as it is and fails with the bug planted. It
+  does not have to cover a new line. Nothing is committed or pushed.
 - With `bun test`, source files no test loads are now listed at 0%, so `sweep`
   can give them a first test. Percentages can move a little, because only lines
   that hold code are counted.

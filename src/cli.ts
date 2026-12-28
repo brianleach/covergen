@@ -25,6 +25,7 @@ import { crawlTarget, runExplore, SessionCheckFailed, verdictLine, type ExploreS
 import { showFlowPrompt } from "./explore-prompt.js";
 import { indexSpecs, loadSpecs } from "./explore-specs.js";
 import { gapsMarkdown, runGaps, writeGaps } from "./gaps.js";
+import { GapsFixFailed, GapsFixRefused, gapsFixed, gapsFixLines, runGapsFix, type GapsFixSummary } from "./gaps-fix.js";
 import { matchesSources } from "./git.js";
 import { readJournal } from "./journal.js";
 import { PrNotOpened, type openDraftPrs } from "./pr.js";
@@ -210,7 +211,8 @@ export interface AuditOpts {
  * `covergen audit`. Plain reports only, as does --gaps, which judges the suite
  * instead of its cases. --pr opens a removal PR; --fix (or
  * --resume) is the only mode that calls a model, and with --pr it opens the PR
- * from its journal exactly as `covergen pr --from` would. One signal watch covers
+ * from its journal exactly as `covergen pr --from` would. --gaps --fix adds a
+ * test for each bug --gaps lists, and opens nothing. One signal watch covers
  * every step, so a signal in one starts none of the next.
  */
 export async function auditCommand(args: AuditCommandArgs): Promise<number> {
@@ -242,6 +244,7 @@ interface AuditCommandArgs {
   removal?: typeof runRemoval;
   fix?: typeof runAuditFix;
   gaps?: typeof runGaps;
+  gapsFix?: typeof runGapsFix;
   /** Injected in tests so --fix --pr opens no real PR. */
   openPr?: typeof openDraftPrs;
   /** Injected in tests so no real signal is sent. */
@@ -258,7 +261,7 @@ async function auditSteps(args: AuditCommandArgs, watch: AbortWatch): Promise<nu
   const maxFixes = parseCeiling(opts.maxFixes, "--max-fixes", DEFAULT_MAX_FIXES);
 
   if (opts.gaps) {
-    if (fixing || opts.pr || opts.deep) throw new Error("--gaps only reports: it cannot be combined with --fix, --resume, --pr or --deep.");
+    if (opts.resume !== undefined || opts.pr || opts.deep) throw new Error("--gaps cannot be combined with --resume, --pr or --deep. Add --fix to write a test for each bug it lists.");
     const found = await (args.gaps ?? runGaps)({
       config,
       repo,
@@ -272,7 +275,34 @@ async function auditSteps(args: AuditCommandArgs, watch: AbortWatch): Promise<nu
     out(`\nWritten to ${path}\n`);
     if (found.unreliable || found.edited) return EXIT_ERROR;
     if (found.aborted) return EXIT_ABORTED;
-    return found.gaps.length > 0 ? EXIT_OK : EXIT_NONE_ACCEPTED;
+    if (!opts.fix) return found.gaps.length > 0 ? EXIT_OK : EXIT_NONE_ACCEPTED;
+    // Nothing missed leaves nothing to write a test for, and no model is called.
+    if (found.gaps.length === 0) return EXIT_NONE_ACCEPTED;
+    let fixed: GapsFixSummary;
+    try {
+      fixed = await (args.gapsFix ?? runGapsFix)({
+        config,
+        repo,
+        log,
+        report: found,
+        apiKey: args.apiKey,
+        limits: createLimits({ maxTokens: config.sweep.max_tokens_per_run, maxMinutes: config.sweep.max_minutes }),
+        maxFixes,
+        abort: watch,
+      });
+    } catch (e) {
+      if (e instanceof GapsFixFailed) {
+        // What was added before the run broke is in the checkout, so it is said before the error.
+        out(gapsFixLines(e.summary));
+        throw e.cause;
+      }
+      if (!(e instanceof GapsFixRefused)) throw e;
+      err(`${e.message}\n`);
+      return EXIT_ERROR;
+    }
+    out(gapsFixLines(fixed));
+    if (watch.signal()) return EXIT_ABORTED;
+    return gapsFixed(fixed) > 0 ? EXIT_OK : EXIT_NONE_ACCEPTED;
   }
 
   let report: AuditReport | undefined;
@@ -652,11 +682,11 @@ export function buildProgram(): Command {
     .option("--limit <n>", "audit at most this many spec files, cheapest-value first; with --gaps, this many source files, highest-value first", "0")
     .option("--report <path>", "write the JSON report to this path")
     .option("--deep", "plant bugs against every case, not only the ones the static pass flagged", false)
-    .option("--gaps", "list the planted bugs on covered lines that no test in the suite catches, instead of judging cases; calls no model", false)
+    .option("--gaps", "list the planted bugs on covered lines that no test in the suite catches, instead of judging cases; calls no model. With --fix, add a test for each one, which calls the generator backend", false)
     .option("--pr", "the go-ahead to open a draft PR: alone, for removing the cases that catch nothing and cover nothing unique; with --fix, for everything the run changed", false)
     .option("--min-savings-ms <n>", "leave a case alone unless cutting it gives back at least this many ms per run", "0")
     .option("--fix", "rewrite the weak cases and remove the redundant ones in the checkout; calls the generator backend. With --pr, opens the draft PR from the run's journal", false)
-    .option("--max-fixes <n>", "with --fix, rewrite at most this many cases per run", String(DEFAULT_MAX_FIXES))
+    .option("--max-fixes <n>", "with --fix, rewrite at most this many cases per run; with --gaps --fix, ask about at most this many bugs", String(DEFAULT_MAX_FIXES))
     .option("--resume <journal>", "finish an audit --fix run from its journal, without auditing again (implies --fix)")
     .action(async (opts: AuditOpts) => {
       const { config, log, apiKey } = context(program);
