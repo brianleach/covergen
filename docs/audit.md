@@ -156,6 +156,10 @@ all of this holds, checked in this order:
 - the runner's own check on the file and the repo's `validate` commands pass;
 - the new case passes `gate.k` times alone;
 - it fails with the bug planted, and not because nothing compiled;
+- every case the file already had still runs and passes: each is run alone
+  before and after the new case goes in, and one that stops covering what it
+  covered means the reply focused the file on itself (`it.only`,
+  `describe.only` and the like), which is refused;
 - the whole suite passes with it in place and covers every source line it covered
   before.
 
@@ -178,6 +182,10 @@ Things to know:
   one whose source has no spec file yet, or keeps its tests inside the source file.
 - Some bugs change nothing a test could see. Those end as refused, which is not an
   error.
+- The check on existing cases costs two runs per case in the spec file for each
+  reply that gets that far.
+- If the run breaks partway, the lines for the bugs already decided are printed
+  before the error, since the tests already added are in the checkout.
 - On a signal the spec and the source in hand are put back and the tests already
   added stay. Nothing is committed, journaled or pushed, so there is no `--resume`
   and no `--pr` for it yet: commit the new tests yourself.

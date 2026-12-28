@@ -1,7 +1,9 @@
 /** The gaps demo under Vitest: the real runner on a temp copy of fixtures/audit-gaps. */
 
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { ADDED, MISSED, missingOutcomes, runDemo, SOURCES, SPEC } from "../scripts/gaps-demo.js";
+import { ADDED, FIXTURE, FOCUSED_REPLIES, MISSED, missingOutcomes, runDemo, SOURCES, SPEC } from "../scripts/gaps-demo.js";
 
 describe("the gaps demo", () => {
   it("finds the one planted bug a suite with every line covered misses, and adds the test that catches it", async () => {
@@ -27,5 +29,16 @@ describe("the gaps demo", () => {
       "coverage unchanged",
       ...SOURCES.map((path) => `${path} put back`),
     ]);
-  }, 600_000);
+
+    // A reply that focuses the file on its own case would stop every other case
+    // there running. Each is refused through the same replayed path, with the
+    // real runner, and the spec stays as it was.
+    for (const [what, replies] of Object.entries(FOCUSED_REPLIES)) {
+      const focused = await runDemo({ replies, report: run.report });
+      expect(focused.calls, what).toBe(1);
+      expect(focused.fix.outcomes.map((o) => [o.status, o.verdict]), what).toEqual([["refused", "cases_silenced"]]);
+      expect(focused.fix.written, what).toEqual([]);
+      expect(focused.spec, what).toBe(readFileSync(join(FIXTURE, SPEC), "utf8"));
+    }
+  }, 900_000);
 });

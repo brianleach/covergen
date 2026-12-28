@@ -25,7 +25,7 @@ import { sourceLines } from "./audit.js";
 import type { Config } from "./config.js";
 import { evaluateAddedCase, type GapGateStatus } from "./gap-gate.js";
 import type { Gap, GapsReport } from "./gaps.js";
-import { mutantCompiled, spliceBlock, tailOf } from "./gate.js";
+import { classifyFailure, mutantCompiled, spliceBlock, tailOf } from "./gate.js";
 import { extractCode } from "./generate.js";
 import { matchesSources } from "./git.js";
 import { discardCoverageDir, readLcov } from "./lcov.js";
@@ -44,6 +44,23 @@ import type { PromptBlocks, RepoConfig, Runner, RunnerName } from "./types.js";
 
 /** Thrown before anything is edited when the run must not start. The CLI exits EXIT_ERROR on it. */
 export class GapsFixRefused extends Error {}
+
+/**
+ * The run broke partway, on something other than a refusal or a signal. It
+ * carries what was decided up to then, so tests already added are still
+ * reported, and the error that ended it.
+ */
+export class GapsFixFailed extends Error {
+  readonly summary: GapsFixSummary;
+  override readonly cause: unknown;
+
+  constructor(cause: unknown, summary: GapsFixSummary) {
+    super(cause instanceof Error ? cause.message : String(cause));
+    this.name = "GapsFixFailed";
+    this.cause = cause;
+    this.summary = summary;
+  }
+}
 
 /** What became of one gap. */
 export interface GapOutcome {
@@ -204,6 +221,7 @@ async function fixGaps(args: GapsFixArgs, watch: AbortWatch): Promise<GapsFixSum
   let asked = 0;
   let limit: LimitKind | undefined;
   let capped = false;
+  let failure: { err: unknown } | undefined;
   const tokensNow = (): number => (gens ? totalTokens(tokensOf(gens.generator, gens.repairer)) : 0);
 
   /** The first case added in this run that fails with the bug planted. */
@@ -216,7 +234,8 @@ async function fixGaps(args: GapsFixArgs, watch: AbortWatch): Promise<GapsFixSum
       } finally {
         planted.undo();
       }
-      if (!run.ok && !run.timedOut && mutantCompiled(run)) return test;
+      // The gate's own bar for a catch: a run that failed to build caught nothing.
+      if (!run.ok && !run.timedOut && mutantCompiled(run) && classifyFailure(`${run.stderr}\n${run.stdout}`) !== "build_failed") return test;
     }
     return undefined;
   };
@@ -310,20 +329,23 @@ async function fixGaps(args: GapsFixArgs, watch: AbortWatch): Promise<GapsFixSum
       log.info({ repo: repo.name, gap: gap.id, status: outcome.status }, "gap decided");
     }
   } catch (err) {
-    if (!(err instanceof Stopped)) throw err;
+    if (err instanceof GapsFixRefused) throw err;
     spent = tokensNow();
+    if (!(err instanceof Stopped)) failure = { err };
   }
 
   const aborted = watch.signal();
-  const why = aborted
-    ? `stopped by ${aborted}`
-    : limit
-      ? `the run-wide ${limit === "tokens" ? "token" : "time"} ceiling was reached`
-      : "the run ended early";
+  const why = failure
+    ? `the run failed: ${firstLine(failure.err instanceof Error ? failure.err.message : String(failure.err))}`
+    : aborted
+      ? `stopped by ${aborted}`
+      : limit
+        ? `the run-wide ${limit === "tokens" ? "token" : "time"} ceiling was reached`
+        : "the run ended early";
   for (const gap of gaps.slice(outcomes.length)) outcomes.push({ gap, status: "not_tried", reason: why });
   limits.spent += spent;
 
-  return {
+  const summary: GapsFixSummary = {
     outcomes,
     written: [...written],
     asked,
@@ -333,6 +355,9 @@ async function fixGaps(args: GapsFixArgs, watch: AbortWatch): Promise<GapsFixSum
     capped,
     tokens: spent,
   };
+  // The tests already added are on disk, so the caller is told about them before the error.
+  if (failure) throw new GapsFixFailed(failure.err, summary);
+  return summary;
 }
 
 /** Tests added, which decides the exit code. */

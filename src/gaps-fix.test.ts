@@ -14,7 +14,7 @@ import { EXIT_ABORTED, watchForAbort, type SignalSource } from "./abort.js";
 import { auditCommand, EXIT_ERROR, EXIT_NONE_ACCEPTED, EXIT_OK, type AuditOpts } from "./cli.js";
 import { findRepo, loadConfig } from "./config.js";
 import type { Gap, GapsReport } from "./gaps.js";
-import { buildGapBlocks, gapLine, GapsFixRefused, gapsFixLines, runGapsFix, type GapsFixArgs, type GapsFixSummary } from "./gaps-fix.js";
+import { buildGapBlocks, gapLine, GapsFixFailed, GapsFixRefused, gapsFixLines, runGapsFix, type GapsFixArgs, type GapsFixSummary } from "./gaps-fix.js";
 import type { GitExecResult } from "./git.js";
 import { createLimits } from "./limits.js";
 import { createLogger } from "./logger.js";
@@ -219,6 +219,42 @@ describe("runGapsFix", () => {
     expect(statuses(summary)).toEqual(["added", "added"]);
     expect(gen.asked).toHaveLength(2);
     expect(await specNow(repo)).toBe(`${SPEC_TEXT.trimEnd()}\n\n${caseCode(1)}\n\n${caseCode(2)}\n`);
+  });
+
+  it("does not count an added test that fails to build with the bug planted as catching it", async () => {
+    const repo = await checkout();
+    const { runner } = suite(repo);
+    const broken: Runner = {
+      ...runner,
+      run: async (r, opts) => {
+        const source = await readFile(join(repo.cwd, SOURCE), "utf8");
+        if (opts.caseFilter === "added 1" && !opts.coverage && source !== CLEAN && !source.includes("> 21")) {
+          return result({ ok: false, exitCode: 1, stderr: "Error: Cannot find module './fees.js'" });
+        }
+        return runner.run(r, opts);
+      },
+    };
+    const gen = generator();
+    const summary = await fix(repo, broken, gen, [NUMERIC, RELATIONAL]);
+    expect(statuses(summary)).toEqual(["added", "added"]);
+    expect(gen.asked).toHaveLength(2);
+  });
+
+  it("reports the tests already added when the run breaks partway, then fails with the error", async () => {
+    const repo = await checkout();
+    const { runner } = suite(repo, (name, source) => name !== "added 1" || source.includes("> 21"));
+    const gen = generator((n) => {
+      if (n === 2) throw new Error("the backend went away\nand said more");
+      return `\`\`\`ts\n${caseCode(n)}\n\`\`\``;
+    });
+    const failed = await fix(repo, runner, gen, [NUMERIC, RELATIONAL]).catch((e: unknown) => e);
+    expect(failed).toBeInstanceOf(GapsFixFailed);
+    const { summary, cause } = failed as GapsFixFailed;
+    expect((cause as Error).message).toBe("the backend went away\nand said more");
+    expect(statuses(summary)).toEqual(["added", "not_tried"]);
+    expect(summary.outcomes[1]?.reason).toBe("the run failed: the backend went away");
+    expect(summary.written).toEqual([SPEC]);
+    expect(await specNow(repo)).toBe(`${SPEC_TEXT.trimEnd()}\n\n${caseCode(1)}\n`);
   });
 
   it("reports a gap whose line moved and skips it without a call", async () => {
@@ -453,6 +489,25 @@ describe("audit --gaps --fix", () => {
     );
     expect(stopped.code).toBe(EXIT_ABORTED);
     expect(stopped.out).toContain("1 test added");
+  });
+
+  it("prints the per-gap lines of a run that broke partway, then fails with its error", async () => {
+    const gap = await gapOf(await checkout(), NUMERIC);
+    const out: string[] = [];
+    const run = auditCommand({
+      config,
+      repo: await checkout(),
+      log,
+      opts: opts(),
+      gaps: async () => reportOf([gap]),
+      gapsFix: async () => {
+        throw new GapsFixFailed(new Error("the backend went away"), summaryOf(gap, "added"));
+      },
+      out: (t) => out.push(t),
+      abort: watchForAbort(fakeSignals().source),
+    });
+    await expect(run).rejects.toThrow("the backend went away");
+    expect(out.join("").endsWith(gapsFixLines(summaryOf(gap, "added")))).toBe(true);
   });
 
   it("exits 1 with the reason when the run is refused", async () => {

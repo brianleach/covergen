@@ -69,8 +69,21 @@ function git(args: string[], cwd: string): Promise<void> {
   });
 }
 
-/** Run the demo on a temp copy, then remove it. */
-export async function runDemo(): Promise<DemoRun> {
+/** Canned replies that focus the file on the new case, each of which has to be refused. */
+export const FOCUSED_REPLIES = {
+  "it.only": join(FIXTURE, "replies-focused"),
+  "describe.only": join(FIXTURE, "replies-focused-group"),
+} as const;
+
+export interface DemoOptions {
+  /** A directory of canned replies to use instead of the fixture's good one. */
+  replies?: string;
+  /** A gaps report of the untouched fixture, to skip finding it again. */
+  report?: GapsReport;
+}
+
+/** Run the demo on a temp copy, then remove it. The second listing is skipped when nothing was added. */
+export async function runDemo(opts: DemoOptions = {}): Promise<DemoRun> {
   const config = loadConfig(join(CHECKOUT, "fixtures", "covergen.fixtures.yaml"));
   const root = await mkdtemp(join(tmpdir(), "covergen-gaps-demo-"));
   try {
@@ -83,8 +96,8 @@ export async function runDemo(): Promise<DemoRun> {
     const repo: RepoConfig = { ...findRepo(config, "audit-gaps"), root, cwd: root };
     const log = createLogger({ level: "silent" });
     const gaps = (): Promise<GapsReport> => runGaps({ config, repo, log, limit: 0, limits: createLimits({}) });
-    const report = await gaps();
-    const replay = replayGenerator();
+    const report = opts.report ?? (await gaps());
+    const replay = replayGenerator(opts.replies);
     const fix = await runGapsFix({
       config,
       repo,
@@ -94,7 +107,7 @@ export async function runDemo(): Promise<DemoRun> {
       maxFixes: 10,
       generators: { generator: replay, repairer: replay } as unknown as GapsFixArgs["generators"],
     });
-    const after = await gaps();
+    const after = fix.written.length > 0 ? await gaps() : report;
     return {
       report,
       fix,

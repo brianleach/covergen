@@ -62,6 +62,10 @@ interface Script {
   covers?: string[];
   /** The suite's coverage run result, lcov aside. */
   suite?: Partial<RunResult>;
+  /** Lines one existing case covers when run alone with coverage. Default: every line. */
+  caseCovers?: (call: Call) => string[];
+  /** The result of one existing case run alone with coverage, lcov aside. */
+  caseRun?: (call: Call) => Partial<RunResult>;
 }
 
 function stub(repo: RepoConfig, script: Script = {}): { runner: Runner; calls: Call[] } {
@@ -76,9 +80,11 @@ function stub(repo: RepoConfig, script: Script = {}): { runner: Runner; calls: C
       if (opts.coverage) {
         const dir = join(repo.cwd, "coverage");
         await mkdir(dir, { recursive: true });
-        const lines = (script.covers ?? ALL_LINES).map((key) => `DA:${key.slice(key.lastIndexOf(":") + 1)},1`);
+        const one = opts.caseFilter !== undefined;
+        const keys = one ? (script.caseCovers?.(call) ?? ALL_LINES) : (script.covers ?? ALL_LINES);
+        const lines = keys.map((key) => `DA:${key.slice(key.lastIndexOf(":") + 1)},1`);
         await writeFile(join(dir, "lcov.info"), [`SF:${SOURCE}`, ...lines, "end_of_record", ""].join("\n"), "utf8");
-        return result({ lcovPath: join(dir, "lcov.info"), ...script.suite });
+        return result({ lcovPath: join(dir, "lcov.info"), ...(one ? script.caseRun?.(call) : script.suite) });
       }
       const nth = calls.filter((c) => !c.coverage).length;
       return result(script.answer ? script.answer(call, nth) : call.planted ? FAILED : {});
@@ -147,15 +153,21 @@ describe("evaluateAddedCase", () => {
     const accepted = await gate(repo, runner);
     expect(accepted).toMatchObject({ status: "accepted", caseName: NAME });
     expect([...(accepted.suiteLines ?? [])]).toEqual(ALL_LINES);
-    // Three runs alone, one with the bug planted, one of the whole suite with coverage.
-    expect(calls.map((c) => [c.files.join(), c.caseFilter, c.coverage, c.planted])).toEqual([
-      [SPEC, NAME, false, false],
-      [SPEC, NAME, false, false],
-      [SPEC, NAME, false, false],
-      [SPEC, NAME, false, true],
-      ["", undefined, true, false],
+    // Three runs alone, one with the bug planted, each existing case alone without
+    // the new case and then with it, one of the whole suite with coverage.
+    const spliced = (c: Call): boolean => c.spec.endsWith(`${GOOD}\n`);
+    expect(calls.map((c) => [c.files.join(), c.caseFilter, c.coverage, c.planted, spliced(c)])).toEqual([
+      [SPEC, NAME, false, false, true],
+      [SPEC, NAME, false, false, true],
+      [SPEC, NAME, false, false, true],
+      [SPEC, NAME, false, true, true],
+      [SPEC, "charges by the hour", true, false, false],
+      [SPEC, "stops at the daily limit", true, false, false],
+      [SPEC, "charges by the hour", true, false, true],
+      [SPEC, "stops at the daily limit", true, false, true],
+      ["", undefined, true, false, true],
     ]);
-    expect(calls.every((c) => c.spec.endsWith(`${GOOD}\n`))).toBe(true);
+    expect(calls.filter((c) => !spliced(c)).every((c) => c.spec === SPEC_TEXT)).toBe(true);
     await untouched(repo);
 
     const baseline: CoverageMap = new Map([[SOURCE, { path: SOURCE, lines: new Map([2, 3, 4, 5, 6, 7].map((n) => [n, 1])) }]]);
@@ -273,6 +285,39 @@ describe("evaluateAddedCase", () => {
     const repo = await checkout();
     const { runner } = stub(repo, { answer: (call) => (call.planted ? { ...FAILED, timedOut: true } : {}) });
     expect((await gate(repo, runner)).status).toBe("not_judged");
+    await untouched(repo);
+  });
+
+  /** What a focused case does in every runner: the other cases of the file stop running, and nothing fails. */
+  const focused = (call: Call): string[] => (/\.only\(/.test(call.spec) ? [`${SOURCE}:2`] : ALL_LINES);
+
+  it.each([
+    ["it.only", GOOD.replace("it(", "it.only(")],
+    ["describe.only around it", `describe.only("at the limit", () => {\n  ${GOOD.replace(/\n/g, "\n  ")}\n});`],
+  ])("refuses a reply that stops the existing cases running: %s", async (_what, code) => {
+    const repo = await checkout();
+    const { runner, calls } = stub(repo, { caseCovers: focused });
+    const refused = await gate(repo, runner, { code });
+    expect(refused.status).toBe("cases_silenced");
+    expect(refused.error).toContain(`the existing case "charges by the hour" no longer runs as it did: run alone it stopped covering ${SOURCE}:3`);
+    // Refused before the whole suite is run.
+    expect(calls.filter((c) => c.files.length === 0)).toEqual([]);
+    await untouched(repo);
+  });
+
+  it("refuses a reply an existing case no longer passes with", async () => {
+    const repo = await checkout();
+    const { runner } = stub(repo, { caseRun: (call) => (call.spec !== SPEC_TEXT && call.caseFilter === "stops at the daily limit" ? FAILED : {}) });
+    const refused = await gate(repo, runner);
+    expect(refused.status).toBe("cases_silenced");
+    expect(refused.error).toContain('the existing case "stops at the daily limit" no longer passes when run alone');
+    await untouched(repo);
+  });
+
+  it("does not hold a case that already failed alone against the reply", async () => {
+    const repo = await checkout();
+    const { runner } = stub(repo, { caseRun: (call) => (call.caseFilter === "stops at the daily limit" ? FAILED : {}) });
+    expect((await gate(repo, runner)).status).toBe("accepted");
     await untouched(repo);
   });
 

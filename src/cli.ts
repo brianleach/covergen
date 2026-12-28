@@ -25,7 +25,7 @@ import { crawlTarget, runExplore, SessionCheckFailed, verdictLine, type ExploreS
 import { showFlowPrompt } from "./explore-prompt.js";
 import { indexSpecs, loadSpecs } from "./explore-specs.js";
 import { gapsMarkdown, runGaps, writeGaps } from "./gaps.js";
-import { GapsFixRefused, gapsFixed, gapsFixLines, runGapsFix, type GapsFixSummary } from "./gaps-fix.js";
+import { GapsFixFailed, GapsFixRefused, gapsFixed, gapsFixLines, runGapsFix, type GapsFixSummary } from "./gaps-fix.js";
 import { matchesSources } from "./git.js";
 import { readJournal } from "./journal.js";
 import { PrNotOpened, type openDraftPrs } from "./pr.js";
@@ -291,6 +291,11 @@ async function auditSteps(args: AuditCommandArgs, watch: AbortWatch): Promise<nu
         abort: watch,
       });
     } catch (e) {
+      if (e instanceof GapsFixFailed) {
+        // What was added before the run broke is in the checkout, so it is said before the error.
+        out(gapsFixLines(e.summary));
+        throw e.cause;
+      }
       if (!(e instanceof GapsFixRefused)) throw e;
       err(`${e.message}\n`);
       return EXIT_ERROR;
