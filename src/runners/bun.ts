@@ -94,8 +94,12 @@ function neverReported(repo: RepoConfig): (path: string) => boolean {
   return (path) => UNDERSCORE_TEST.test(path) || ignored(path) || isLinked(repo.cwd, path);
 }
 
-/** bun's own words for a run that was given no file name and found no test file in its folder. */
-const NO_TEST_FILES = /^error: 0 test files matching /m;
+/**
+ * bun's own words for a run that was given no file name and found no test file in its
+ * folder. It has two wordings for the one case: the first for a person, the second when
+ * its environment says a coding agent started it (`AGENT` or `CLAUDECODE` set).
+ */
+const NO_TEST_FILES = /^(?:No tests found!$|error: 0 test files matching )/m;
 
 export function createBunRunner(exec: ExecFn = runCommand): Runner {
   return {

@@ -238,12 +238,12 @@ describe("bun run", () => {
   });
 
   describe("in a folder with no test file", () => {
-    /** What bun 1.4.5 prints there, with exit 1 and no lcov. */
-    const none = (cwd: string) => ({
-      exitCode: 1,
-      writeLcov: false,
-      stderr: `bun test v1.4.5 (a7733435c)\nerror: 0 test files matching **{.test,.spec,_test_,_spec_}.{js,ts,jsx,tsx} in --cwd="${cwd}"\n`,
-    });
+    /** What bun 1.4.5 and 1.5.0 print there to a person, with exit 1 and no lcov. */
+    const TO_A_PERSON =
+      'No tests found!\n\nTests need ".test", "_test_", ".spec" or "_spec_" in the filename (ex: "MyApp.test.ts")\n\nLearn more about bun test: https://bun.com/docs/cli/test\n';
+    /** And what they print instead when AGENT or CLAUDECODE is set. */
+    const toAnAgent = (cwd: string): string => `error: 0 test files matching **{.test,.spec,_test_,_spec_}.{js,ts,jsx,tsx} in --cwd="${cwd}"\n\n`;
+    const none = (cwd: string, stderr = toAnAgent(cwd)) => ({ exitCode: 1, writeLcov: false, stderr });
     const whole: RunOptions = { files: [], coverage: true, timeoutMs: 1000, wholeProject: true };
     const sources = (): void => {
       for (const rel of ["src/a.ts", "src/b.ts"]) {
@@ -259,9 +259,12 @@ describe("bun run", () => {
       expect(res.stderr).toContain("expected lcov at");
     };
 
-    it("lists every source at 0%, passes, and says which folder has no test", async () => {
+    it.each([
+      ["a person", () => TO_A_PERSON],
+      ["a coding agent", () => toAnAgent(root)],
+    ])("lists every source at 0%, passes, and says which folder has no test, in bun's words to %s", async (_reader, words) => {
       sources();
-      const res = await createBunRunner(fakeExec(none(root)).exec).run(makeRepo(), whole);
+      const res = await createBunRunner(fakeExec(none(root, words())).exec).run(makeRepo(), whole);
       expect(res.ok).toBe(true);
       const map = parseLcov(readFileSync(res.lcovPath!, "utf8"), { cwd: root });
       expect([...map].map(([path, file]) => [path, [...file.lines.values()]])).toEqual([["src/a.ts", [0]], ["src/b.ts", [0]]]);
@@ -276,30 +279,41 @@ describe("bun run", () => {
       expect(res.notice).toBeUndefined();
     });
 
-    it("still fails when a preload threw before any test was looked for", async () => {
+    it("still fails when a preload threw and no lcov was written", async () => {
       sources();
       const thrown = { exitCode: 1, writeLcov: false, stderr: 'error: boom\n      at preload.ts:1:7\n' };
       failed(await createBunRunner(fakeExec(thrown).exec).run(makeRepo(), whole));
     });
 
-    it("still fails when a file was named, whatever bun printed", async () => {
+    it("still fails when the words only appear inside other output", async () => {
       sources();
-      failed(await createBunRunner(fakeExec(none(root)).exec).run(makeRepo(), { ...whole, files: ["src/gone.test.ts"] }));
+      const quoted = { exitCode: 1, writeLcov: false, stderr: 'error: expected "No tests found!" to be shown\n  note: error: 0 test files matching\n' };
+      failed(await createBunRunner(fakeExec(quoted).exec).run(makeRepo(), whole));
     });
 
-    it("still fails when the run timed out", async () => {
-      sources();
-      failed(await createBunRunner(fakeExec({ ...none(root), timedOut: true }).exec).run(makeRepo(), whole));
-    });
+    describe.each([
+      ["a person", () => TO_A_PERSON],
+      ["a coding agent", () => toAnAgent(root)],
+    ])("in bun's words to %s", (_reader, words) => {
+      it("still fails when a file was named, whatever bun printed", async () => {
+        sources();
+        failed(await createBunRunner(fakeExec(none(root, words())).exec).run(makeRepo(), { ...whole, files: ["src/gone.test.ts"] }));
+      });
 
-    it("still fails behind a command prefix, where the lcov may be one the container kept", async () => {
-      sources();
-      failed(await createBunRunner(fakeExec(none(root)).exec).run(makeRepo({ commandPrefix: ["docker", "exec", "fe"] }), whole));
-    });
+      it("still fails when the run timed out", async () => {
+        sources();
+        failed(await createBunRunner(fakeExec({ ...none(root, words()), timedOut: true }).exec).run(makeRepo(), whole));
+      });
 
-    it("still fails on a run that is not the whole project", async () => {
-      sources();
-      failed(await createBunRunner(fakeExec(none(root)).exec).run(makeRepo(), { ...whole, wholeProject: false }));
+      it("still fails behind a command prefix, where the lcov may be one the container kept", async () => {
+        sources();
+        failed(await createBunRunner(fakeExec(none(root, words())).exec).run(makeRepo({ commandPrefix: ["docker", "exec", "fe"] }), whole));
+      });
+
+      it("still fails on a run that is not the whole project", async () => {
+        sources();
+        failed(await createBunRunner(fakeExec(none(root, words())).exec).run(makeRepo(), { ...whole, wholeProject: false }));
+      });
     });
   });
 
