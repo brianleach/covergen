@@ -72,7 +72,9 @@ function suite(repo: RepoConfig, catches: (name: string, source: string) => bool
         await writeFile(join(dir, "lcov.info"), [`SF:${SOURCE}`, ...[2, 3, 4, 5, 6, 7].map((n) => `DA:${n},1`), "end_of_record", ""].join("\n"), "utf8");
         return result({ lcovPath: join(dir, "lcov.info") });
       }
-      return result(source !== CLEAN && catches(opts.caseFilter ?? "", source) ? FAILED : {});
+      // The suite missed these bugs, so the fixture's own cases pass with one planted.
+      const name = opts.caseFilter ?? "";
+      return result(source !== CLEAN && name.startsWith("added") && catches(name, source) ? FAILED : {});
     },
     specPathFor: (_repo, rel) => rel,
     ...over,
@@ -223,12 +225,15 @@ describe("runGapsFix", () => {
 
   it("does not count an added test that fails to build with the bug planted as catching it", async () => {
     const repo = await checkout();
-    const { runner } = suite(repo);
+    const { runner } = suite(repo, (name, source) => name !== "added 1" || source.includes("> 21"));
+    let probed = false;
     const broken: Runner = {
       ...runner,
       run: async (r, opts) => {
         const source = await readFile(join(repo.cwd, SOURCE), "utf8");
-        if (opts.caseFilter === "added 1" && !opts.coverage && source !== CLEAN && !source.includes("> 21")) {
+        // Once: the run that asks whether the first added test catches the second bug.
+        if (opts.caseFilter === "added 1" && !opts.coverage && source !== CLEAN && !source.includes("> 21") && !probed) {
+          probed = true;
           return result({ ok: false, exitCode: 1, stderr: "Error: Cannot find module './fees.js'" });
         }
         return runner.run(r, opts);

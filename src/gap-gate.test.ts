@@ -33,6 +33,9 @@ const GOOD = `it("${NAME}", () => {\n  expect(parkingFee(7)).toBe(20);\n});`;
 /** Every line of both sources, which the fixture's suite covers. */
 const ALL_LINES = [2, 3, 4, 5, 6, 7].map((n) => `${SOURCE}:${n}`);
 
+/** The cases the fixture's spec has. */
+const EXISTING = ["charges by the hour", "stops at the daily limit"];
+
 const dirs: string[] = [];
 afterAll(async () => {
   for (const dir of dirs) await rm(dir, { recursive: true, force: true });
@@ -56,7 +59,7 @@ interface Call extends RunOptions {
 }
 
 interface Script {
-  /** Answers a run without coverage. Default: fail exactly when a bug is planted. */
+  /** Answers a run without coverage. Default: fail when a bug is planted and the run is not of an existing case alone. */
   answer?: (call: Call, nth: number) => Partial<RunResult>;
   /** Lines the suite's coverage run reports. Default: every line. */
   covers?: string[];
@@ -87,7 +90,7 @@ function stub(repo: RepoConfig, script: Script = {}): { runner: Runner; calls: C
         return result({ lcovPath: join(dir, "lcov.info"), ...(one ? script.caseRun?.(call) : script.suite) });
       }
       const nth = calls.filter((c) => !c.coverage).length;
-      return result(script.answer ? script.answer(call, nth) : call.planted ? FAILED : {});
+      return result(script.answer ? script.answer(call, nth) : call.planted && !EXISTING.includes(opts.caseFilter ?? "") ? FAILED : {});
     },
     specPathFor: (_repo, rel) => rel,
   };
@@ -144,6 +147,24 @@ describe("addedCase", () => {
     expect(addedCase(before, [{ name: "a", line: 1 }, { name: "z", line: 5 }, { name: "c", line: 9 }])).toEqual({ error: 'an existing case no longer has its name: "b"' });
     expect(addedCase(before, [...before, { name: "b", line: 9 }])).toEqual({ error: 'the added case is named "b", which another case in the file already is' });
   });
+  it("refuses a name a filter cannot tell apart from an existing one", () => {
+    const had = [
+      { name: "charges by the hour", line: 1 },
+      { name: "stops (at) the limit", line: 5 },
+    ];
+    const clash = (name: string): unknown => addedCase(had, [...had, { name, line: 9 }]);
+    const error = (name: string, old: string): unknown => ({ error: `the added case is named "${name}", which a name filter cannot tell apart from the existing case "${old}": one name contains or matches the other` });
+    // The new name contains an old one, so the old name's filter runs both.
+    expect(clash("charges by the hour, also at 21")).toEqual(error("charges by the hour, also at 21", "charges by the hour"));
+    // An old name contains the new one, so the new name's filter runs both.
+    expect(clash("by the hour")).toEqual(error("by the hour", "charges by the hour"));
+    // Read as a pattern, the old name matches the new one, and the other way round.
+    expect(clash("stops at the limit")).toEqual(error("stops at the limit", "stops (at) the limit"));
+    expect(clash("charges .* hour")).toEqual(error("charges .* hour", "charges by the hour"));
+    expect(clash("stops a fee of 21")).toEqual({ name: "stops a fee of 21" });
+    // A name that is not a valid pattern is compared as text only.
+    expect(clash("fee of 21 (capped")).toEqual({ name: "fee of 21 (capped" });
+  });
 });
 
 describe("evaluateAddedCase", () => {
@@ -153,14 +174,16 @@ describe("evaluateAddedCase", () => {
     const accepted = await gate(repo, runner);
     expect(accepted).toMatchObject({ status: "accepted", caseName: NAME });
     expect([...(accepted.suiteLines ?? [])]).toEqual(ALL_LINES);
-    // Three runs alone, one with the bug planted, each existing case alone without
-    // the new case and then with it, one of the whole suite with coverage.
+    // Three runs alone, one with the bug planted, each existing case alone with the
+    // bug planted, then without the new case and with it, one of the whole suite.
     const spliced = (c: Call): boolean => c.spec.endsWith(`${GOOD}\n`);
     expect(calls.map((c) => [c.files.join(), c.caseFilter, c.coverage, c.planted, spliced(c)])).toEqual([
       [SPEC, NAME, false, false, true],
       [SPEC, NAME, false, false, true],
       [SPEC, NAME, false, false, true],
       [SPEC, NAME, false, true, true],
+      [SPEC, "charges by the hour", false, true, true],
+      [SPEC, "stops at the daily limit", false, true, true],
       [SPEC, "charges by the hour", true, false, false],
       [SPEC, "stops at the daily limit", true, false, false],
       [SPEC, "charges by the hour", true, false, true],
@@ -302,6 +325,28 @@ describe("evaluateAddedCase", () => {
     expect(refused.error).toContain(`the existing case "charges by the hour" no longer runs as it did: run alone it stopped covering ${SOURCE}:3`);
     // Refused before the whole suite is run.
     expect(calls.filter((c) => c.files.length === 0)).toEqual([]);
+    await untouched(repo);
+  });
+
+  it("refuses a reply whose case an existing name's filter also runs, which the lister cannot see", async () => {
+    const repo = await checkout();
+    // A block around the new case carries an old name: the old name's filter now
+    // runs the new case, so with the bug planted that run fails.
+    const { runner, calls } = stub(repo, { answer: (call) => (call.planted ? FAILED : {}), caseCovers: () => ALL_LINES });
+    const refused = await gate(repo, runner);
+    expect(refused.status).toBe("not_one_case");
+    expect(refused.error).toContain('the name filter for the existing case "charges by the hour" also runs the new case');
+    expect(calls.filter((c) => c.coverage)).toEqual([]);
+    await untouched(repo);
+  });
+
+  it("leaves a reply unjudged when an existing case times out, with the bug planted or alone", async () => {
+    const repo = await checkout();
+    const slow = { ...FAILED, timedOut: true };
+    const planted = stub(repo, { answer: (call) => (call.planted && call.caseFilter !== NAME ? slow : call.planted ? FAILED : {}) });
+    expect(await gate(repo, planted.runner)).toMatchObject({ status: "not_judged", error: expect.stringContaining('the existing case "charges by the hour" timed out with the bug planted') });
+    const alone = stub(repo, { caseRun: (call) => (call.spec !== SPEC_TEXT ? slow : {}) });
+    expect(await gate(repo, alone.runner)).toMatchObject({ status: "not_judged", error: expect.stringContaining('the existing case "charges by the hour" timed out when run alone') });
     await untouched(repo);
   });
 

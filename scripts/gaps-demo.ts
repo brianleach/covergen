@@ -75,6 +75,16 @@ export const FOCUSED_REPLIES = {
   "describe.only": join(FIXTURE, "replies-focused-group"),
 } as const;
 
+/**
+ * Canned replies whose focused case an existing case's name filter also runs,
+ * and which covers everything the existing cases cover: by its own name, and by
+ * the name of a block around it, which the case lister does not see.
+ */
+export const OVERLAP_REPLIES = {
+  name: join(FIXTURE, "replies-overlap"),
+  block: join(FIXTURE, "replies-overlap-group"),
+} as const;
+
 export interface DemoOptions {
   /** A directory of canned replies to use instead of the fixture's good one. */
   replies?: string;

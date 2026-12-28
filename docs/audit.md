@@ -156,10 +156,16 @@ all of this holds, checked in this order:
 - the runner's own check on the file and the repo's `validate` commands pass;
 - the new case passes `gate.k` times alone;
 - it fails with the bug planted, and not because nothing compiled;
-- every case the file already had still runs and passes: each is run alone
-  before and after the new case goes in, and one that stops covering what it
-  covered means the reply focused the file on itself (`it.only`,
-  `describe.only` and the like), which is refused;
+- no name filter can mix the new case up with an old one. Its name may not
+  contain an existing case's name, be contained in one, or match one as a
+  pattern. And with the bug planted, a run under each existing name still
+  passes: the suite passed with that bug, so a failure there means that name's
+  filter also runs the new case, for instance through the name of a block
+  around it;
+- each case the file already had, run alone by name, still covers every source
+  line it covered without the new case, and still passes if it passed. A reply
+  that focuses the file on itself (`it.only`, `describe.only` and the like)
+  fails this, because the other cases stop covering anything;
 - the whole suite passes with it in place and covers every source line it covered
   before.
 
@@ -182,8 +188,17 @@ Things to know:
   one whose source has no spec file yet, or keeps its tests inside the source file.
 - Some bugs change nothing a test could see. Those end as refused, which is not an
   error.
-- The check on existing cases costs two runs per case in the spec file for each
-  reply that gets that far.
+- What the check on existing cases proves is coverage, not execution: a runner
+  does not say which cases it ran. So it says nothing about an existing case
+  that covers no source line when run alone, and a focused reply would still
+  silence such a case unnoticed. It also rests on the runner's name filter, so
+  it is only as exact as that filter: the name rules above are there because a
+  filter matches part of a name, and in some runners reads it as a pattern.
+- An existing case that fails only now and then can fail one of those runs, and
+  the reply is then refused as `cases_silenced` or `not_one_case` although it did
+  nothing wrong. One that times out leaves the reply `not_judged`.
+- The check costs three runs per case in the spec file for each reply that gets
+  that far.
 - If the run breaks partway, the lines for the bugs already decided are printed
   before the error, since the tests already added are in the checkout.
 - On a signal the spec and the source in hand are put back and the tests already

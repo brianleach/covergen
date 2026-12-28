@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { ADDED, FIXTURE, FOCUSED_REPLIES, MISSED, missingOutcomes, runDemo, SOURCES, SPEC } from "../scripts/gaps-demo.js";
+import { ADDED, FIXTURE, FOCUSED_REPLIES, MISSED, OVERLAP_REPLIES, missingOutcomes, runDemo, SOURCES, SPEC } from "../scripts/gaps-demo.js";
 
 describe("the gaps demo", () => {
   it("finds the one planted bug a suite with every line covered misses, and adds the test that catches it", async () => {
@@ -40,5 +40,19 @@ describe("the gaps demo", () => {
       expect(focused.fix.written, what).toEqual([]);
       expect(focused.spec, what).toBe(readFileSync(join(FIXTURE, SPEC), "utf8"));
     }
-  }, 900_000);
+
+    // The same, with the focused case named so that each existing name's filter
+    // runs it, and covering every line they cover: nothing fails and no coverage
+    // moves. Refused on the names where the lister can see them, and on the
+    // planted run where it cannot.
+    const overlap = async (replies: string): Promise<string> => {
+      const tried = await runDemo({ replies, report: run.report });
+      expect(tried.fix.outcomes.map((o) => [o.status, o.verdict])).toEqual([["refused", "not_one_case"]]);
+      expect(tried.fix.written).toEqual([]);
+      expect(tried.spec).toBe(readFileSync(join(FIXTURE, SPEC), "utf8"));
+      return tried.fix.outcomes[0]?.reason ?? "";
+    };
+    expect(await overlap(OVERLAP_REPLIES.name)).toContain('which a name filter cannot tell apart from the existing case "charges by the hour"');
+    expect(await overlap(OVERLAP_REPLIES.block)).toContain('the name filter for the existing case "charges by the hour" also runs the new case');
+  }, 1_200_000);
 });

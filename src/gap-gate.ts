@@ -15,10 +15,13 @@
  *  - the runner's check on the written file and the repo's validate commands pass
  *  - the new case passes k times alone
  *  - the new case fails with the bug planted, and not because nothing compiled
- *  - every case the file already had still runs and passes with the new case
- *    in place, read from what each covers when run alone before and after, so
- *    a reply that focuses the file on itself (an `only` of any spelling, in
- *    any runner) is refused without a list of spellings
+ *  - no name filter mixes the new case up with an old one: its name neither
+ *    contains nor is contained in an existing name, as text or as a pattern,
+ *    and with the bug planted each existing name still selects a passing run
+ *  - every case the file already had still covers, run alone by name, what it
+ *    covered without the new case, and still passes. This is what refuses a
+ *    reply that focuses the file on itself, without a list of spellings. It
+ *    proves nothing about a case that covers no source line when run alone
  *  - the whole suite passes with the case in place, and covers every source
  *    line it covered before
  *
@@ -91,10 +94,21 @@ function nameCounts(cases: readonly TestCase[]): Map<string, number> {
   return out;
 }
 
+/** True when a runner asked for `filter` would also run a case named `name`: filters match part of a name, and some read the filter as a pattern. */
+function selects(filter: string, name: string): boolean {
+  if (name.includes(filter)) return true;
+  try {
+    return new RegExp(filter).test(name);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * The one case the file gained, or why it is not one: a count that did not go
- * up by exactly one, an existing case that lost its name, or a new name another
- * case already has, which the name filter could not tell apart.
+ * up by exactly one, an existing case that lost its name, or a new name the
+ * name filter could not tell apart from an existing one, because one of the
+ * two is the other, contains it, or matches it as a pattern.
  */
 export function addedCase(before: readonly TestCase[], after: readonly TestCase[]): { name: string } | { error: string } {
   if (after.length !== before.length + 1) {
@@ -108,6 +122,10 @@ export function addedCase(before: readonly TestCase[], after: readonly TestCase[
   const gained = [...has].filter(([name, count]) => count > (had.get(name) ?? 0)).map(([name]) => name);
   const name = gained[0] as string;
   if ((has.get(name) ?? 0) > 1) return { error: `the added case is named "${name}", which another case in the file already is` };
+  const clash = before.find((c) => selects(c.name, name) || selects(name, c.name));
+  if (clash) {
+    return { error: `the added case is named "${name}", which a name filter cannot tell apart from the existing case "${clash.name}": one name contains or matches the other` };
+  }
   return { name };
 }
 
@@ -128,9 +146,10 @@ export async function evaluateAddedCase(args: GapGateArgs): Promise<GapGateResul
   const before = await runner.listCases(repo, spec);
   const withCase = spliceBlock(file.original.toString("utf8"), code, repo.runner);
   /** What each case the file already had covers and whether it passes, run alone by name. */
-  const measureExisting = async (): Promise<Map<string, { ok: boolean; lines: Set<string>; tail?: string }>> => {
-    const out = new Map<string, { ok: boolean; lines: Set<string>; tail?: string }>();
-    for (const name of new Set(before.map((c) => c.name))) {
+  const existing = [...new Set(before.map((c) => c.name))];
+  const measureExisting = async (): Promise<Map<string, { ok: boolean; timedOut: boolean; lines: Set<string>; tail?: string }>> => {
+    const out = new Map<string, { ok: boolean; timedOut: boolean; lines: Set<string>; tail?: string }>();
+    for (const name of existing) {
       const run = await runner.run(repo, { files: [spec], coverage: true, timeoutMs: opts.timeoutMs, gate: true, caseFilter: name });
       runs.push(run);
       let lines = new Set<string>();
@@ -138,7 +157,7 @@ export async function evaluateAddedCase(args: GapGateArgs): Promise<GapGateResul
         lines = sourceLines(repo, await readLcov(run.lcovPath, { cwd: repo.cwd }));
         await discardCoverageDir(run.lcovPath);
       }
-      out.set(name, { ok: run.ok, lines, tail: tailOf(run) });
+      out.set(name, { ok: run.ok, timedOut: run.timedOut === true, lines, tail: tailOf(run) });
     }
     return out;
   };
@@ -189,7 +208,33 @@ export async function evaluateAddedCase(args: GapGateArgs): Promise<GapGateResul
       return { status: "bug_not_compiled", runs, caseName, error: `with the bug planted (${what}) the run failed to build, which is not a catch:\n${tailOf(broken) ?? "no output"}` };
     }
 
-    // 6. Every case the file already had still runs. A runner reports no list of
+    // 6. Each existing name still selects only what it selected. The lister sees
+    // a case's own name, and a runner filters on more than that (the names of
+    // the blocks around it), so the names alone cannot settle it. The suite
+    // passed with this bug planted, so every existing case passes with it; the
+    // new case fails with it. A failing run under an existing name therefore
+    // means that name's filter runs the new case too, and the next step would
+    // read the new case's coverage as the old one's.
+    const again = plant(abort, snapshot(join(repo.cwd, bug.path)), bug.mutant.source);
+    try {
+      for (const name of existing) {
+        const run = await runner.run(repo, { files: [spec], coverage: false, timeoutMs: args.bugTimeoutMs, gate: true, caseFilter: name });
+        runs.push(run);
+        if (run.timedOut) return { status: "not_judged", runs, caseName, error: `the existing case "${name}" timed out with the bug planted (${what}), so the new case could not be told apart from it` };
+        if (!run.ok) {
+          return {
+            status: "not_one_case",
+            runs,
+            caseName,
+            error: `the name filter for the existing case "${name}" also runs the new case: with the bug planted (${what}) that run fails, and the suite passed with the same bug before. Give the new case, and any block around it, a name that shares nothing with an existing one`,
+          };
+        }
+      }
+    } finally {
+      again.undo();
+    }
+
+    // 7. Every case the file already had still runs. A runner reports no list of
     // the cases it executed, so each is run alone by name without the new case
     // and again with it: one that stops covering what it covered, or stops
     // passing, is no longer being run as it was. The file goes back for the
@@ -200,6 +245,10 @@ export async function evaluateAddedCase(args: GapGateArgs): Promise<GapGateResul
     const now = await measureExisting();
     for (const [name, then] of was) {
       const after = now.get(name);
+      // A timeout says nothing about whether the case still runs.
+      if (then.timedOut || after?.timedOut) {
+        return { status: "not_judged", runs, caseName, error: `the existing case "${name}" timed out when run alone, so it could not be shown to still run with the new case in place` };
+      }
       const gone = sortedKeys([...then.lines].filter((key) => !after?.lines.has(key)));
       if (gone.length > 0) {
         const shown = gone.slice(0, 5).join(", ");
@@ -215,7 +264,7 @@ export async function evaluateAddedCase(args: GapGateArgs): Promise<GapGateResul
       }
     }
 
-    // 7. The whole suite with the case in place: still green, and no source line given up.
+    // 8. The whole suite with the case in place: still green, and no source line given up.
     const suite = await runner.run(repo, { files: [], coverage: true, timeoutMs: args.suiteTimeoutMs });
     runs.push(suite);
     if (!suite.ok) {
