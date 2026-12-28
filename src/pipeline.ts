@@ -330,6 +330,8 @@ interface BaselineArgs {
   fast: boolean;
   baselineFiles: string[];
   refresh?: boolean;
+  /** Leave the runner's notice unsaid: the run that follows a target ordering says it. */
+  quiet?: boolean;
 }
 
 /**
@@ -386,8 +388,10 @@ async function loadBaseline(args: BaselineArgs): Promise<CoverageMap> {
         : "baseline suite has failing tests; coverage is used as measured",
     );
   }
+  if (baselineResult.notice && !args.quiet) warnAlways(log, { repo: repo.name }, baselineResult.notice);
   const baseline = await readLcov(baselineResult.lcovPath, { cwd: repo.cwd });
-  if (cachePath) {
+  // A cached baseline is loaded without a word, so one that carries a notice is measured each time.
+  if (cachePath && !baselineResult.notice) {
     // A cache write failure must never fail the run.
     try {
       await mkdir(cacheDir, { recursive: true });
@@ -460,7 +464,7 @@ async function orderingBaseline(args: OrderArgs): Promise<CoverageMap> {
   return watched(args.abort, async (watch) => {
     const runner = stoppable(getRunner(repo.runner), watch);
     await preflightRepo({ config, repo, runner, log });
-    return loadBaseline({ config, repo, runner, log, fast: false, baselineFiles: [], refresh: args.refreshBaseline });
+    return loadBaseline({ config, repo, runner, log, fast: false, baselineFiles: [], refresh: args.refreshBaseline, quiet: true });
   });
 }
 

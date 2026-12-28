@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { mkdtemp, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import pino from "pino";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { plant, snapshot, watchForAbort, type AbortWatch } from "./abort.js";
 import { specFileHash } from "./journal.js";
@@ -728,6 +729,33 @@ describe("runPipeline", () => {
     // Second run: no whole-suite baseline call (files: []) was made.
     const suiteRuns = h.runnerRun.mock.calls.slice(runsBefore).filter((c) => (c[1] as { files: string[] }).files.length === 0);
     expect(suiteRuns).toHaveLength(0);
+  });
+
+  it("says a baseline's notice in the run, not while ordering targets, and measures again instead of caching it", async () => {
+    const repo = await fixtureRepo();
+    const lcovPath = join(repo.root, "fake-lcov.info");
+    await writeFile(lcovPath, "SF:app/services/foo.rb\nDA:1,0\nend_of_record\n", "utf8");
+    const notice = "no test file in this folder";
+    h.runnerRun.mockResolvedValue({ ok: true, exitCode: 1, stdout: "", stderr: "", durationMs: 7, lcovPath, notice });
+    const said: string[] = [];
+    const log = pino({ level: "warn" }, { write: (line: string) => void said.push(String((JSON.parse(line) as { msg?: unknown }).msg)) });
+    const cfg = config(repo);
+    const once = () => runPipeline({ config: cfg, repo, targets: [TARGET], dryRun: false, fast: false, log });
+
+    await orderTargetsByGap({ config: cfg, repo, targets: [TARGET, TARGET2], log });
+    expect(said).toEqual([]);
+    await once();
+    expect(said).toEqual([notice]);
+    expect(hasBaselineCache(cfg, repo)).toBe(false);
+    await once();
+    expect(said).toEqual([notice, notice]);
+
+    // A package with a test says nothing, and its baseline is cached as before.
+    said.length = 0;
+    h.runnerRun.mockResolvedValue({ ok: true, exitCode: 0, stdout: "", stderr: "", durationMs: 7, lcovPath });
+    await once();
+    expect(said).toEqual([]);
+    expect(hasBaselineCache(cfg, repo)).toBe(true);
   });
 
   it("gives two entries sharing a root but not a cwd distinct cache files", async () => {

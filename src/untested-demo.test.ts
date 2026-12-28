@@ -5,7 +5,22 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { missingOutcomes, runDemo, skipReason, SUITES, TESTED, UNTESTED, type DemoRun } from "../scripts/untested-demo.js";
+import {
+  HAS_TESTS,
+  missingOutcomes,
+  NO_TESTS,
+  runDemo,
+  runWorkspaceDemo,
+  skipReason,
+  SUITES,
+  TESTED,
+  UNTESTED,
+  WORKSPACE_UNTESTED,
+  workspaceMissingOutcomes,
+  workspaceOutput,
+  type DemoRun,
+  type WorkspaceRun,
+} from "../scripts/untested-demo.js";
 
 describe("the untested file demo", () => {
   for (const suite of SUITES) {
@@ -30,5 +45,31 @@ describe("the untested file demo", () => {
       `${path}: a spec accepted`,
       expect.stringMatching(`^${path}: \\d+ of \\d+ lines at the end`),
     ]));
+  });
+
+  const noBun = skipReason("untested-bun");
+  it.skipIf(noBun !== undefined)(`gives the workspace package with no test file its first tests and still runs the other package${noBun ? ` (skipped: ${noBun})` : ""}`, async () => {
+    const run = await runWorkspaceDemo();
+    expect(workspaceMissingOutcomes(run)).toEqual([]);
+    expect(run.report.repos.map((r) => [r.repo, r.status, r.accepted, r.reason])).toEqual([
+      [NO_TESTS, "ran", 2, undefined],
+      [HAS_TESTS, "ran", 0, undefined],
+    ]);
+    // Said once, about the one folder, with the temp path kept out of what is printed.
+    expect(run.said).toEqual([expect.stringContaining(`no test file in ${run.folder},`)]);
+    expect(workspaceOutput(run)).toContain("WARN bun found no test file in <copy>/packages/pricing,");
+  }, 300_000);
+
+  it("names every outcome a run of the workspace did not produce", () => {
+    const nothing = { files: {}, table: "" };
+    const run = { folder: "/copy/packages/pricing", before: nothing, said: [], report: { repos: [] }, after: { ...nothing, notice: "still no test file" } } as unknown as WorkspaceRun;
+    expect(workspaceMissingOutcomes(run)).toEqual([
+      `${NO_TESTS}: the baseline says the folder has no test file`,
+      ...Object.entries(WORKSPACE_UNTESTED).flatMap(([path, total]) => [`${path}: 0 of ${total} lines at first`, `${path}: ${total} of ${total} lines at the end`]),
+      `${NO_TESTS}: the sweep says once that the folder has no test file`,
+      `${NO_TESTS}: 2 first tests accepted`,
+      `${HAS_TESTS}: the package after it still ran`,
+      `${NO_TESTS}: no word about a missing test file at the end`,
+    ]);
   });
 });

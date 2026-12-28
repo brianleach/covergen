@@ -1,0 +1,6 @@
+{
+  "name": "covergen-fixture-untested-bun-workspace",
+  "private": true,
+  "version": "0.0.0",
+  "workspaces": ["packages/*"]
+}

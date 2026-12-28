@@ -254,7 +254,8 @@ describe("isEntryPoint", () => {
     const run = vi
       .fn()
       .mockResolvedValueOnce({ exitCode: 3, stderr: "boom", stdout: "ran 0 files" })
-      .mockResolvedValueOnce({ exitCode: 0, stderr: "", stdout: "", lcovPath: "/repo/lcov.info" });
+      .mockResolvedValueOnce({ exitCode: 0, stderr: "", stdout: "", lcovPath: "/repo/lcov.info" })
+      .mockResolvedValueOnce({ exitCode: 1, stderr: "", stdout: "", lcovPath: "/repo/lcov.info", notice: "bun found no test file in /repo" });
     vi.resetModules();
     vi.doMock("./config.js", async (orig) => ({
       ...(await orig<typeof import("./config.js")>()),
@@ -295,6 +296,11 @@ describe("isEntryPoint", () => {
       expect(written).not.toContain("vite.config.ts");
       // Printed to stdout, so --log-level silent cannot hide it.
       expect(written).toContain("WARN bun 1.3.7 is older than 1.4.5");
+      // A run with nothing to say about its folder prints no line about it.
+      expect(written).not.toContain("no test file");
+
+      await buildProgram().parseAsync(argv);
+      expect(out.mock.calls.map((c) => String(c[0])).join("")).toContain("WARN bun found no test file in /repo\n");
     } finally {
       out.mockRestore();
       process.exitCode = undefined;

@@ -1,0 +1,13 @@
+{
+  "name": "@fixture/pricing",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "exports": {
+    "./discount": "./src/discount.ts",
+    "./tax": "./src/tax.ts"
+  },
+  "scripts": {
+    "test": "bun test"
+  }
+}

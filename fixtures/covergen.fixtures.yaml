@@ -92,6 +92,23 @@ repos:
     sources: ["src/**/*.ts"]
     spec_template: "{dir}/{base}.test{ext}"
     sweep: false
+  # A bun workspace with one entry per package, since bun reads bunfig.toml from
+  # the folder it runs in. The pricing package has no test file at all. Driven by
+  # scripts/untested-demo.ts against a temp copy, which turns sweep on.
+  - name: untested-bun-pricing
+    root: ..
+    cwd: fixtures/untested-bun-workspace/packages/pricing
+    runner: bun
+    sources: ["src/**/*.ts"]
+    spec_template: "{dir}/{base}.test{ext}"
+    sweep: false
+  - name: untested-bun-orders
+    root: ..
+    cwd: fixtures/untested-bun-workspace/packages/orders
+    runner: bun
+    sources: ["src/**/*.ts"]
+    spec_template: "{dir}/{base}.test{ext}"
+    sweep: false
   # The audit fixtures. Unlike the others, these ship deliberately bad tests:
   # one case of every shape `covergen audit` has a verdict for.
   - name: audit-vitest

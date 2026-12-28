@@ -22,6 +22,12 @@ Every runner must emit lcov. `preflight` tells you what is missing.
   `COVERGEN_ALLOW_UNPROVEN_COVERAGE=1` is set. Nothing else is needed; lcov is
   requested on the command line. bun has no coverage include flag, so covergen
   trims the lcov to the file under test after each gate run.
+  In a workspace, give each package its own entry with its folder as `cwd`: bun
+  reads `bunfig.toml` from the folder it runs in. A package with no test file
+  yet is measured with every source at 0%, and `baseline`, `run` and `sweep`
+  print one line naming the folder bun found no test file in, since tests kept
+  in another folder are not counted for that entry. Behind a `command_prefix`
+  such a package still fails with "no lcov".
 - **Jest**: `node_modules/jest` must exist under the repo cwd or root. lcov is
   requested on the command line.
 - **Go**: `go version` must report 1.22 or newer, `go vet` must build the

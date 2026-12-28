@@ -277,6 +277,12 @@ export interface RunResult {
   timedOut?: boolean;
   /** Absolute path to an lcov.info file when coverage was requested and produced. */
   lcovPath?: string;
+  /**
+   * One line the person has to be told about this measurement, such as a folder
+   * with no test file in it. A baseline that carries one is printed with it and
+   * is never cached, so the line is said on every run it holds for.
+   */
+  notice?: string;
 }
 
 /** How much preflight is allowed to spend. */
