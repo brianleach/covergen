@@ -479,6 +479,12 @@ that the whole suite passes with. It is an overnight job on a large repo, as sai
 for by name, stops at the same ceiling, and reports how many bugs it left unjudged. Some planted bugs
 change nothing a test could see, so the list is a report and never a failure.
 
+Update 2026-12-28: `audit --gaps --fix` writes a test for each listed bug. Such a test covers no new
+line, so the unit gate would refuse it, and it is not a rewrite of a case that exists, so the rewrite
+gate cannot judge it either. It has a gate of its own (`src/gap-gate.ts`) whose one proof is that the
+added case passes as the code is and fails with the named bug planted, with the whole suite still
+green and no covered line given up. The gates of `run`, `sweep` and `audit --fix` are unchanged.
+
 ## 24. The audit fixes what it finds, behind the same gate
 
 2026-12-11

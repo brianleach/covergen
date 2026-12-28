@@ -18,7 +18,7 @@ pushed, so a push that fails leaves a journal `pr --from` can finish.
 | `--limit <n>` | Audit at most this many spec files, cheapest-value first. `0` (the default) audits every one. With `--gaps`: plant bugs in at most this many source files, highest-value first |
 | `--report <path>` | Write the JSON report to this path. The markdown always goes to `<repo>/.covergen/audit.md`, or `gaps.md` there with `--gaps` |
 | `--deep` | Plant bugs against every case, not only the ones the static pass flagged |
-| `--gaps` | List the planted bugs on covered lines that no test in the suite catches, instead of judging cases (see below). Reports only: refused with `--fix`, `--resume`, `--pr` or `--deep` |
+| `--gaps` | List the planted bugs on covered lines that no test in the suite catches, instead of judging cases (see below). Alone it only reports. With `--fix` it adds a test for each bug it lists. Refused with `--resume`, `--pr` or `--deep` |
 | `--pr` | The go-ahead to open a draft PR. Alone: cut the cases that catch nothing and cover nothing unique, and open a PR proposing it. With `--fix`: open the PR for the rewrites and removals the run made |
 | `--min-savings-ms <n>` | Leave a case alone unless cutting it gives back at least this many ms per run |
 | `--fix` | Rewrite the weak cases and remove the redundant ones in the checkout. Calls the generator backend. Opens no PR unless `--pr` is given too |
@@ -145,10 +145,49 @@ Things to know when reading it:
   with exit code `1`, leaves that file as it is, and names the bug that may still
   be in it. A signal and a hard kill are covered in "Killing a run".
 
-`npm run demo:gaps` shows it on `fixtures/audit-gaps`, with the real vitest and no
-model.
+`--gaps --fix` goes on to write tests for that list. It takes the bugs in report
+order and asks the generator backend once for each: one new test case that passes
+on the code as it is and fails with that bug planted. The case is kept only when
+all of this holds, checked in this order:
 
-What it spends: plain `audit`, `--gaps` and `--pr` call no model. `--fix` calls the
+- it breaks none of the rules every generated test follows;
+- it adds exactly one case, under a name no other case in the file has, and every
+  case that was there keeps its name;
+- the runner's own check on the file and the repo's `validate` commands pass;
+- the new case passes `gate.k` times alone;
+- it fails with the bug planted, and not because nothing compiled;
+- the whole suite passes with it in place and covers every source line it covered
+  before.
+
+A new covered line is never required, which is the difference from `run` and
+`sweep`: they still refuse a test that covers no new line. An accepted case is
+appended to the spec file the config names for that source. A refused one leaves
+that file byte for byte as it was and is reported once, with no repair round.
+Before a call is spent on the next bug, it is planted against the tests the run
+has already added, and when one of them fails the bug is marked caught for free.
+The command prints one line per bug: `added`, `caught by an added test`, `refused`
+with the reason, or `not tried` with the reason.
+
+Things to know:
+
+- It refuses to start when a spec file it would write has uncommitted changes, when
+  the runner cannot run one case by name, or when the suite fails with nothing added.
+- `--max-fixes` caps the bugs asked about (default 10). The ceilings
+  `sweep.max_tokens_per_run` and `sweep.max_minutes` are checked between bugs.
+- A bug whose line changed since the list was made is reported and skipped. So is
+  one whose source has no spec file yet, or keeps its tests inside the source file.
+- Some bugs change nothing a test could see. Those end as refused, which is not an
+  error.
+- On a signal the spec and the source in hand are put back and the tests already
+  added stay. Nothing is committed, journaled or pushed, so there is no `--resume`
+  and no `--pr` for it yet: commit the new tests yourself.
+
+`npm run demo:gaps` shows both on `fixtures/audit-gaps`, with the real vitest and no
+model: one bug listed, one test added from a replayed reply, then no bug listed
+and the same coverage.
+
+What it spends: plain `audit`, `--gaps` and `--pr` call no model. `--gaps --fix` calls
+the generator backend at most once per listed bug. `--fix` calls the
 generator backend once per rewrite plus up to `gate.max_repair_rounds` repairs,
 at most `--max-fixes` rewrites per run, under the run-wide ceilings
 `sweep.max_tokens_per_run` and `sweep.max_minutes`, checked between cases. A

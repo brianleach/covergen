@@ -98,7 +98,8 @@ export interface BuildPromptArgs {
   wholeFile: boolean;
 }
 
-function outputFormat(runner: RunnerName, wholeFile: boolean): string {
+/** The reply shape every generation prompt ends its stable block with. */
+export function outputFormat(runner: RunnerName, wholeFile: boolean): string {
   const container =
     runner === "rspec"
       ? "inside the top-level `RSpec.describe ... do` block of that file"
