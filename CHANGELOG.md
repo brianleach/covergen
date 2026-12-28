@@ -4,6 +4,12 @@ What changed for someone using covergen, newest release first.
 
 ## Unreleased
 
+- With `bun test`, source files no test loads are now listed at 0%, so `sweep`
+  can give them a first test. Percentages can move a little, because only lines
+  that hold code are counted.
+- With `bun test`, a package with no test file yet no longer fails a sweep. It
+  is measured at 0%, and `baseline`, `run` and `sweep` say which folder has no
+  test file.
 - A `covergen.yaml` with a whole number too large or too small to be exact, or
   an infinite price, is now refused with a message that names the key.
 - With vitest, a gate or audit run of one spec file uses one worker instead of

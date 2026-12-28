@@ -303,3 +303,8 @@ or exits `1` naming what was missing. Node can count the opening
 line of `applyRate` in `src/rates.ts` as run or not from one run to the next, so
 that row and the total vary and are not checked. `src/untested-demo.test.ts` runs the same thing under
 `npm test`.
+
+With bun on PATH the demo ends with `fixtures/untested-bun-workspace`: two packages
+with a `covergen.yaml` entry each, swept by the loop `sweep --all` runs. The one with
+no test file is measured at 0% with a line saying so, gets its first two tests, and
+the package after it still runs.

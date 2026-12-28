@@ -152,6 +152,8 @@ async function baselineCoverage(repo: RepoConfig, timeoutMs: number): Promise<Co
     const tail = `${result.stderr}\n${result.stdout}`.trim().split("\n").slice(-30).join("\n");
     throw new Error(`no lcov produced for ${repo.name} (exit ${result.exitCode}). Runner output:\n${tail}`);
   }
+  // To stdout, like the runner's warnings, so --log-level silent cannot hide it.
+  if (result.notice) process.stdout.write(`WARN ${result.notice}\n`);
   return readLcov(result.lcovPath, { cwd: repo.cwd });
 }
 

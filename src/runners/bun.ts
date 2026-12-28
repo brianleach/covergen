@@ -94,6 +94,13 @@ function neverReported(repo: RepoConfig): (path: string) => boolean {
   return (path) => UNDERSCORE_TEST.test(path) || ignored(path) || isLinked(repo.cwd, path);
 }
 
+/**
+ * bun's own words for a run that was given no file name and found no test file in its
+ * folder. It has two wordings for the one case: the first for a person, the second when
+ * its environment says a coding agent started it (`AGENT` or `CLAUDECODE` set).
+ */
+const NO_TEST_FILES = /^(?:No tests found!$|error: 0 test files matching )/m;
+
 export function createBunRunner(exec: ExecFn = runCommand): Runner {
   return {
     name: "bun",
@@ -153,12 +160,16 @@ export function createBunRunner(exec: ExecFn = runCommand): Runner {
 
       let lcovPath: string | undefined;
       let stderr = res.stderr;
+      let noTests = false;
       if (lcovTarget) {
         // A passing suite that loads no source file makes bun write no lcov at all. Behind
         // a command prefix a missing file can also be one the container kept, so it stays missing.
-        if (opts.wholeProject && res.exitCode === 0 && !repo.commandPrefix?.length && !existsSync(lcovTarget)) {
-          writeFileSync(lcovTarget, "");
-        }
+        const measurable = opts.wholeProject === true && !repo.commandPrefix?.length && !existsSync(lcovTarget);
+        // A folder with no test file at all exits 1 and writes none either. That is a package
+        // waiting for its first test, not a broken suite, and bun's message is the only thing
+        // that tells it from a preload that threw or a bunfig.toml bun could not read.
+        noTests = measurable && opts.files.length === 0 && res.exitCode !== 0 && !res.timedOut && NO_TEST_FILES.test(res.stderr);
+        if (measurable && (res.exitCode === 0 || noTests)) writeFileSync(lcovTarget, "");
         const resolved = resolveLcov(lcovTarget);
         lcovPath = resolved.lcovPath;
         if (resolved.note) stderr += resolved.note;
@@ -171,13 +182,17 @@ export function createBunRunner(exec: ExecFn = runCommand): Runner {
       }
 
       return {
-        ok: res.exitCode === 0,
+        // Nothing failed when there was nothing to run: a false here reads as a failing suite.
+        ok: res.exitCode === 0 || noTests,
         exitCode: res.exitCode,
         stdout: res.stdout,
         stderr,
         durationMs: res.durationMs,
         timedOut: res.timedOut,
         lcovPath,
+        ...(noTests
+          ? { notice: `bun found no test file in ${repo.cwd}, so every source file there is listed at 0%. Tests kept in another folder are not counted for this entry.` }
+          : {}),
       };
     },
 

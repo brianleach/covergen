@@ -6,7 +6,7 @@ known right answer. The eight `audit-*` fixtures are the exception: their point 
 the tests rather than the sources, so `covergen audit` has a known right answer
 too. `node-test-min` also has `src/shipping.ts`, a file with no test at all, which
 Node never reports and the baseline has to list at 0%, and `untested-node` and
-`untested-bun` have two such files each. There is no network access and no install step: every
+`untested-bun` have two such files each, and `untested-bun-workspace` has a whole package with no test file. There is no network access and no install step: every
 fixture resolves its runner from this checkout's own `node_modules`, which is
 why `covergen.fixtures.yaml` gives each of them `root: ..` and a `cwd` inside
 `fixtures/`.
@@ -27,6 +27,7 @@ toolchain is not installed is skipped rather than failed.
 | `node-test-min` | node-test | Node 22 or newer; `tsx` from this repo |
 | `untested-node` | node-test | Node 22 or newer, `tsx` from this repo, and `git` on PATH. Two source files with no test: `src/shipping.ts`, and `src/ledger.ts`, whose class makes Node 25 and 26 report the function above it as run. `replies/` holds one spec for each. Driven by `npm run demo:untested` and `src/untested-demo.test.ts` against a committed temp copy, never in place |
 | `untested-bun` | bun | `bun` and `git` on PATH. The same shape on bun, which also reports only the files a test loaded. `src/shipping.ts` has an import line bun counts and covergen does not, and a return type line covergen counts and bun does not. `replies/` holds one spec for each. Driven by `npm run demo:untested`, `src/untested-demo.test.ts` and `src/untested-bun.test.ts` against a temp copy, never in place |
+| `untested-bun-workspace` | bun | `bun` and `git` on PATH. A workspace root and two packages with an entry each in `covergen.fixtures.yaml`: `packages/orders` has a test and imports `packages/pricing` by package name, and `packages/pricing` has no test file at all. `replies/` holds one spec for each pricing file. No install is run: the demo makes the one link an install would. Driven by `npm run demo:untested` and `src/untested-demo.test.ts` against a committed temp copy, and `packages/pricing` alone by `src/untested-bun-workspace.test.ts`, never in place |
 | `audit-vitest` | vitest | `@vitest/coverage-v8` from this repo. Deliberately bad tests: one case of every shape `covergen audit` has a verdict for |
 | `audit-go` | go | `go` on PATH. One `TestXxx` that calls the code and asserts nothing |
 | `audit-bun` | bun | `bun` 1.4.5 or newer on PATH: line coverage is not proven below 1.4.5, so the tests skip there. One `bun:test` spec with a kept case, a weak case with coverage of its own and a redundant one, so `covergen audit` judges bun cases one by one and `audit --fix` can plan a rewrite and a removal. `replies/` holds the canned rewrite `npm run demo:audit-cases` replays for the weak case |
