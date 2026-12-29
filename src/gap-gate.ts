@@ -12,6 +12,11 @@
  *  - it breaks no rule in the registry
  *  - it adds exactly one case, under a name no other case in the file has, and
  *    every case that was there keeps its name, all by the runner's own lister
+ *  - the reply names no focus or skip spelling, read as text, and adds nothing
+ *    outside its one case: no import, hook, call at the top of the file or
+ *    block around the case. Code outside the case runs under every name
+ *    filter, so the coverage check further down would count it for each
+ *    existing case and could not see them silenced
  *  - the runner's check on the written file and the repo's validate commands pass
  *  - the new case passes k times alone
  *  - the new case fails with the bug planted, and not because nothing compiled
@@ -20,8 +25,9 @@
  *    and with the bug planted each existing name still selects a passing run
  *  - every case the file already had still covers, run alone by name, what it
  *    covered without the new case, and still passes. This is what refuses a
- *    reply that focuses the file on itself, without a list of spellings. It
- *    proves nothing about a case that covers no source line when run alone
+ *    reply that focuses the file on itself under a spelling the list above
+ *    does not know. It proves nothing about a case that covers no source line
+ *    when run alone
  *  - the whole suite passes with the case in place, and covers every source
  *    line it covered before
  *
@@ -36,21 +42,26 @@ import { sortedKeys, sourceLines } from "./audit.js";
 import { classifyFailure, mutantCompiled, spliceBlock, tailOf } from "./gate.js";
 import { discardCoverageDir, readLcov } from "./lcov.js";
 import type { ReplantedMutant } from "./replant.js";
-import { ruleViolations, verdictFor, type RuleStatus } from "./rules.js";
+import { isRuby, ruleViolations, verdictFor, type RuleStatus } from "./rules.js";
 import { runCommand } from "./runners/exec.js";
-import type { GateOptions, RepoConfig, RunResult, Runner, TestCase } from "./types.js";
+import { blockSpanAt } from "./segments.js";
+import type { GateOptions, RepoConfig, RunResult, Runner, RunnerName, TestCase } from "./types.js";
 
 /** Where one added case stands. */
 export type GapGateStatus =
   | "accepted"
   | RuleStatus
   | "not_one_case"
+  | "focused_or_skipped"
+  | "outside_case"
   | "build_failed"
   | "test_failed"
   | "flaky"
   | "bug_missed"
   | "bug_not_compiled"
   | "not_judged"
+  /** Set by the run, not by the gate: the bug could not be planted again for this reply. */
+  | "source_moved"
   | "cases_silenced"
   | "suite_broken"
   | "coverage_lost";
@@ -129,6 +140,62 @@ export function addedCase(before: readonly TestCase[], after: readonly TestCase[
   return { name };
 }
 
+/**
+ * Spellings that decide which tests run, each anchored on the thing it is
+ * spelled on so a field named `skip` or `only` in the code under test is not
+ * one. The rules registry refuses most skips already, unless a repo turned
+ * that rule off; nothing there refuses a focus. A list cannot be complete,
+ * which is why the measured check on the existing cases stays behind it.
+ */
+const FOCUS_OR_SKIP: readonly RegExp[] = [
+  // it.only, test.skip, describe.concurrent.only, it.skipIf(...), test.todo, test.fails
+  /\b(?:it|test|describe|suite|context|specify|bench)\s*(?:\.\s*\w+\s*)*\.\s*(?:only|skip|skipIf|runIf|todo|todoIf|fails|failing)\b/,
+  // it["only"]
+  /\b(?:it|test|describe|suite|context|specify|bench)\s*(?:\.\s*\w+\s*)*\[\s*["'`](?:only|skip|skipIf|runIf|todo|todoIf|fails|failing)["'`]\s*\]/,
+  // fit(, xdescribe(, and the Ruby forms without a bracket
+  /\b(?:fit|fdescribe|fcontext|fspecify|ftest|xit|xdescribe|xcontext|xspecify|xtest)\s*[("'`]/,
+  // pytest.skip, pytest.mark.skipif, unittest.skip, pytest.importorskip, mark.xfail
+  /\b(?:pytest|unittest|mark)\s*\.\s*(?:\w+\s*\.\s*)*(?:skip\w*|xfail|importorskip|expectedFailure)\b/,
+  // t.skip( or t.todo( inside a case. Go's t.Skip is left alone: the rules ask for it as a platform guard, and a case that skips itself cannot fail with the bug planted
+  /\bt\s*\.\s*(?:skip|todo)\s*\(/,
+  // #[ignore]
+  /#\[\s*ignore\b/,
+];
+
+/** Ruby only, where a bare word is a call and a symbol is metadata: skip, pending, focus: true, :focus. */
+const RUBY_FOCUS_OR_SKIP: readonly RegExp[] = [/^\s*(?:skip|pending)\b/m, /(?:\bfocus:\s*true\b|\bskip:|\bpending:|[\s,(]:(?:focus|skip|pending)\b)/];
+
+/** The first focus or skip spelling in a reply, as written, or undefined when it has none. */
+export function focusOrSkip(code: string, runner: RunnerName): string | undefined {
+  for (const pattern of isRuby(runner) ? [...FOCUS_OR_SKIP, ...RUBY_FOCUS_OR_SKIP] : FOCUS_OR_SKIP) {
+    const hit = pattern.exec(code);
+    if (hit) return hit[0].trim();
+  }
+  return undefined;
+}
+
+const nonBlank = (text: string): string[] => text.split(/\r?\n/).filter((line) => line.trim().length > 0);
+
+/**
+ * Why the spliced file holds more than the original plus the one added case,
+ * or undefined when that is all it holds. The case is bounded where the lister
+ * found it, and every other line that is not blank has to be a line of the
+ * original, in order.
+ */
+export function outsideCase(spec: string, original: string, withCase: string, line: number): string | undefined {
+  const lines = withCase.split(/\r?\n/);
+  const span = blockSpanAt(spec, lines, line);
+  if (!span) return "the added case could not be bounded as one block, so nothing shows the reply is only that case. Write it as one block that opens on its own line";
+  const rest = nonBlank([...lines.slice(0, span.start - 1), ...lines.slice(span.end)].join("\n"));
+  const was = nonBlank(original);
+  const at = rest.findIndex((text, i) => text !== was[i]);
+  // The original is in there whole, so a difference is a line the reply brought.
+  if (at === -1) return undefined;
+  const extra = rest.length - was.length;
+  const shown = at === -1 ? "" : `, the first being \`${(rest[at] ?? "").trim().slice(0, 80)}\``;
+  return `${extra === 1 ? "1 line of the reply is" : `${extra > 1 ? `${extra} lines` : "lines"} of the reply are`} not part of the case${shown}`;
+}
+
 export async function evaluateAddedCase(args: GapGateArgs): Promise<GapGateResult> {
   const { repo, runner, spec, code, bug, opts, abort } = args;
   const exec = args.exec ?? runCommand;
@@ -164,9 +231,18 @@ export async function evaluateAddedCase(args: GapGateArgs): Promise<GapGateResul
   let spliced = plant(abort, file, withCase);
   try {
     // 2. Shape: one more case, the others as they were.
-    const shape = addedCase(before, await runner.listCases(repo, spec));
+    const after = await runner.listCases(repo, spec);
+    const shape = addedCase(before, after);
     if ("error" in shape) return { status: "not_one_case", runs, error: shape.error };
     const caseName = shape.name;
+
+    // 2b. Nothing that decides which tests run, and nothing but the case. Both
+    // are read from the text, before any run.
+    const spelling = focusOrSkip(code, repo.runner);
+    if (spelling !== undefined) return { status: "focused_or_skipped", runs, caseName, error: `the reply has \`${spelling}\`, and a reply must not focus or skip any test` };
+    const opened = after.find((c) => c.name === caseName)?.line ?? 0;
+    const outside = outsideCase(spec, file.original.toString("utf8"), withCase, opened);
+    if (outside !== undefined) return { status: "outside_case", runs, caseName, error: outside };
 
     // 3. The runner's own check on the written file, then the repo's.
     const specIssue = await runner.checkSpec?.(repo, spec);

@@ -154,6 +154,31 @@ export interface RepairEntry {
   reason?: string;
 }
 
+/**
+ * One planted bug `audit --gaps --fix` decided: a case was added for it, a case
+ * added earlier already catches it, every reply was refused, or it could not be
+ * tried at all. A bug the run never reached has no entry, and a resume takes it.
+ */
+export interface AddedEntry {
+  /** The spec the catching case is in, or the one a case would have gone to. Relative to repo.cwd. */
+  spec: string;
+  /** The catching case's name, for added and caught. */
+  case?: string;
+  /** The bug's id, `path#<mutant id>`, as the gaps report lists it. */
+  bug: string;
+  /** The fingerprint of the bug's unmutated line, from the gaps report. */
+  fingerprint: string;
+  /** Replies the generator gave for this bug: 0 when none was asked for. */
+  attempts: number;
+  status: "added" | "caught" | "refused" | "not_tried";
+  /** The gate's last verdict on a refused case, when the gate was reached. */
+  verdict?: string;
+  /** Runs in a row the added case passed alone, the gate's k. */
+  passes?: number;
+  /** Why it was refused or not tried. */
+  reason?: string;
+}
+
 export interface RunJournal {
   version: number;
   id: string;
@@ -177,7 +202,16 @@ export interface RunJournal {
   /** Specs in a PR that did open, when a later part of the same run's PRs did not. */
   opened?: string[];
   /** Absent means unit, which is every journal written before explore had one. */
-  kind?: "unit" | "explore" | "audit";
+  kind?: "unit" | "explore" | "audit" | "gaps";
+  /** Gaps only: the JSON gaps report the run decides from, beside the journal. */
+  gapsReport?: string;
+  /** Gaps only: every planted bug the run decided, in the order it decided them. */
+  added?: AddedEntry[];
+  /**
+   * Gaps only: "raw" when `specHashes` are over raw bytes, as a gaps run writes
+   * them. Absent on an audit journal, whose spec hashes collapse whitespace.
+   */
+  specHashKind?: "raw";
   /** Audit only: the JSON audit report the run decided from, under the state directory. */
   auditReport?: string;
   /** Audit only: the audit's one-sentence lead, so the PR body needs no report. */
@@ -352,6 +386,27 @@ export async function driftedAuditSources(cwd: string, journal: RunJournal): Pro
 }
 
 /**
+ * Why each file a gaps journal read or wrote can no longer be trusted, empty
+ * when they all can: the specs first, then the sources. Both are hashed over
+ * raw bytes, a spec too, because a case is added at a place in the file and a
+ * bug is planted again by its line.
+ */
+export async function driftedGapsFiles(cwd: string, journal: RunJournal): Promise<string[]> {
+  const out: string[] = [];
+  for (const [spec, hash] of Object.entries(journal.specHashes ?? {})) {
+    const now = await sourceFileHash(cwd, spec);
+    if (now === undefined) out.push(`${spec} is gone from the checkout`);
+    else if (now !== hash) out.push(`${spec} has changed since the run ${(journal.added ?? []).some((e) => e.status === "added" && e.spec === spec) ? "wrote" : "read"} it`);
+  }
+  for (const [source, hash] of Object.entries(journal.sourceHashes ?? {})) {
+    const now = await sourceFileHash(cwd, source);
+    if (now === undefined) out.push(`${source} is gone from the checkout`);
+    else if (now !== hash) out.push(`${source} has changed since the run read it`);
+  }
+  return out;
+}
+
+/**
  * Specs whose latest journal entry carries no specHash, so the only thing that
  * can be checked about them is that the file still exists. Journals written
  * before the field existed have these.
@@ -396,6 +451,10 @@ export function journalTitle(journal: RunJournal): string {
       .filter(Boolean)
       .join(" and ");
     return `covergen audit: ${what || "0 tests changed"} in ${journal.repo}`;
+  }
+  if (journal.kind === "gaps") {
+    const added = (journal.added ?? []).filter((e) => e.status === "added").length;
+    return `covergen audit --gaps: ${plural(added, "test")} added in ${journal.repo}`;
   }
   if (journal.kind === "explore") return `covergen explore: ${n} end to end ${n === 1 ? "spec" : "specs"} accepted in ${journal.repo}`;
   return `covergen: ${n} ${n === 1 ? "test" : "tests"} accepted in ${journal.repo}`;

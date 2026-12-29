@@ -4,6 +4,12 @@ What changed for someone using covergen, newest release first.
 
 ## Unreleased
 
+- `audit --gaps --fix` gives a missed bug a second try, and a stopped run can be
+  finished. A test that passes without catching its bug goes back with the
+  reason. A run that was killed or reached a limit prints the
+  `covergen audit --repo <name> --resume <journal>` line that goes on with the
+  bugs left, without listing them again. A reply that focuses or skips a test,
+  or adds anything besides its one test, is refused.
 - `audit --gaps --fix` adds a test for each planted bug the suite misses. A test
   is kept when it passes on the code as it is and fails with the bug planted. It
   does not have to cover a new line. Nothing is committed or pushed.
