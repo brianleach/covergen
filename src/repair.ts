@@ -338,6 +338,125 @@ export function rewriteRepairMessage(candidate: RewriteRepairCandidate, result: 
   }
 }
 
+/** flaky gets one round. Every other verdict on an added case may take the rounds that are left. */
+export const GAP_SHARED_ROUNDS: readonly (readonly string[])[] = [["flaky"]];
+
+/** Verdicts an added case is never repaired from, the same ones as a rewrite: a rule hit, a source that moved, or a planted run not judged. */
+export const GAP_UNREPAIRED: readonly string[] = REWRITE_UNREPAIRED;
+
+const ONE_NEW_CASE = "Return the one new test case again, corrected, in exactly one fenced code block, and nothing else.";
+
+/** What gapRepairMessage needs of an added case: where it goes and the bug it has to catch. */
+export interface GapRepairCandidate {
+  spec: string;
+  bug: {
+    path: string;
+    line: number;
+    /** What the planted edit changes, e.g. `numeric: 20 to 21`. */
+    description: string;
+    /** The line as it is, and as the bug leaves it. */
+    text: string;
+    edited: string;
+  };
+}
+
+/**
+ * The user turn for one repair round of a case added for a missed bug. Typed
+ * structurally so this module needs nothing from the gap gate.
+ */
+export function gapRepairMessage(candidate: GapRepairCandidate, result: RepairableResult): string {
+  const error = result.error?.trim();
+  const errorBlock = error ? ["", "```", error, "```"].join("\n") : "";
+  const { bug } = candidate;
+
+  switch (result.status) {
+    case "bug_missed":
+      return [
+        `That test passed on both versions of the code, so it does not catch the bug. The bug is on line ${bug.line} of ${bug.path}, ${bug.description}:`,
+        "",
+        "```",
+        bug.text.trim(),
+        "```",
+        "",
+        "becomes",
+        "",
+        "```",
+        bug.edited.trim(),
+        "```",
+        "",
+        "Pick an input for which those two lines give different results, and assert on the exact result the line as it is gives.",
+        ONE_NEW_CASE,
+      ].join("\n");
+    case "bug_not_compiled":
+      return [
+        `With the bug planted on line ${bug.line} of ${bug.path} the test run did not build, and a run that does not build catches nothing. The runner said:${errorBlock}`,
+        "",
+        "The test has to build and run on both versions, and fail on an assertion with the bug planted.",
+        ONE_NEW_CASE,
+      ].join("\n");
+    case "build_failed":
+      return [`That test did not build. The runner said:${errorBlock}`, "", `Fix the cause, not the symptom. Use only what ${candidate.spec} already imports or declares. ${ONE_NEW_CASE}`].join("\n");
+    case "test_failed":
+      return [
+        `That test built but failed on the code as it is. The runner said:${errorBlock}`,
+        "",
+        "The code as it is is correct; the test's expectation or setup is wrong. Assert the result the code as it is gives.",
+        ONE_NEW_CASE,
+      ].join("\n");
+    case "flaky":
+      return [
+        `That test passed once and then failed on a repeat run, so it is not deterministic. The failing run said:${errorBlock}`,
+        "",
+        "Remove the source of nondeterminism: ordering assumptions, shared mutable state left behind between runs, real time, randomness without a fixed seed.",
+        ONE_NEW_CASE,
+      ].join("\n");
+    case "not_one_case":
+      return [
+        `That reply was not one new case that can be run alone: ${error ?? "the file did not gain exactly one case"}.`,
+        "",
+        "Add exactly one case, change no existing one, and give it a name that shares no wording with an existing case and has no characters that mean something in a pattern.",
+        ONE_NEW_CASE,
+      ].join("\n");
+    case "outside_case":
+      return [
+        `That reply put code outside its one test case: ${error ?? "something besides the case was added"}.`,
+        "",
+        `Nothing may be added to ${candidate.spec} but the case itself: no import, no helper, no setup hook, no call at the top of the file, and no block around the case. Inline what the case needs.`,
+        ONE_NEW_CASE,
+      ].join("\n");
+    case "focused_or_skipped":
+      return [
+        `That reply focuses or skips a test: ${error ?? "a focus or skip spelling was found"}.`,
+        "",
+        "Write a plain test case. Never only, skip, todo, an x or f prefix, or anything else that decides which tests run.",
+        ONE_NEW_CASE,
+      ].join("\n");
+    case "cases_silenced":
+      return [
+        `With that test in place another case in ${candidate.spec} stopped running as it did: ${error ?? "an existing case changed"}.`,
+        "",
+        "Leave every other case exactly as it was: do not focus or skip anything, and do not change state another case depends on.",
+        ONE_NEW_CASE,
+      ].join("\n");
+    case "suite_broken":
+      return [
+        `That test passes alone, but with it in place the whole suite fails. The run said:${errorBlock}`,
+        "",
+        "Undo anything the case changes before it ends, and leave shared state as it found it.",
+        ONE_NEW_CASE,
+      ].join("\n");
+    case "coverage_lost":
+      return [
+        `With that test in place the suite stopped running lines it ran before: ${error ?? "(no detail recorded)"}.`,
+        "",
+        "The case must not change which other tests run or what they reach. Leave every other case and its setup alone.",
+        ONE_NEW_CASE,
+      ].join("\n");
+    default:
+      return ONE_NEW_CASE;
+  }
+}
+
 const SPEC_BLOCK = "Return the full corrected spec file in exactly one fenced code block, and nothing else.";
 
 /** What exploreRepairMessage needs besides the verdict: the rule context the gate ran with, minus the base URL. */

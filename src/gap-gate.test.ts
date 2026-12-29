@@ -13,7 +13,7 @@ import { join, resolve } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { Stopped, watchForAbort, type SignalSource } from "./abort.js";
 import { findRepo, loadConfig } from "./config.js";
-import { addedCase, evaluateAddedCase, type GapGateArgs, type GapGateResult } from "./gap-gate.js";
+import { addedCase, evaluateAddedCase, focusOrSkip, outsideCase, type GapGateArgs, type GapGateResult } from "./gap-gate.js";
 import { evaluate } from "./gate.js";
 import { mutantsById, type ReplantedMutant } from "./replant.js";
 import { casesIn, jsCases } from "./runners/cases.js";
@@ -311,16 +311,56 @@ describe("evaluateAddedCase", () => {
     await untouched(repo);
   });
 
-  /** What a focused case does in every runner: the other cases of the file stop running, and nothing fails. */
-  const focused = (call: Call): string[] => (/\.only\(/.test(call.spec) ? [`${SOURCE}:2`] : ALL_LINES);
-
   it.each([
     ["it.only", GOOD.replace("it(", "it.only(")],
     ["describe.only around it", `describe.only("at the limit", () => {\n  ${GOOD.replace(/\n/g, "\n  ")}\n});`],
-  ])("refuses a reply that stops the existing cases running: %s", async (_what, code) => {
+    ["it.skip, in a repo that turned the skip rule off", GOOD.replace("it(", "it.skip(")],
+    ["a skip inside the case, in such a repo", GOOD.replace("  expect", "  it.skip;\n  expect")],
+  ])("refuses a reply that focuses or skips, on its spelling and before any run: %s", async (_what, code) => {
+    const repo = { ...(await checkout()), disableRules: ["no-skipped-tests"] };
+    const { runner, calls } = stub(repo);
+    const refused = await gate(repo, runner, { code });
+    expect(refused.status).toBe("focused_or_skipped");
+    expect(refused.error).toMatch(/^the reply has `(it|describe)\.(only|skip)`, and a reply must not focus or skip any test$/);
+    expect(calls).toEqual([]);
+    await untouched(repo);
+  });
+
+  it.each([
+    ["a call at the top of the file", `parkingFee(2);\n\n${GOOD}`, "1 line of the reply is not part of the case, the first being `parkingFee(2);`"],
+    ["a setup hook", `beforeEach(() => {\n  parkingFee(2);\n});\n\n${GOOD}`, "3 lines of the reply are not part of the case, the first being `beforeEach(() => {`"],
+    ["an import", `import { receiptLine } from "./receipt.js";\n${GOOD}`, "the first being `import { receiptLine } from \"./receipt.js\";`"],
+    ["a block around the case", `describe("at the limit", () => {\n  ${GOOD.replace(/\n/g, "\n  ")}\n});`, "2 lines of the reply are not part of the case, the first being `describe(\"at the limit\", () => {`"],
+    ["a call after the case", `${GOOD}\n\nparkingFee(10);`, "the first being `parkingFee(10);`"],
+  ])("refuses a reply with anything outside its one case, before any run: %s", async (_what, code, why) => {
+    const repo = await checkout();
+    const { runner, calls } = stub(repo);
+    const refused = await gate(repo, runner, { code });
+    expect(refused.status).toBe("outside_case");
+    expect(refused.error).toContain(why);
+    expect(calls).toEqual([]);
+    await untouched(repo);
+  });
+
+  it("accepts a case with blank lines and a comment inside it, which are part of the case", async () => {
+    const repo = await checkout();
+    const { runner } = stub(repo);
+    const code = GOOD.replace("  expect", "  // the limit itself\n\n  expect");
+    expect((await gate(repo, runner, { code })).status).toBe("accepted");
+    await untouched(repo);
+  });
+
+  /**
+   * What a focused case does in every runner: the other cases of the file stop
+   * running, and nothing fails. Here under a spelling the text check does not
+   * know, so the measurement is what refuses it.
+   */
+  const focused = (call: Call): string[] => (call.spec !== SPEC_TEXT ? [`${SOURCE}:2`] : ALL_LINES);
+
+  it("refuses a reply that stops the existing cases running, whatever it is spelled as", async () => {
     const repo = await checkout();
     const { runner, calls } = stub(repo, { caseCovers: focused });
-    const refused = await gate(repo, runner, { code });
+    const refused = await gate(repo, runner);
     expect(refused.status).toBe("cases_silenced");
     expect(refused.error).toContain(`the existing case "charges by the hour" no longer runs as it did: run alone it stopped covering ${SOURCE}:3`);
     // Refused before the whole suite is run.
@@ -406,5 +446,58 @@ describe("evaluateAddedCase", () => {
     await expect(gate(repo, runner, { abort: watch })).rejects.toBeInstanceOf(Stopped);
     expect(during).toEqual([SPEC_TEXT, CLEAN]);
     await untouched(repo);
+  });
+});
+
+describe("focusOrSkip", () => {
+  it.each([
+    ['it.only("x", () => {})', "vitest", "it.only"],
+    ['test.skip("x", () => {})', "jest", "test.skip"],
+    ['describe.concurrent.only("x", () => {})', "vitest", "describe.concurrent.only"],
+    ['it.skipIf(true)("x", () => {})', "vitest", "it.skipIf"],
+    ['test.todo("x")', "bun", "test.todo"],
+    ['it["only"]("x", () => {})', "vitest", 'it["only"]'],
+    ['fit("x", () => {})', "jest", "fit("],
+    ['xdescribe("x", () => {})', "jest", "xdescribe("],
+    ['test("x", (t) => {\n  t.skip();\n})', "node-test", "t.skip("],
+    ["@pytest.mark.skip\ndef test_x():\n    pass", "pytest", "pytest.mark.skip"],
+    ["def test_x():\n    pytest.skip('later')", "pytest", "pytest.skip"],
+    ["@pytest.mark.xfail\ndef test_x():\n    pass", "pytest", "pytest.mark.xfail"],
+    ["#[test]\n#[ignore]\nfn x() {}", "cargo", "#[ignore"],
+    ['it "x" do\n  skip "later"\nend', "rspec", "skip"],
+    ['it "x", focus: true do\nend', "rspec", "focus: true"],
+    ['fit "x" do\nend', "rspec", 'fit "'],
+    ['it "x", :skip do\nend', "rspec", ":skip"],
+  ] as const)("finds %j for %s", (code, runner, hit) => {
+    expect(focusOrSkip(code, runner)).toBe(hit);
+  });
+
+  it.each([
+    ['it("skips nothing and runs only once", () => {\n  expect(parkingFee(7)).toBe(20);\n});', "vitest"],
+    ['it("reads the skip field", () => {\n  expect(page({ skip: 10, only: true }).skip).toBe(10);\n});', "vitest"],
+    ['it("fits", () => {\n  const fit = curve.fit;\n  expect(list.todo.only).toBe(1);\n});', "jest"],
+    ["def test_skip_count():\n    assert pager.skip == 10", "pytest"],
+    ['func TestX(t *testing.T) {\n\tif runtime.GOOS != "linux" {\n\t\tt.Skip("linux only")\n\t}\n}', "go"],
+  ] as const)("finds nothing in %j", (code, runner) => {
+    expect(focusOrSkip(code, runner)).toBeUndefined();
+  });
+});
+
+describe("outsideCase", () => {
+  const withCase = `${SPEC_TEXT.trimEnd()}\n\n${GOOD}\n`;
+  const line = withCase.split("\n").findIndex((l) => l.startsWith(`it("${NAME}"`)) + 1;
+
+  it("finds nothing when the file gained only the case", () => {
+    expect(outsideCase(SPEC, SPEC_TEXT, withCase, line)).toBeUndefined();
+  });
+
+  it("says so when the case cannot be bounded as a block", () => {
+    expect(outsideCase(SPEC, SPEC_TEXT, withCase, 0)).toContain("could not be bounded as one block");
+    expect(outsideCase("spec/parking_spec.rb", "", 'it("x") { expect(1).to eq(1) }\n', 1)).toContain("could not be bounded as one block");
+  });
+
+  it("reports a line of the original that the reply changed", () => {
+    const changed = withCase.replace("toBe(6)", "toBe(7)");
+    expect(outsideCase(SPEC, SPEC_TEXT, changed, line)).toBe("lines of the reply are not part of the case, the first being `expect(parkingFee(2)).toBe(7);`");
   });
 });

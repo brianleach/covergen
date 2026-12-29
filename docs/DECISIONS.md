@@ -489,6 +489,18 @@ anything or moving coverage. That check reads coverage per name filter, so it ca
 covers no source line alone, and it needs the new case's name to be one no filter confuses with an
 old one, which the gate checks first. The gates of `run`, `sweep` and `audit --fix` are unchanged.
 
+Update 2026-12-29: a refused reply for a missed bug now goes back to the generator with the reason, up
+to `gate.max_repair_rounds` times, through the same repair loop as every other candidate. A rule
+violation, a moved source and an unjudged planted run are not repaired, as for rewrites. The run
+journals each decision and keeps a copy of the gaps report beside the journal, so `audit --resume`
+finishes a stopped run without listing the gaps or paying for a decided bug again; it hashes the specs
+as well as the sources over raw bytes, because a case is added at a place in the file. The gap gate
+also closes the hole its coverage check left: code outside the one added case runs under every name
+filter and would be counted as each existing case's coverage, so a reply may add nothing but its
+case, and a focus or skip spelling is refused as text before any run. The measured check stays behind
+that list, which cannot be complete. No rule was added to the shared registry, so `run`, `sweep` and
+`audit --fix` behave as before.
+
 ## 24. The audit fixes what it finds, behind the same gate
 
 2026-12-11

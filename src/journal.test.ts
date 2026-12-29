@@ -9,6 +9,7 @@ import { exploreRuleIds } from "./explore-rules.js";
 import { indexSpecs } from "./explore-specs.js";
 import {
   driftedAuditSources,
+  driftedGapsFiles,
   auditFixBody,
   exploreBody,
   journalBody,
@@ -292,5 +293,64 @@ describe("driftedAuditSources", () => {
   it("finds nothing to check in a journal written before sources were hashed", async () => {
     const dir = await mkdtemp(join(tmpdir(), "covergen-source-drift-old-"));
     expect(await driftedAuditSources(dir, { ...newJournal("r", "j"), kind: "audit" })).toEqual([]);
+  });
+});
+
+describe("a gaps journal", () => {
+  it("names each spec and source that changed or went, over raw bytes, and says whether the run wrote or only read the spec", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "covergen-gaps-drift-"));
+    await mkdir(join(dir, "src"), { recursive: true });
+    const files = ["a.test.ts", "b.test.ts", "gone.test.ts", "a.ts", "gone.ts"];
+    for (const name of files) await writeFile(join(dir, "src", name), "export const one = 1;\n", "utf8");
+    const hash = async (name: string): Promise<string> => (await sourceFileHash(dir, `src/${name}`)) as string;
+    const journal: RunJournal = {
+      ...newJournal("r", "j"),
+      kind: "gaps",
+      added: [{ spec: "src/a.test.ts", case: "added", bug: "src/a.ts#m1-numeric", fingerprint: "f", attempts: 1, status: "added", passes: 3 }],
+      specHashes: { "src/a.test.ts": await hash("a.test.ts"), "src/b.test.ts": await hash("b.test.ts"), "src/gone.test.ts": await hash("gone.test.ts") },
+      specHashKind: "raw",
+      sourceHashes: { "src/a.ts": await hash("a.ts"), "src/gone.ts": await hash("gone.ts") },
+      sourceHashKind: "raw",
+    };
+    expect(await driftedGapsFiles(dir, journal)).toEqual([]);
+
+    // Whitespace alone: the hash a spec gets elsewhere would not see either of these.
+    await writeFile(join(dir, "src", "a.test.ts"), "export const one = 1;\n\n", "utf8");
+    await writeFile(join(dir, "src", "b.test.ts"), "export const one  = 1;\n", "utf8");
+    await writeFile(join(dir, "src", "a.ts"), "\nexport const one = 1;\n", "utf8");
+    await rm(join(dir, "src", "gone.test.ts"));
+    await rm(join(dir, "src", "gone.ts"));
+    expect(await driftedGapsFiles(dir, journal)).toEqual([
+      "src/a.test.ts has changed since the run wrote it",
+      "src/b.test.ts has changed since the run read it",
+      "src/gone.test.ts is gone from the checkout",
+      "src/a.ts has changed since the run read it",
+      "src/gone.ts is gone from the checkout",
+    ]);
+    expect(await driftedGapsFiles(dir, newJournal("r", "j"))).toEqual([]);
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it("is titled by the tests it added, and a journal written before the field existed still loads without one", async () => {
+    const journal: RunJournal = {
+      ...newJournal("r", "j"),
+      kind: "gaps",
+      added: [
+        { spec: "a.test.ts", case: "x", bug: "a.ts#m1-numeric", fingerprint: "f", attempts: 2, status: "added", passes: 3 },
+        { spec: "a.test.ts", bug: "a.ts#m2-numeric", fingerprint: "g", attempts: 4, status: "refused", verdict: "bug_missed", reason: "still passed" },
+      ],
+    };
+    expect(journalTitle(journal)).toBe("covergen audit --gaps: 1 test added in r");
+    expect(journalTitle({ ...newJournal("r", "j"), kind: "gaps" })).toBe("covergen audit --gaps: 0 tests added in r");
+
+    const dir = await mkdtemp(join(tmpdir(), "covergen-gaps-journal-"));
+    const path = join(dir, "old.json");
+    await writeFile(path, JSON.stringify({ version: JOURNAL_VERSION, id: "old", repo: "r", startedAt: "t", updatedAt: "t", status: "finished", accepted: [], tokens: 5, kind: "audit", rewritten: [] }), "utf8");
+    const old = await readJournal(path);
+    expect(old.added).toBeUndefined();
+    expect(old).toMatchObject({ kind: "audit", rewritten: [], tokens: 5 });
+    await writeJournal(path, journal);
+    expect((await readJournal(path)).added).toEqual(journal.added);
+    await rm(dir, { recursive: true, force: true });
   });
 });

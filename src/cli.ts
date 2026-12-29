@@ -24,7 +24,7 @@ import { openBrowserReader } from "./explore-browser.js";
 import { crawlTarget, runExplore, SessionCheckFailed, verdictLine, type ExploreSummary } from "./explore-run.js";
 import { showFlowPrompt } from "./explore-prompt.js";
 import { indexSpecs, loadSpecs } from "./explore-specs.js";
-import { gapsMarkdown, runGaps, writeGaps } from "./gaps.js";
+import { gapsMarkdown, runGaps, writeGaps, type GapsReport } from "./gaps.js";
 import { GapsFixFailed, GapsFixRefused, gapsFixed, gapsFixLines, runGapsFix, type GapsFixSummary } from "./gaps-fix.js";
 import { matchesSources } from "./git.js";
 import { readJournal } from "./journal.js";
@@ -212,7 +212,8 @@ export interface AuditOpts {
  * instead of its cases. --pr opens a removal PR; --fix (or
  * --resume) is the only mode that calls a model, and with --pr it opens the PR
  * from its journal exactly as `covergen pr --from` would. --gaps --fix adds a
- * test for each bug --gaps lists, and opens nothing. One signal watch covers
+ * test for each bug --gaps lists, and opens nothing; --resume on its journal
+ * finishes it without listing the gaps again. One signal watch covers
  * every step, so a signal in one starts none of the next.
  */
 export async function auditCommand(args: AuditCommandArgs): Promise<number> {
@@ -260,8 +261,43 @@ async function auditSteps(args: AuditCommandArgs, watch: AbortWatch): Promise<nu
   const fixing = opts.fix === true || opts.resume !== undefined;
   const maxFixes = parseCeiling(opts.maxFixes, "--max-fixes", DEFAULT_MAX_FIXES);
 
+  /** The fix half of a gaps run, fresh or resumed: its lines, the command that finishes it, and the exit code. */
+  const fixGaps = async (from: { report: GapsReport } | { resume: string }): Promise<number> => {
+    const finishLine = (fixed: GapsFixSummary): string =>
+      fixed.undecided > 0 ? `Finish the run with: covergen audit --repo ${repo.name} --resume ${fixed.journal}\n` : "";
+    let fixed: GapsFixSummary;
+    try {
+      fixed = await (args.gapsFix ?? runGapsFix)({
+        config,
+        repo,
+        log,
+        ...from,
+        apiKey: args.apiKey,
+        limits: createLimits({ maxTokens: config.sweep.max_tokens_per_run, maxMinutes: config.sweep.max_minutes }),
+        maxFixes,
+        abort: watch,
+      });
+    } catch (e) {
+      if (e instanceof GapsFixFailed) {
+        // What was added before the run broke is in the checkout, so it is said before the error.
+        out(gapsFixLines(e.summary));
+        out(finishLine(e.summary));
+        throw e.cause;
+      }
+      if (!(e instanceof GapsFixRefused)) throw e;
+      err(`${e.message}\n`);
+      return EXIT_ERROR;
+    }
+    out(gapsFixLines(fixed));
+    out(finishLine(fixed));
+    if (watch.signal()) return EXIT_ABORTED;
+    return gapsFixed(fixed) > 0 ? EXIT_OK : EXIT_NONE_ACCEPTED;
+  };
+
   if (opts.gaps) {
-    if (opts.resume !== undefined || opts.pr || opts.deep) throw new Error("--gaps cannot be combined with --resume, --pr or --deep. Add --fix to write a test for each bug it lists.");
+    if (opts.resume !== undefined || opts.pr || opts.deep) {
+      throw new Error("--gaps cannot be combined with --resume, --pr or --deep. Add --fix to write a test for each bug it lists, and finish a stopped --gaps --fix run with --resume <journal> alone.");
+    }
     const found = await (args.gaps ?? runGaps)({
       config,
       repo,
@@ -278,31 +314,13 @@ async function auditSteps(args: AuditCommandArgs, watch: AbortWatch): Promise<nu
     if (!opts.fix) return found.gaps.length > 0 ? EXIT_OK : EXIT_NONE_ACCEPTED;
     // Nothing missed leaves nothing to write a test for, and no model is called.
     if (found.gaps.length === 0) return EXIT_NONE_ACCEPTED;
-    let fixed: GapsFixSummary;
-    try {
-      fixed = await (args.gapsFix ?? runGapsFix)({
-        config,
-        repo,
-        log,
-        report: found,
-        apiKey: args.apiKey,
-        limits: createLimits({ maxTokens: config.sweep.max_tokens_per_run, maxMinutes: config.sweep.max_minutes }),
-        maxFixes,
-        abort: watch,
-      });
-    } catch (e) {
-      if (e instanceof GapsFixFailed) {
-        // What was added before the run broke is in the checkout, so it is said before the error.
-        out(gapsFixLines(e.summary));
-        throw e.cause;
-      }
-      if (!(e instanceof GapsFixRefused)) throw e;
-      err(`${e.message}\n`);
-      return EXIT_ERROR;
-    }
-    out(gapsFixLines(fixed));
-    if (watch.signal()) return EXIT_ABORTED;
-    return gapsFixed(fixed) > 0 ? EXIT_OK : EXIT_NONE_ACCEPTED;
+    return fixGaps({ report: found });
+  }
+
+  // A journal says what kind of run wrote it, so one flag finishes either kind. One that cannot be read is left to the audit fix, which says why.
+  if (opts.resume !== undefined && (await readJournal(resolve(opts.resume)).catch(() => undefined))?.kind === "gaps") {
+    if (opts.pr) throw new Error("--pr cannot be combined with --resume on an audit --gaps --fix journal: no pull request can be opened from one yet.");
+    return fixGaps({ resume: resolve(opts.resume) });
   }
 
   let report: AuditReport | undefined;
@@ -687,7 +705,7 @@ export function buildProgram(): Command {
     .option("--min-savings-ms <n>", "leave a case alone unless cutting it gives back at least this many ms per run", "0")
     .option("--fix", "rewrite the weak cases and remove the redundant ones in the checkout; calls the generator backend. With --pr, opens the draft PR from the run's journal", false)
     .option("--max-fixes <n>", "with --fix, rewrite at most this many cases per run; with --gaps --fix, ask about at most this many bugs", String(DEFAULT_MAX_FIXES))
-    .option("--resume <journal>", "finish an audit --fix run from its journal, without auditing again (implies --fix)")
+    .option("--resume <journal>", "finish an audit --fix or audit --gaps --fix run from its journal, without auditing or listing the gaps again (implies --fix)")
     .action(async (opts: AuditOpts) => {
       const { config, log, apiKey } = context(program);
       process.exitCode = await auditCommand({ config, repo: findRepo(config, opts.repo), log, apiKey, opts });

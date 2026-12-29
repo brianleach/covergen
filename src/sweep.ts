@@ -595,6 +595,9 @@ async function openRest(args: PrFromJournalArgs, openPr: typeof openDraftPrs): P
   if (journal.repo !== repo.name) {
     throw new Error(`journal ${journal.id} belongs to repo "${journal.repo}", not "${repo.name}".`);
   }
+  if (journal.kind === "gaps") {
+    throw new Error(`journal ${journal.id} is an audit --gaps --fix journal, and no pull request can be opened from one yet. Its tests are in the checkout: commit them by hand.`);
+  }
   if (journal.kind === "audit") return openAuditPrFromJournal(args, openPr);
   if (journal.accepted.length === 0) {
     throw new Error(`journal ${journal.id} accepted no test, so there is nothing to open a PR with.`);

@@ -11,23 +11,30 @@
  * a call is spent on the next gap it is planted against the tests this run has
  * already added, and one of them failing settles it for free.
  *
- * There is one ask per gap and no repair round: a refused case is reported
- * once. Nothing is journaled, branched or pushed. The spec and the source the
- * gate changes are guarded, so a signal puts them back and the tests already
- * added stay. The run-wide ceilings are checked between gaps.
+ * A reply the gate refuses goes back to the generator with the reason, up to
+ * `gate.max_repair_rounds` times. A rule violation, a source that moved and a
+ * planted run that was not judged are not repaired.
+ *
+ * Every decision is journaled as it is made, beside a copy of the gaps report,
+ * so a run stopped by a signal or a ceiling is finished with `--resume`: the
+ * gaps are not listed again and no decided bug is asked about twice. Nothing is
+ * branched or pushed. The spec and the source the gate changes are guarded, so
+ * a signal puts them back and the tests already added stay. The run-wide
+ * ceilings are checked between gaps.
  */
 
 import { existsSync, writeFileSync } from "node:fs";
-import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
 import { plant, snapshot, stoppable, stoppableGenerators, Stopped, watched, type AbortWatch } from "./abort.js";
 import { sourceLines } from "./audit.js";
-import type { Config } from "./config.js";
-import { evaluateAddedCase, type GapGateStatus } from "./gap-gate.js";
+import { stateDirFor, type Config } from "./config.js";
+import { evaluateAddedCase, type GapGateResult, type GapGateStatus } from "./gap-gate.js";
 import type { Gap, GapsReport } from "./gaps.js";
 import { classifyFailure, mutantCompiled, spliceBlock, tailOf } from "./gate.js";
-import { extractCode } from "./generate.js";
+import { extractCode, hashCode } from "./generate.js";
 import { matchesSources } from "./git.js";
+import { driftedGapsFiles, journalId, journalPath, newJournal, readJournal, sourceFileHash, writeJournal, type AddedEntry, type JournalStatus, type RunJournal } from "./journal.js";
 import { discardCoverageDir, readLcov } from "./lcov.js";
 import { ceilingHit, totalTokens, type LimitKind, type RunLimits } from "./limits.js";
 import { warnAlways, type Logger } from "./logger.js";
@@ -35,6 +42,7 @@ import { createGenerators, type Generators } from "./pipeline.js";
 import { runCmd, type CmdExec } from "./pr.js";
 import { loadIdiomPack, numberLines, outputFormat } from "./prompt.js";
 import { dirtySpecs } from "./removal.js";
+import { GAP_SHARED_ROUNDS, GAP_UNREPAIRED, gapRepairMessage, repairLoop, type GapRepairCandidate, type RepairableCandidate } from "./repair.js";
 import { mutantsById, type ReplantedMutant } from "./replant.js";
 import { tokensOf } from "./rewrite.js";
 import { rulesText } from "./rules.js";
@@ -75,17 +83,19 @@ export interface GapOutcome {
   verdict?: GapGateStatus;
   /** Why it was refused or not tried. */
   reason?: string;
+  /** Replies the generator gave for it, when more than one. */
+  attempts?: number;
 }
 
 export interface GapsFixArgs {
   config: Config;
   repo: RepoConfig;
   log: Logger;
-  /** The gaps report this run acts on. */
-  report: GapsReport;
+  /** The gaps report this run acts on. Unset on a resume, which reads the journal's own copy. */
+  report?: GapsReport;
   apiKey?: string;
   limits: RunLimits;
-  /** Bugs asked about per run at most. */
+  /** Bugs asked about at most, counted across a resume. */
   maxFixes: number;
   /** Injected in tests so no model is called. */
   generators?: Pick<Generators, "generator" | "repairer">;
@@ -95,21 +105,31 @@ export interface GapsFixArgs {
   /** Runs repo.validate commands inside the gate. */
   validateExec?: typeof runCommand;
   abort?: AbortWatch;
+  /** A journal path to finish instead of starting a new run. */
+  resume?: string;
+  now?: Date;
 }
 
 export interface GapsFixSummary {
-  /** One per gap of the report, in report order. */
+  /** The run journal, which `--resume` finishes the run from. */
+  journal: string;
+  /** One per gap of the report, in report order, a resumed run's earlier decisions included. */
   outcomes: GapOutcome[];
-  /** Specs this run wrote a case into. */
+  /** Specs the run wrote a case into. */
   written: string[];
   /** Bugs the generator was asked about. */
   asked: number;
+  /** Replies the generator gave, the repair rounds included. */
+  calls: number;
+  /** Gaps left without a decision, which a resume takes. */
+  undecided: number;
   /** Runner warnings in force for this run, when there were any. */
   warnings?: string[];
   aborted?: NodeJS.Signals;
   limit?: LimitKind;
   /** True when --max-fixes left gaps for the next run. */
   capped: boolean;
+  /** Tokens the journal has charged, a resumed run's earlier ones included. */
   tokens: number;
 }
 
@@ -201,26 +221,106 @@ export async function runGapsFix(args: GapsFixArgs): Promise<GapsFixSummary> {
   return watched(args.abort, (watch) => fixGaps(args, watch));
 }
 
+/** One reply for one bug, as the repair loop carries it. */
+interface GapCandidate extends RepairableCandidate, GapRepairCandidate {}
+
+async function readReport(path: string): Promise<GapsReport> {
+  try {
+    const report = JSON.parse(await readFile(path, "utf8")) as GapsReport;
+    if (!Array.isArray(report.gaps)) throw new Error("no gaps");
+    return report;
+  } catch {
+    throw new GapsFixRefused(`cannot read the gaps report ${path} that the journal names, so the run cannot be resumed`);
+  }
+}
+
+const outcomeOf = (gap: Gap, e: AddedEntry): GapOutcome => ({
+  gap,
+  status: e.status,
+  ...(e.status === "added" || e.status === "caught" ? { spec: e.spec, ...(e.case === undefined ? {} : { case: e.case }) } : {}),
+  ...(e.verdict === undefined ? {} : { verdict: e.verdict as GapGateStatus }),
+  ...(e.reason === undefined ? {} : { reason: e.reason }),
+  ...(e.attempts > 1 ? { attempts: e.attempts } : {}),
+});
+
 async function fixGaps(args: GapsFixArgs, watch: AbortWatch): Promise<GapsFixSummary> {
-  const { config, repo, log, limits, report } = args;
+  const { config, repo, log, limits } = args;
+  const exec = args.exec ?? runCmd;
   const runner = stoppable(args.runner ?? getRunner(repo.runner), watch);
   const refusal = await coverageRefusal(runner, repo);
   if (refusal !== undefined) throw new GapsFixRefused(refusal);
   if (!runner.listCases) throw new GapsFixRefused(`the ${runner.name} runner cannot name a single case, so an added case cannot be judged alone and --gaps --fix has nothing to do`);
   const warnings = (await runner.warnings?.(repo)) ?? [];
   for (const warning of warnings) warnAlways(log, { repo: repo.name }, warning);
-
-  const gaps = report.gaps;
+  const stateDir = stateDirFor(config, repo);
   const specOf = (gap: Gap): string => repo.specPath(gap.path);
-  const dirty = await dirtySpecs(repo, [...new Set(gaps.map(specOf))], args.exec ?? runCmd);
-  if (dirty.length > 0) throw new GapsFixRefused(`uncommitted changes on ${dirty.join(", ")}: commit or stash them and run the audit again`);
 
-  const outcomes: GapOutcome[] = [];
-  const added: { spec: string; case: string }[] = [];
-  const written = new Set<string>();
-  let gens: GapsFixArgs["generators"];
+  let journal: RunJournal;
+  let path: string;
+  let report: GapsReport;
+  if (args.resume) {
+    path = resolve(args.resume);
+    try {
+      journal = await readJournal(path);
+    } catch (err) {
+      throw new GapsFixRefused(err instanceof Error ? err.message : String(err));
+    }
+    if (journal.kind !== "gaps") throw new GapsFixRefused(`${path} is not an audit --gaps --fix journal, so it cannot be finished as one`);
+    if (journal.repo !== repo.name) throw new GapsFixRefused(`${path} belongs to repo "${journal.repo}", not "${repo.name}"`);
+    if (!journal.gapsReport) throw new GapsFixRefused(`${path} names no gaps report, so the run cannot be resumed`);
+    report = await readReport(journal.gapsReport);
+    // The run's own added cases are in these hashes, so a spec it wrote is not checked for being dirty.
+    const drift = await driftedGapsFiles(repo.cwd, journal);
+    if (drift.length > 0) throw new GapsFixRefused(`cannot resume ${path}: ${drift.join("; ")}`);
+    journal = { ...journal, added: journal.added ?? [], specHashes: journal.specHashes ?? {} };
+  } else {
+    if (!args.report) throw new Error("runGapsFix needs a report or a journal to resume");
+    report = args.report;
+    const specs = [...new Set(report.gaps.map(specOf))];
+    const dirty = await dirtySpecs(repo, specs, exec);
+    if (dirty.length > 0) throw new GapsFixRefused(`uncommitted changes on ${dirty.join(", ")}: commit or stash them and run the audit again`);
+    journal = { ...newJournal(repo.name, journalId(args.now), args.now), kind: "gaps", added: [], specHashes: {}, specHashKind: "raw", sourceHashes: {}, sourceHashKind: "raw" };
+    path = journalPath(stateDir, journal.id);
+    const head = await exec("git", ["rev-parse", "HEAD"], repo.root);
+    if (head.exitCode === 0) journal.baseSha = head.stdout.trim();
+    // Every file the run reads to decide a gap, hashed before it reads one.
+    for (const spec of specs.sort()) {
+      const hash = await sourceFileHash(repo.cwd, spec);
+      if (hash !== undefined) (journal.specHashes as Record<string, string | null>)[spec] = hash;
+    }
+    for (const source of [...new Set(report.gaps.map((g) => g.path))].sort()) {
+      const hash = await sourceFileHash(repo.cwd, source);
+      if (hash !== undefined) (journal.sourceHashes as Record<string, string>)[source] = hash;
+    }
+    const reportPath = join(stateDir, "runs", `${journal.id}.gaps.json`);
+    await mkdir(dirname(reportPath), { recursive: true });
+    await writeFile(reportPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
+    journal.gapsReport = reportPath;
+  }
+  const entries = journal.added as AddedEntry[];
+  const specHashes = journal.specHashes as Record<string, string | null>;
+  const gaps = report.gaps;
+
+  const priorTokens = journal.tokens;
   let spent = 0;
-  let asked = 0;
+  let closed = false;
+  const note = async (status: JournalStatus = "running", reason?: string): Promise<void> => {
+    journal.status = status;
+    if (status !== "running") closed = true;
+    journal.tokens = priorTokens + spent;
+    if (reason !== undefined) journal.reason = reason;
+    else delete journal.reason;
+    await writeJournal(path, journal);
+  };
+
+  const decided = new Set(entries.map((e) => e.bug));
+  const added: { spec: string; case: string }[] = entries.flatMap((e) => (e.status === "added" && e.case !== undefined ? [{ spec: e.spec, case: e.case }] : []));
+  /** Why a gap this run looked at has no decision, by bug id. */
+  const left = new Map<string, string>();
+  let gens: GapsFixArgs["generators"];
+  // Both count across a resume: the journal holds what the earlier run asked.
+  let asked = entries.filter((e) => e.attempts > 0).length;
+  let calls = entries.reduce((sum, e) => sum + e.attempts, 0);
   let limit: LimitKind | undefined;
   let capped = false;
   let failure: { err: unknown } | undefined;
@@ -242,121 +342,206 @@ async function fixGaps(args: GapsFixArgs, watch: AbortWatch): Promise<GapsFixSum
     return undefined;
   };
 
-  const fixOne = async (gap: Gap, suiteBefore: { lines: Set<string> }): Promise<GapOutcome> => {
-    const replanted = await mutantsById(repo, [gap.id], { [gap.id]: gap.fingerprint });
-    const bug = replanted.mutants[0];
-    if (!bug) return { gap, status: "not_tried", reason: "the source moved since the report, so the bug could not be planted again; run --gaps again" };
+  /** The decision on one gap, or the reason it was left for the next run. */
+  const fixOne = async (gap: Gap, suiteBefore: { lines: Set<string> }): Promise<AddedEntry | string> => {
+    const spec = specOf(gap);
+    const entry = (rest: Pick<AddedEntry, "status"> & Partial<AddedEntry>): AddedEntry => ({ spec, bug: gap.id, fingerprint: gap.fingerprint, attempts: 0, ...rest });
+    const replant = async (): Promise<ReplantedMutant | undefined> => (await mutantsById(repo, [gap.id], { [gap.id]: gap.fingerprint })).mutants[0];
+    const bug = await replant();
+    if (!bug) return entry({ status: "not_tried", reason: "the source moved since the report, so the bug could not be planted again; run --gaps again" });
 
     const earlier = await caughtByAdded(bug);
-    if (earlier) return { gap, status: "caught", ...earlier };
+    if (earlier) return entry({ status: "caught", ...earlier });
 
-    const spec = specOf(gap);
     // A spec that is one of the sources holds its tests inside the code the bug is planted in.
-    if (matchesSources(repo, spec)) return { gap, status: "not_tried", reason: `its tests live in a source file (${spec}), which this command does not edit` };
-    if (!existsSync(join(repo.cwd, spec))) return { gap, status: "not_tried", reason: `${spec} does not exist, and this command only adds a case to a spec file that does` };
+    if (matchesSources(repo, spec)) return entry({ status: "not_tried", reason: `its tests live in a source file (${spec}), which this command does not edit` });
+    if (!existsSync(join(repo.cwd, spec))) return entry({ status: "not_tried", reason: `${spec} does not exist, and this command only adds a case to a spec file that does` });
 
     if (asked >= args.maxFixes) {
       capped = true;
-      return { gap, status: "not_tried", reason: `--max-fixes ${args.maxFixes} reached` };
+      return `--max-fixes ${args.maxFixes} reached`;
     }
     if (!gens) gens = stoppableGenerators(args.generators ?? (await createGenerators({ config, repo, log, apiKey: args.apiKey })), watch);
+    const { generator, repairer } = gens;
 
     const sourceText = await readFile(join(repo.cwd, gap.path), "utf8");
     const specText = await readFile(join(repo.cwd, spec), "utf8");
+    const editedLine = bug.mutant.source.split("\n")[gap.line - 1] ?? "";
     const blocks = buildGapBlocks({
       idiomPack: loadIdiomPack(repo.idiomPackPath),
       rulesText: rulesText(repo.runner, repo.disableRules),
       runner: repo.runner,
       gap,
       sourceText,
-      editedLine: bug.mutant.source.split("\n")[gap.line - 1] ?? "",
+      editedLine,
       spec,
       specText,
     });
+    const system = { stable: blocks.stable, semiStable: blocks.semiStable };
     asked += 1;
-    const reply = await gens.generator.continueChat([], blocks.volatile, { stable: blocks.stable, semiStable: blocks.semiStable });
+    const reply = await generator.continueChat([], blocks.volatile, system);
+    calls += 1;
     spent = tokensNow();
     let code: string;
     try {
       code = extractCode(reply);
     } catch (err) {
-      return { gap, status: "refused", reason: err instanceof Error ? err.message : String(err) };
+      return entry({ status: "refused", attempts: 1, reason: err instanceof Error ? err.message : String(err) });
     }
 
-    const result = await evaluateAddedCase({
-      repo,
-      runner,
-      spec,
+    const evaluate = async (c: GapCandidate): Promise<GapGateResult> => {
+      // Planted again from the source as it is for every reply: the gate writes the whole file the bug carries.
+      const now = await replant();
+      if (!now) return { status: "source_moved", runs: [], error: "the source moved while the case was being judged, so the bug could not be planted again; run --gaps again" };
+      return evaluateAddedCase({
+        repo,
+        runner,
+        spec,
+        code: c.code,
+        bug: now,
+        suiteBefore: suiteBefore.lines,
+        opts: { k: config.gate.k, timeoutMs: config.gate.timeout_ms },
+        bugTimeoutMs: config.mutation.timeout_ms,
+        suiteTimeoutMs: config.gate.baseline_timeout_ms,
+        abort: watch,
+        exec: args.validateExec,
+      });
+    };
+
+    let candidate: GapCandidate = {
       code,
-      bug,
-      suiteBefore: suiteBefore.lines,
-      opts: { k: config.gate.k, timeoutMs: config.gate.timeout_ms },
-      bugTimeoutMs: config.mutation.timeout_ms,
-      suiteTimeoutMs: config.gate.baseline_timeout_ms,
-      abort: watch,
-      exec: args.validateExec,
-    });
+      hash: hashCode(code),
+      attempts: 1,
+      status: "generated",
+      history: [
+        { role: "user", content: blocks.volatile },
+        { role: "assistant", content: reply },
+      ],
+      system,
+      spec,
+      bug: { path: gap.path, line: gap.line, description: gap.description, text: gap.text, edited: editedLine },
+    };
+    let result = await evaluate(candidate);
+    if (result.status !== "accepted" && !GAP_UNREPAIRED.includes(result.status)) {
+      const counted = {
+        continueChat: async (...chat: Parameters<typeof repairer.continueChat>): Promise<string> => {
+          const answer = await repairer.continueChat(...chat);
+          calls += 1;
+          return answer;
+        },
+      };
+      const repaired = await repairLoop<GapCandidate, GapGateResult>({
+        candidate: { ...candidate, status: result.status, lastError: result.error },
+        gateResult: result,
+        generator: counted,
+        evaluate,
+        maxRounds: config.gate.max_repair_rounds,
+        message: gapRepairMessage,
+        sharedRounds: GAP_SHARED_ROUNDS,
+        accepted: (c) => ({ ...c, status: "accepted", lastError: undefined }),
+        stopOn: GAP_UNREPAIRED,
+      });
+      candidate = repaired.candidate;
+      result = repaired.result;
+      spent = tokensNow();
+      // The loop reads a call a signal stopped as a reply that never came. The gap is undecided, for a resume to take again.
+      watch.check();
+    }
+
     if (result.status !== "accepted" || result.caseName === undefined) {
-      return { gap, status: "refused", verdict: result.status, reason: firstLine(result.error ?? result.status) };
+      return entry({ status: "refused", attempts: candidate.attempts, verdict: result.status, reason: firstLine(result.error ?? candidate.lastError ?? result.status) });
     }
     // The gate put the spec back as it found it. Nothing ran since, so the same splice gives the file it judged.
-    writeFileSync(join(repo.cwd, spec), spliceBlock(specText, code, repo.runner));
-    written.add(spec);
+    writeFileSync(join(repo.cwd, spec), spliceBlock(specText, candidate.code, repo.runner));
     added.push({ spec, case: result.caseName });
     if (result.suiteLines) suiteBefore.lines = result.suiteLines;
-    return { gap, status: "added", spec, case: result.caseName };
+    return entry({ status: "added", case: result.caseName, attempts: candidate.attempts, passes: config.gate.k });
+  };
+
+  const summarize = (): GapsFixSummary => {
+    const aborted = watch.signal();
+    const why = failure
+      ? `the run failed: ${firstLine(failure.err instanceof Error ? failure.err.message : String(failure.err))}`
+      : aborted
+        ? `stopped by ${aborted}`
+        : limit
+          ? `the run-wide ${limit === "tokens" ? "token" : "time"} ceiling was reached`
+          : "the run ended early";
+    const byBug = new Map(entries.map((e) => [e.bug, e]));
+    const outcomes = gaps.map((gap): GapOutcome => {
+      const e = byBug.get(gap.id);
+      return e ? outcomeOf(gap, e) : { gap, status: "not_tried", reason: left.get(gap.id) ?? why };
+    });
+    return {
+      journal: path,
+      outcomes,
+      written: [...new Set(entries.filter((e) => e.status === "added").map((e) => e.spec))],
+      asked,
+      calls,
+      undecided: gaps.filter((gap) => !byBug.has(gap.id)).length,
+      ...(warnings.length > 0 ? { warnings } : {}),
+      ...(aborted ? { aborted } : {}),
+      ...(limit ? { limit } : {}),
+      capped,
+      tokens: priorTokens + spent,
+    };
   };
 
   try {
-    // What the suite covers before anything is added, which every accepted case has to keep.
-    let suiteBefore: { lines: Set<string> } | undefined;
-    for (const gap of gaps) {
-      // Every run, call and planted file after a signal throws, but a gap that needs none of them would still be decided.
-      if (watch.aborted()) break;
-      limit = ceilingHit(limits, spent);
-      if (limit) {
-        limits.hit = limit;
-        break;
+    await note();
+    try {
+      // What the suite covers before anything is added, which every accepted case has to keep.
+      let suiteBefore: { lines: Set<string> } | undefined;
+      for (const gap of gaps) {
+        if (decided.has(gap.id)) continue;
+        // Every run, call and planted file after a signal throws, but a gap that needs none of them would still be decided.
+        if (watch.aborted()) break;
+        limit = ceilingHit(limits, spent);
+        if (limit) {
+          limits.hit = limit;
+          break;
+        }
+        if (!suiteBefore) {
+          const run = await runner.run(repo, { files: [], coverage: true, timeoutMs: config.gate.baseline_timeout_ms });
+          if (!run.ok) throw new GapsFixRefused(`--gaps --fix needs a passing suite, and ${repo.name}'s fails with nothing added:\n${tailOf(run) ?? `exit ${run.exitCode}`}`);
+          if (!run.lcovPath) throw new GapsFixRefused(`--gaps --fix needs a suite coverage run for ${repo.name}, and the runner produced no lcov (exit ${run.exitCode}).`);
+          const map = await readLcov(run.lcovPath, { cwd: repo.cwd });
+          await discardCoverageDir(run.lcovPath);
+          suiteBefore = { lines: sourceLines(repo, map) };
+        }
+        const outcome = await fixOne(gap, suiteBefore);
+        if (typeof outcome === "string") {
+          left.set(gap.id, outcome);
+          continue;
+        }
+        entries.push(outcome);
+        decided.add(gap.id);
+        if (outcome.status === "added") specHashes[outcome.spec] = (await sourceFileHash(repo.cwd, outcome.spec)) ?? null;
+        // Written before the decision is announced, so a run killed on that line can be finished from it.
+        await note();
+        log.info({ repo: repo.name, gap: gap.id, status: outcome.status }, "gap decided");
       }
-      if (!suiteBefore) {
-        const run = await runner.run(repo, { files: [], coverage: true, timeoutMs: config.gate.baseline_timeout_ms });
-        if (!run.ok) throw new GapsFixRefused(`--gaps --fix needs a passing suite, and ${repo.name}'s fails with nothing added:\n${tailOf(run) ?? `exit ${run.exitCode}`}`);
-        if (!run.lcovPath) throw new GapsFixRefused(`--gaps --fix needs a suite coverage run for ${repo.name}, and the runner produced no lcov (exit ${run.exitCode}).`);
-        const map = await readLcov(run.lcovPath, { cwd: repo.cwd });
-        await discardCoverageDir(run.lcovPath);
-        suiteBefore = { lines: sourceLines(repo, map) };
-      }
-      const outcome = await fixOne(gap, suiteBefore);
-      outcomes.push(outcome);
-      log.info({ repo: repo.name, gap: gap.id, status: outcome.status }, "gap decided");
+    } catch (err) {
+      if (err instanceof GapsFixRefused) throw err;
+      spent = tokensNow();
+      // A signal leaves the gap in hand undecided, for a resume to take again. What it cost is still counted.
+      if (!(err instanceof Stopped)) failure = { err };
     }
+
+    const aborted = watch.signal();
+    if (failure) await note("aborted", failure.err instanceof Error ? failure.err.message : String(failure.err));
+    else if (aborted) await note("aborted", `stopped by ${aborted}`);
+    else if (limit) await note("finished", `Stopped early: the run-wide ${limit === "tokens" ? "token" : "time"} ceiling was reached, so the remaining bugs were left for a resume.`);
+    else if (capped) await note("finished", `--max-fixes ${args.maxFixes} reached, so the remaining bugs were left for the next run.`);
+    else await note("finished");
+    limits.spent += spent;
   } catch (err) {
-    if (err instanceof GapsFixRefused) throw err;
-    spent = tokensNow();
-    if (!(err instanceof Stopped)) failure = { err };
+    // A crash leaves the added tests on disk, and the journal says so instead of reading `running` forever.
+    if (!closed) await note("aborted", err instanceof Error ? err.message : String(err)).catch(() => undefined);
+    throw err;
   }
 
-  const aborted = watch.signal();
-  const why = failure
-    ? `the run failed: ${firstLine(failure.err instanceof Error ? failure.err.message : String(failure.err))}`
-    : aborted
-      ? `stopped by ${aborted}`
-      : limit
-        ? `the run-wide ${limit === "tokens" ? "token" : "time"} ceiling was reached`
-        : "the run ended early";
-  for (const gap of gaps.slice(outcomes.length)) outcomes.push({ gap, status: "not_tried", reason: why });
-  limits.spent += spent;
-
-  const summary: GapsFixSummary = {
-    outcomes,
-    written: [...written],
-    asked,
-    ...(warnings.length > 0 ? { warnings } : {}),
-    ...(aborted ? { aborted } : {}),
-    ...(limit ? { limit } : {}),
-    capped,
-    tokens: spent,
-  };
+  const summary = summarize();
   // The tests already added are on disk, so the caller is told about them before the error.
   if (failure) throw new GapsFixFailed(failure.err, summary);
   return summary;
@@ -373,15 +558,16 @@ export function gapsFixLines(summary: GapsFixSummary): string {
   for (const warning of summary.warnings ?? []) out.push(`WARN ${warning}`);
   for (const o of summary.outcomes) {
     const at = describeGap(o.gap);
-    if (o.status === "added") out.push(`added ${at}: "${o.case}" in ${o.spec} passes as the code is and fails with the bug`);
+    if (o.status === "added") out.push(`added ${at}: "${o.case}" in ${o.spec} passes as the code is and fails with the bug${o.attempts ? `, on reply ${o.attempts}` : ""}`);
     else if (o.status === "caught") out.push(`caught by an added test ${at}: "${o.case}" in ${o.spec} already fails with it, so no call was spent`);
-    else if (o.status === "refused") out.push(`refused ${at}: ${o.verdict ? `${o.verdict}: ` : ""}${o.reason ?? "no reason given"}`);
+    else if (o.status === "refused") out.push(`refused ${at}: ${o.verdict ? `${o.verdict}: ` : ""}${o.reason ?? "no reason given"}${o.attempts ? `, after ${o.attempts} replies` : ""}`);
     else out.push(`not tried ${at}: ${o.reason ?? "no reason given"}`);
   }
   const count = (status: GapOutcome["status"]): number => summary.outcomes.filter((o) => o.status === status).length;
   out.push(
-    `${plural(count("added"), "test")} added, ${count("caught")} more caught by an added test, ${count("refused")} refused, ${count("not_tried")} not tried. ${plural(summary.asked, "generator call")}.`,
+    `${plural(count("added"), "test")} added, ${count("caught")} more caught by an added test, ${count("refused")} refused, ${count("not_tried")} not tried. ${plural(summary.calls, "generator call")}.`,
   );
   if (summary.written.length > 0) out.push(`Changed in the checkout, nothing committed: ${summary.written.join(", ")}`);
+  out.push(`Journal: ${summary.journal}`);
   return `${out.join("\n")}\n`;
 }

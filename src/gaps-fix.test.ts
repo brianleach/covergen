@@ -5,7 +5,7 @@
  * is in gaps-demo.test.ts.
  */
 
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -16,8 +16,10 @@ import { findRepo, loadConfig } from "./config.js";
 import type { Gap, GapsReport } from "./gaps.js";
 import { buildGapBlocks, gapLine, GapsFixFailed, GapsFixRefused, gapsFixLines, runGapsFix, type GapsFixArgs, type GapsFixSummary } from "./gaps-fix.js";
 import type { GitExecResult } from "./git.js";
+import { journalPath, newJournal, readJournal, sourceFileHash, writeJournal, type RunJournal } from "./journal.js";
 import { createLimits } from "./limits.js";
 import { createLogger } from "./logger.js";
+import { openPrFromJournal } from "./sweep.js";
 import { lineFingerprint, mutantsById } from "./replant.js";
 import { casesIn, jsCases } from "./runners/cases.js";
 import { rulesText } from "./rules.js";
@@ -84,11 +86,11 @@ function suite(repo: RepoConfig, catches: (name: string, source: string) => bool
 
 /** Replies with one case per call, named `added 1`, `added 2`, and so on. */
 function generator(reply?: (n: number, message: string) => string, tokensPerCall = 0) {
-  const asked: { message: string; system?: { stable: string; semiStable: string } }[] = [];
+  const asked: { message: string; history: unknown[]; system?: { stable: string; semiStable: string } }[] = [];
   const gen = {
     asked,
-    continueChat: async (_history: unknown[], message: string, system?: { stable: string; semiStable: string }) => {
-      asked.push({ message, system });
+    continueChat: async (history: unknown[], message: string, system?: { stable: string; semiStable: string }) => {
+      asked.push({ message, history, system });
       const n = asked.length;
       return reply ? reply(n, message) : `\`\`\`ts\n${caseCode(n)}\n\`\`\``;
     },
@@ -191,6 +193,7 @@ describe("runGapsFix", () => {
         `added ${SOURCE}:5 numeric: 20 to 21: "added 1" in ${SPEC} passes as the code is and fails with the bug`,
         "1 test added, 0 more caught by an added test, 0 refused, 0 not tried. 1 generator call.",
         `Changed in the checkout, nothing committed: ${SPEC}`,
+        `Journal: ${summary.journal}`,
         "",
       ].join("\n"),
     );
@@ -274,16 +277,19 @@ describe("runGapsFix", () => {
     expect(await specNow(repo)).toBe(SPEC_TEXT);
   });
 
-  it("leaves the spec byte-identical when the case is refused, and reports it once", async () => {
+  it("leaves the spec byte-identical when every reply is refused, and reports it once", async () => {
     const repo = await checkout();
     const { runner } = suite(repo, () => false);
     const gen = generator();
     const summary = await fix(repo, runner, gen, [NUMERIC]);
-    expect(summary.outcomes[0]).toMatchObject({ status: "refused", verdict: "bug_missed", reason: "the test still passed with the bug planted (line 5, numeric: 20 to 21)" });
+    expect(summary.outcomes[0]).toMatchObject({ status: "refused", verdict: "bug_missed", attempts: 4, reason: "the test still passed with the bug planted (line 5, numeric: 20 to 21)" });
     expect(summary.written).toEqual([]);
-    expect(gen.asked).toHaveLength(1);
+    // The first reply and gate.max_repair_rounds more.
+    expect(gen.asked).toHaveLength(1 + config.gate.max_repair_rounds);
+    expect(summary).toMatchObject({ asked: 1, calls: 4 });
     expect(readFileSync(join(repo.cwd, SPEC)).equals(Buffer.from(SPEC_TEXT))).toBe(true);
-    expect(gapsFixLines(summary)).toContain(`refused ${SOURCE}:5 numeric: 20 to 21: bug_missed: the test still passed`);
+    expect(gapsFixLines(summary)).toContain(`refused ${SOURCE}:5 numeric: 20 to 21: bug_missed: the test still passed with the bug planted (line 5, numeric: 20 to 21), after 4 replies\n`);
+    expect(gapsFixLines(summary)).toContain("0 tests added, 0 more caught by an added test, 1 refused, 0 not tried. 4 generator calls.");
   });
 
   it("refuses a reply with no single code block", async () => {
@@ -425,6 +431,357 @@ describe("runGapsFix", () => {
   });
 });
 
+/** The first reply misses every bug, and any later one catches the bug it is asked about. */
+const secondTry = (name: string, source: string): boolean => name !== "added 1" && (name !== "added 2" || source.includes("> 21"));
+/** Each added case sees only the bug it was written for, so no gap is settled by an earlier test. */
+const ownBugOnly = (name: string, source: string): boolean => (name === "added 1") === source.includes("> 21");
+
+describe("runGapsFix repair", () => {
+  it("sends a test that missed its bug back with the line and the edit, and keeps the second reply", async () => {
+    const repo = await checkout();
+    const { runner } = suite(repo, secondTry);
+    const gen = generator();
+    const summary = await fix(repo, runner, gen, [NUMERIC]);
+    expect(summary.outcomes).toEqual([{ gap: await gapOf(repo, NUMERIC), status: "added", spec: SPEC, case: "added 2", attempts: 2 }]);
+    expect(summary).toMatchObject({ asked: 1, calls: 2, written: [SPEC] });
+    expect(await specNow(repo)).toBe(`${SPEC_TEXT.trimEnd()}\n\n${caseCode(2)}\n`);
+    expect(gen.asked).toHaveLength(2);
+    const repair = gen.asked[1];
+    expect(repair?.message).toContain(`That test passed on both versions of the code, so it does not catch the bug. The bug is on line 5 of ${SOURCE}, numeric: 20 to 21:`);
+    expect(repair?.message).toContain("```\nif (fee > 20) return 20;\n```\n\nbecomes\n\n```\nif (fee > 21) return 20;\n```");
+    // The same chat goes on: the first prompt and reply are replayed, under the same system blocks.
+    expect(repair?.history).toEqual([
+      { role: "user", content: gen.asked[0]?.message },
+      { role: "assistant", content: `\`\`\`ts\n${caseCode(1)}\n\`\`\`` },
+    ]);
+    expect(repair?.system).toEqual(gen.asked[0]?.system);
+    expect(gapsFixLines(summary)).toContain(`"added 2" in ${SPEC} passes as the code is and fails with the bug, on reply 2\n`);
+    expect(gapsFixLines(summary)).toContain("1 test added, 0 more caught by an added test, 0 refused, 0 not tried. 2 generator calls.");
+  });
+
+  it("asks once when gate.max_repair_rounds is 0", async () => {
+    const repo = await checkout();
+    const { runner } = suite(repo, secondTry);
+    const gen = generator();
+    const summary = await fix(repo, runner, gen, [NUMERIC], { config: { ...config, gate: { ...config.gate, max_repair_rounds: 0 } } });
+    expect(summary.outcomes[0]).toMatchObject({ status: "refused", verdict: "bug_missed" });
+    expect(summary.outcomes[0]?.attempts).toBeUndefined();
+    expect(gen.asked).toHaveLength(1);
+  });
+
+  it("does not repair a rule violation", async () => {
+    const repo = await checkout();
+    const { runner, calls } = suite(repo);
+    const gen = generator(() => '```ts\nit("added 1", () => {\n  expect(parkingFee(7)).toBe(parkingFee(7));\n  expect(true).toBe(true);\n});\n```');
+    const summary = await fix(repo, runner, gen, [NUMERIC]);
+    expect(summary.outcomes[0]?.status).toBe("refused");
+    expect(["rule_violation", "tautological"]).toContain(summary.outcomes[0]?.verdict);
+    expect(gen.asked).toHaveLength(1);
+    // Only the suite's own measurement ran: the gate stopped at the rules.
+    expect(calls.filter((c) => c.caseFilter !== undefined)).toEqual([]);
+    expect(await specNow(repo)).toBe(SPEC_TEXT);
+  });
+
+  it("stops at once when a repaired reply breaks a rule", async () => {
+    const repo = await checkout();
+    const { runner } = suite(repo, () => false);
+    const gen = generator((n) => (n === 1 ? `\`\`\`ts\n${caseCode(1)}\n\`\`\`` : '```ts\nit("added 2", () => {\n  expect(true).toBe(true);\n});\n```'));
+    const summary = await fix(repo, runner, gen, [NUMERIC]);
+    expect(summary.outcomes[0]?.status).toBe("refused");
+    expect(summary.outcomes[0]?.verdict).toBe("declaration_snapshot");
+    expect(summary.outcomes[0]?.attempts).toBe(2);
+    expect(gen.asked).toHaveLength(2);
+  });
+
+  it("does not repair a planted run that was not judged", async () => {
+    const repo = await checkout();
+    const { runner } = suite(repo);
+    const slow: Runner = {
+      ...runner,
+      run: async (r, opts) => {
+        const run = await runner.run(r, opts);
+        return run.ok ? run : { ...run, timedOut: true };
+      },
+    };
+    const gen = generator();
+    const summary = await fix(repo, slow, gen, [NUMERIC]);
+    expect(summary.outcomes[0]).toMatchObject({ status: "refused", verdict: "not_judged" });
+    expect(gen.asked).toHaveLength(1);
+  });
+
+  it("does not repair when the source moved while the reply was on its way, and plants nothing in it", async () => {
+    const repo = await checkout();
+    const { runner, calls } = suite(repo, secondTry);
+    const edited = CLEAN.replace("fee > 20", "fee > 20.0");
+    const gen = generator((n) => {
+      writeFileSync(join(repo.cwd, SOURCE), edited);
+      return `\`\`\`ts\n${caseCode(n)}\n\`\`\``;
+    });
+    const summary = await fix(repo, runner, gen, [NUMERIC]);
+    expect(summary.outcomes[0]).toMatchObject({ status: "refused", verdict: "source_moved", reason: "the source moved while the case was being judged, so the bug could not be planted again; run --gaps again" });
+    expect(gen.asked).toHaveLength(1);
+    expect(calls.filter((c) => c.caseFilter !== undefined)).toEqual([]);
+    expect(await readFile(join(repo.cwd, SOURCE), "utf8")).toBe(edited);
+  });
+
+  it("leaves a gap undecided when a signal ends a repair call, instead of journaling it as refused", async () => {
+    const repo = await checkout();
+    const signals = fakeSignals();
+    const { runner } = suite(repo, secondTry);
+    // The repair loop reads a call that throws as a reply that never came, whatever stopped it.
+    const gen = generator((n) => {
+      if (n === 2) {
+        signals.fire("SIGTERM");
+        throw new Error("the call was cut off");
+      }
+      return `\`\`\`ts\n${caseCode(n)}\n\`\`\``;
+    });
+    const summary = await fix(repo, runner, gen, [NUMERIC], { abort: watchForAbort(signals.source) });
+    expect(summary.outcomes).toMatchObject([{ status: "not_tried", reason: "stopped by SIGTERM" }]);
+    expect(summary).toMatchObject({ undecided: 1, aborted: "SIGTERM" });
+    expect(await readJournal(summary.journal)).toMatchObject({ status: "aborted", added: [] });
+    expect(await specNow(repo)).toBe(SPEC_TEXT);
+  });
+
+  it("reports a reply the repair call never gave as a refusal, with the verdict that sent it back", async () => {
+    const repo = await checkout();
+    const { runner } = suite(repo, secondTry);
+    const gen = generator((n) => {
+      if (n === 2) throw new Error("the backend went away");
+      return `\`\`\`ts\n${caseCode(n)}\n\`\`\``;
+    });
+    const summary = await fix(repo, runner, gen, [NUMERIC]);
+    expect(summary.outcomes[0]).toMatchObject({ status: "refused", verdict: "bug_missed" });
+    expect(summary.undecided).toBe(0);
+  });
+});
+
+describe("runGapsFix journal and resume", () => {
+  const twoGaps = [NUMERIC, RELATIONAL];
+
+  it("journals every decision beside a copy of the gaps report, with raw hashes of what it read and wrote", async () => {
+    const repo = await checkout();
+    const { runner } = suite(repo, ownBugOnly);
+    const gen = generator(undefined, 100);
+    const summary = await fix(repo, runner, gen, twoGaps);
+    const journal = await readJournal(summary.journal);
+    expect(summary.journal).toBe(journalPath(join(repo.root, config.state_dir), journal.id));
+    const gap = await gapOf(repo, NUMERIC);
+    const other = await gapOf(repo, RELATIONAL);
+    expect(journal).toMatchObject({ kind: "gaps", repo: "audit-gaps", status: "finished", accepted: [], tokens: 200, specHashKind: "raw", sourceHashKind: "raw" });
+    expect(journal.reason).toBeUndefined();
+    expect(journal.added).toEqual([
+      { spec: SPEC, bug: NUMERIC, fingerprint: gap.fingerprint, attempts: 1, status: "added", case: "added 1", passes: config.gate.k },
+      { spec: SPEC, bug: RELATIONAL, fingerprint: other.fingerprint, attempts: 1, status: "added", case: "added 2", passes: config.gate.k },
+    ]);
+    expect(journal.gapsReport).toBe(summary.journal.replace(/\.json$/, ".gaps.json"));
+    expect(JSON.parse(await readFile(journal.gapsReport as string, "utf8"))).toEqual(reportOf([gap, other]));
+    expect(journal.specHashes).toEqual({ [SPEC]: await sourceFileHash(repo.cwd, SPEC) });
+    expect(journal.sourceHashes).toEqual({ [SOURCE]: await sourceFileHash(repo.cwd, SOURCE) });
+  });
+
+  it("records the commit the run started on when git names one", async () => {
+    const repo = await checkout();
+    const git = (exitCode: number) => async (_cmd: string, args: string[]): Promise<GitExecResult> => (args[0] === "rev-parse" ? { stdout: "abc123\n", stderr: "", exitCode } : cleanGit());
+    const named = await fix(repo, suite(repo).runner, generator(), [NUMERIC], { exec: git(0) });
+    expect((await readJournal(named.journal)).baseSha).toBe("abc123");
+    const second = await checkout();
+    const unnamed = await fix(second, suite(second).runner, generator(), [NUMERIC], { exec: git(128) });
+    expect((await readJournal(unnamed.journal)).baseSha).toBeUndefined();
+  });
+
+  it("journals a refusal with its verdict, its reason and how many replies it took, and a gap an added test caught", async () => {
+    const repo = await checkout();
+    const { runner } = suite(repo, () => false);
+    const refused = await fix(repo, runner, generator(), [NUMERIC]);
+    expect((await readJournal(refused.journal)).added).toMatchObject([
+      { bug: NUMERIC, status: "refused", verdict: "bug_missed", attempts: 4, reason: "the test still passed with the bug planted (line 5, numeric: 20 to 21)" },
+    ]);
+    const second = await checkout();
+    const caught = await fix(second, suite(second).runner, generator(), twoGaps);
+    expect((await readJournal(caught.journal)).added?.[1]).toEqual({ spec: SPEC, bug: RELATIONAL, fingerprint: (await gapOf(second, RELATIONAL)).fingerprint, attempts: 0, status: "caught", case: "added 1" });
+  });
+
+  /** A run of two gaps that a signal stops as the second gap's first reply comes back. */
+  async function killed(repo: RepoConfig, gen: ReturnType<typeof generator>, signals = fakeSignals()): Promise<GapsFixSummary> {
+    const { runner } = suite(repo, ownBugOnly);
+    let fired = false;
+    const stopping: Runner = {
+      ...runner,
+      run: async (r, opts) => {
+        if (gen.asked.length === 2 && !fired) {
+          fired = true;
+          signals.fire("SIGTERM");
+        }
+        return runner.run(r, opts);
+      },
+    };
+    return fix(repo, stopping, gen, twoGaps, { abort: watchForAbort(signals.source) });
+  }
+
+  it("finishes a run killed after its first decision from the journal, without the report and without asking again", async () => {
+    const repo = await checkout();
+    const gen = generator();
+    const stopped = await killed(repo, gen);
+    expect(statuses(stopped)).toEqual(["added", "not_tried"]);
+    expect(stopped).toMatchObject({ aborted: "SIGTERM", undecided: 1, asked: 2, calls: 2 });
+    const after = await readJournal(stopped.journal);
+    expect(after).toMatchObject({ status: "aborted", reason: "stopped by SIGTERM" });
+    expect(after.added?.map((e) => e.bug)).toEqual([NUMERIC]);
+    expect(await specNow(repo)).toBe(`${SPEC_TEXT.trimEnd()}\n\n${caseCode(1)}\n`);
+
+    const { runner, calls } = suite(repo, ownBugOnly);
+    const resumed = await fix(repo, runner, gen, [], { report: undefined, resume: stopped.journal });
+    expect(resumed.journal).toBe(stopped.journal);
+    expect(resumed.outcomes).toEqual([
+      { gap: await gapOf(repo, NUMERIC), status: "added", spec: SPEC, case: "added 1" },
+      { gap: await gapOf(repo, RELATIONAL), status: "added", spec: SPEC, case: "added 3" },
+    ]);
+    expect(resumed).toMatchObject({ undecided: 0, written: [SPEC] });
+    // One more call, for the gap that had no decision. The decided one is not asked about or planted again as a gap.
+    expect(gen.asked).toHaveLength(3);
+    expect(gen.asked[2]?.message.split("\n")[0]).toBe(gapLine(await gapOf(repo, RELATIONAL)));
+    expect(calls.some((c) => c.caseFilter === "added 1" && c.source.includes("> 21"))).toBe(false);
+    expect(await specNow(repo)).toBe(`${SPEC_TEXT.trimEnd()}\n\n${caseCode(1)}\n\n${caseCode(3)}\n`);
+    const done = await readJournal(stopped.journal);
+    expect(done.status).toBe("finished");
+    expect(done.reason).toBeUndefined();
+    expect(done.added?.map((e) => [e.bug, e.status, e.case])).toEqual([
+      [NUMERIC, "added", "added 1"],
+      [RELATIONAL, "added", "added 3"],
+    ]);
+    expect(done.specHashes).toEqual({ [SPEC]: await sourceFileHash(repo.cwd, SPEC) });
+  });
+
+  it("refuses a resume when a spec changed since the run wrote it, naming the file, even by whitespace alone", async () => {
+    const repo = await checkout();
+    const gen = generator();
+    const stopped = await killed(repo, gen);
+    await writeFile(join(repo.cwd, SPEC), `${await specNow(repo)}\n`);
+    const { runner, calls } = suite(repo);
+    await expect(fix(repo, runner, gen, [], { report: undefined, resume: stopped.journal })).rejects.toThrow(
+      new GapsFixRefused(`cannot resume ${stopped.journal}: ${SPEC} has changed since the run wrote it`),
+    );
+    expect(calls).toEqual([]);
+    expect(gen.asked).toHaveLength(2);
+  });
+
+  it("refuses a resume when a spec the run only read has changed or is gone", async () => {
+    const repo = await checkout();
+    const summary = await fix(repo, suite(repo, () => false).runner, generator(), [NUMERIC], { maxFixes: 0 });
+    expect(summary.undecided).toBe(1);
+    await writeFile(join(repo.cwd, SPEC), SPEC_TEXT.replace("(2)", "(3)").replace("toBe(6)", "toBe(9)"));
+    await expect(fix(repo, suite(repo).runner, generator(), [], { report: undefined, resume: summary.journal })).rejects.toThrow(`${SPEC} has changed since the run read it`);
+    await rm(join(repo.cwd, SPEC));
+    await expect(fix(repo, suite(repo).runner, generator(), [], { report: undefined, resume: summary.journal })).rejects.toThrow(`${SPEC} is gone from the checkout`);
+  });
+
+  it("refuses a resume when a source changed since the run read it, naming the file, even by whitespace alone", async () => {
+    const repo = await checkout();
+    const gen = generator();
+    const stopped = await killed(repo, gen);
+    await writeFile(join(repo.cwd, SOURCE), `${CLEAN}\n`);
+    await expect(fix(repo, suite(repo).runner, gen, [], { report: undefined, resume: stopped.journal })).rejects.toThrow(
+      new GapsFixRefused(`cannot resume ${stopped.journal}: ${SOURCE} has changed since the run read it`),
+    );
+    await rm(join(repo.cwd, SOURCE));
+    await expect(fix(repo, suite(repo).runner, gen, [], { report: undefined, resume: stopped.journal })).rejects.toThrow(`${SOURCE} is gone from the checkout`);
+    expect(gen.asked).toHaveLength(2);
+  });
+
+  it("refuses a resume of a journal that is not a gaps run, belongs to another repo, or has lost its report", async () => {
+    const repo = await checkout();
+    const stopped = await killed(repo, generator());
+    const journal = await readJournal(stopped.journal);
+    const resume = (path: string): Promise<GapsFixSummary> => fix(repo, suite(repo).runner, generator(), [], { report: undefined, resume: path });
+    const variant = async (name: string, change: Partial<RunJournal>): Promise<string> => {
+      const path = join(repo.cwd, `${name}.json`);
+      await writeJournal(path, { ...journal, ...change });
+      return path;
+    };
+    await expect(resume(join(repo.cwd, "none.json"))).rejects.toThrow(GapsFixRefused);
+    await expect(resume(await variant("audit", { kind: "audit" }))).rejects.toThrow("is not an audit --gaps --fix journal, so it cannot be finished as one");
+    await expect(resume(await variant("other", { repo: "other" }))).rejects.toThrow('belongs to repo "other", not "audit-gaps"');
+    await expect(resume(await variant("unnamed", { gapsReport: undefined }))).rejects.toThrow("names no gaps report");
+    await expect(resume(await variant("lost", { gapsReport: join(repo.cwd, "lost.gaps.json") }))).rejects.toThrow("cannot read the gaps report");
+    await writeFile(join(repo.cwd, "bad.gaps.json"), "{}");
+    await expect(resume(await variant("bad", { gapsReport: join(repo.cwd, "bad.gaps.json") }))).rejects.toThrow("cannot read the gaps report");
+  });
+
+  it("takes a gaps journal with no added field as a run that decided nothing", async () => {
+    const repo = await checkout();
+    const stopped = await killed(repo, generator());
+    const journal = await readJournal(stopped.journal);
+    await writeFile(join(repo.cwd, SPEC), SPEC_TEXT);
+    const bare = join(repo.cwd, "bare.json");
+    const { added: _added, specHashes: _hashes, ...rest } = journal;
+    await writeJournal(bare, rest as RunJournal);
+    const gen = generator();
+    const resumed = await fix(repo, suite(repo, ownBugOnly).runner, gen, [], { report: undefined, resume: bare });
+    expect(statuses(resumed)).toEqual(["added", "added"]);
+    expect(gen.asked).toHaveLength(2);
+    expect((await readJournal(bare)).added).toHaveLength(2);
+  });
+
+  it("counts --max-fixes across a resume", async () => {
+    const repo = await checkout();
+    const gen = generator();
+    const first = await fix(repo, suite(repo, ownBugOnly).runner, gen, twoGaps, { maxFixes: 1 });
+    expect(statuses(first)).toEqual(["added", "not_tried"]);
+    expect(first).toMatchObject({ capped: true, undecided: 1, asked: 1 });
+    expect(await readJournal(first.journal)).toMatchObject({ status: "finished", reason: "--max-fixes 1 reached, so the remaining bugs were left for the next run." });
+
+    // The same cap: the one bug it allows was asked about before the resume.
+    const same = await fix(repo, suite(repo, ownBugOnly).runner, gen, [], { report: undefined, resume: first.journal, maxFixes: 1 });
+    expect(statuses(same)).toEqual(["added", "not_tried"]);
+    expect(same.outcomes[1]?.reason).toBe("--max-fixes 1 reached");
+    expect(gen.asked).toHaveLength(1);
+
+    const more = await fix(repo, suite(repo, ownBugOnly).runner, gen, [], { report: undefined, resume: first.journal, maxFixes: 2 });
+    expect(statuses(more)).toEqual(["added", "added"]);
+    expect(more).toMatchObject({ capped: false, undecided: 0, asked: 2, calls: 2 });
+    expect(gen.asked).toHaveLength(2);
+  });
+
+  it("leaves a run stopped at a ceiling resumable, and charges the journal for both halves", async () => {
+    const repo = await checkout();
+    const gen = generator(undefined, 100);
+    const first = await fix(repo, suite(repo, ownBugOnly).runner, gen, twoGaps, { limits: createLimits({ maxTokens: 50 }) });
+    expect(first).toMatchObject({ limit: "tokens", undecided: 1, tokens: 100 });
+    expect(await readJournal(first.journal)).toMatchObject({ status: "finished", reason: "Stopped early: the run-wide token ceiling was reached, so the remaining bugs were left for a resume.", tokens: 100 });
+    // A fresh generator, as a new process has: it reports only what the resume spent.
+    const again = generator((n) => `\`\`\`ts\n${caseCode(n + 1)}\n\`\`\``, 100);
+    const resumed = await fix(repo, suite(repo, (name, source) => (name === "added 1") === source.includes("> 21")).runner, again, [], { report: undefined, resume: first.journal });
+    expect(statuses(resumed)).toEqual(["added", "added"]);
+    expect(resumed.tokens).toBe(200);
+    expect((await readJournal(first.journal)).tokens).toBe(200);
+  });
+
+  it("closes the journal as aborted with the error when the run breaks partway", async () => {
+    const repo = await checkout();
+    const gen = generator((n) => {
+      if (n === 2) throw new Error("the backend went away");
+      return `\`\`\`ts\n${caseCode(n)}\n\`\`\``;
+    });
+    const failed = (await fix(repo, suite(repo, ownBugOnly).runner, gen, twoGaps).catch((e: unknown) => e)) as GapsFixFailed;
+    expect(failed).toBeInstanceOf(GapsFixFailed);
+    expect(failed.summary.undecided).toBe(1);
+    expect(await readJournal(failed.summary.journal)).toMatchObject({ status: "aborted", reason: "the backend went away" });
+  });
+
+  it("is refused by pr --from, which opens nothing from a gaps journal yet", async () => {
+    const repo = await checkout();
+    const summary = await fix(repo, suite(repo).runner, generator(), [NUMERIC]);
+    const journal = await readJournal(summary.journal);
+    const openPr = async (): Promise<never> => {
+      throw new Error("no PR step may run");
+    };
+    await expect(openPrFromJournal({ config, repo, journal, log, openPr })).rejects.toThrow(
+      `journal ${journal.id} is an audit --gaps --fix journal, and no pull request can be opened from one yet. Its tests are in the checkout: commit them by hand.`,
+    );
+  });
+});
+
 describe("audit --gaps --fix", () => {
   const opts = (over: Partial<AuditOpts> = {}): AuditOpts => ({ repo: "audit-gaps", limit: "0", deep: false, pr: false, minSavingsMs: "0", gaps: true, fix: true, ...over });
 
@@ -451,6 +808,9 @@ describe("audit --gaps --fix", () => {
   }
 
   const summaryOf = (gap: Gap, status: "added" | "refused"): GapsFixSummary => ({
+    journal: "/state/runs/j.json",
+    calls: 1,
+    undecided: 0,
     outcomes: [status === "added" ? { gap, status, spec: SPEC, case: "added 1" } : { gap, status, verdict: "bug_missed", reason: "still passed" }],
     written: status === "added" ? [SPEC] : [],
     asked: 1,
@@ -513,6 +873,111 @@ describe("audit --gaps --fix", () => {
     });
     await expect(run).rejects.toThrow("the backend went away");
     expect(out.join("").endsWith(gapsFixLines(summaryOf(gap, "added")))).toBe(true);
+  });
+
+  it("says how to finish a run that left bugs undecided, and exits 130 when a signal was why", async () => {
+    const gap = await gapOf(await checkout(), NUMERIC);
+    const left = { ...summaryOf(gap, "added"), undecided: 1 };
+    const finish = "Finish the run with: covergen audit --repo audit-gaps --resume /state/runs/j.json\n";
+    const capped = await command(reportOf([gap]), async () => left);
+    expect(capped.code).toBe(EXIT_OK);
+    expect(capped.out.endsWith(`${gapsFixLines(left)}${finish}`)).toBe(true);
+    const signals = fakeSignals();
+    const stopped = await command(
+      reportOf([gap]),
+      async () => {
+        signals.fire("SIGTERM");
+        return { ...left, aborted: "SIGTERM" };
+      },
+      {},
+      signals,
+    );
+    expect(stopped.code).toBe(EXIT_ABORTED);
+    expect(stopped.out.endsWith(`Journal: /state/runs/j.json\n${finish}`)).toBe(true);
+    // Nothing left, nothing to finish.
+    expect((await command(reportOf([gap]), async () => summaryOf(gap, "added"))).out).not.toContain("Finish the run with");
+  });
+
+  it("says how to finish a run that broke partway", async () => {
+    const gap = await gapOf(await checkout(), NUMERIC);
+    const out: string[] = [];
+    const run = auditCommand({
+      config,
+      repo: await checkout(),
+      log,
+      opts: opts(),
+      gaps: async () => reportOf([gap]),
+      gapsFix: async () => {
+        throw new GapsFixFailed(new Error("the backend went away"), { ...summaryOf(gap, "added"), undecided: 2 });
+      },
+      out: (t) => out.push(t),
+      abort: watchForAbort(fakeSignals().source),
+    });
+    await expect(run).rejects.toThrow("the backend went away");
+    expect(out.join("").endsWith("Finish the run with: covergen audit --repo audit-gaps --resume /state/runs/j.json\n")).toBe(true);
+  });
+
+  /** `covergen audit --resume <journal>` on a journal of the given kind, with every step stubbed. */
+  async function resumeCommand(kind: RunJournal["kind"] | "unreadable", over: Partial<AuditOpts> = {}) {
+    const repo = await checkout();
+    const path = join(repo.cwd, "journal.json");
+    if (kind === "unreadable") await writeFile(path, "not json");
+    else await writeJournal(path, { ...newJournal("audit-gaps", "j1"), ...(kind === undefined ? {} : { kind }) });
+    const gap = await gapOf(repo, NUMERIC);
+    const ran: string[] = [];
+    const seen: GapsFixArgs[] = [];
+    const out: string[] = [];
+    const code = auditCommand({
+      config,
+      repo,
+      log,
+      opts: { repo: "audit-gaps", limit: "0", deep: false, pr: false, minSavingsMs: "0", resume: path, ...over },
+      audit: async () => {
+        throw new Error("a resume must not audit");
+      },
+      gaps: async () => {
+        throw new Error("a resume must not list the gaps again");
+      },
+      gapsFix: async (args) => {
+        ran.push("gaps fix");
+        seen.push(args);
+        return summaryOf(gap, "added");
+      },
+      fix: async (args) => {
+        ran.push(`audit fix ${args.resume === path ? "resume" : "fresh"}`);
+        return { journal: path, status: "finished", rewritten: [], removed: [], kept: [], untouched: [], capped: false, tokens: 0 };
+      },
+      out: (t) => out.push(t),
+      err: () => undefined,
+      abort: watchForAbort(fakeSignals().source),
+    });
+    return { code, ran, seen, path, out };
+  }
+
+  it("finishes a gaps journal with --resume alone, without listing the gaps again", async () => {
+    const resumed = await resumeCommand("gaps", { maxFixes: "4" });
+    expect(await resumed.code).toBe(EXIT_OK);
+    expect(resumed.ran).toEqual(["gaps fix"]);
+    expect(resumed.seen[0]).toMatchObject({ resume: resumed.path, maxFixes: 4 });
+    expect(resumed.seen[0]?.report).toBeUndefined();
+    expect(resumed.out.join("")).toContain("1 test added");
+  });
+
+  it("leaves the resume of an audit --fix journal, of one with no kind and of an unreadable one to audit --fix", async () => {
+    for (const kind of ["audit", undefined, "unreadable"] as const) {
+      const resumed = await resumeCommand(kind);
+      expect(await resumed.code, String(kind)).toBe(EXIT_NONE_ACCEPTED);
+      expect(resumed.ran, String(kind)).toEqual(["audit fix resume"]);
+    }
+  });
+
+  it("refuses --pr with the resume of a gaps journal, and --gaps with --resume", async () => {
+    const withPr = await resumeCommand("gaps", { pr: true });
+    await expect(withPr.code).rejects.toThrow("--pr cannot be combined with --resume on an audit --gaps --fix journal");
+    expect(withPr.ran).toEqual([]);
+    const withGaps = await resumeCommand("gaps", { gaps: true });
+    await expect(withGaps.code).rejects.toThrow("finish a stopped --gaps --fix run with --resume <journal> alone");
+    expect(withGaps.ran).toEqual([]);
   });
 
   it("exits 1 with the reason when the run is refused", async () => {

@@ -18,12 +18,12 @@ pushed, so a push that fails leaves a journal `pr --from` can finish.
 | `--limit <n>` | Audit at most this many spec files, cheapest-value first. `0` (the default) audits every one. With `--gaps`: plant bugs in at most this many source files, highest-value first |
 | `--report <path>` | Write the JSON report to this path. The markdown always goes to `<repo>/.covergen/audit.md`, or `gaps.md` there with `--gaps` |
 | `--deep` | Plant bugs against every case, not only the ones the static pass flagged |
-| `--gaps` | List the planted bugs on covered lines that no test in the suite catches, instead of judging cases (see below). Alone it only reports. With `--fix` it adds a test for each bug it lists. Refused with `--resume`, `--pr` or `--deep` |
+| `--gaps` | List the planted bugs on covered lines that no test in the suite catches, instead of judging cases (see below). Alone it only reports. With `--fix` it adds a test for each bug it lists. Refused with `--resume`, `--pr` or `--deep`: a stopped `--gaps --fix` run is finished with `--resume <journal>` alone |
 | `--pr` | The go-ahead to open a draft PR. Alone: cut the cases that catch nothing and cover nothing unique, and open a PR proposing it. With `--fix`: open the PR for the rewrites and removals the run made |
 | `--min-savings-ms <n>` | Leave a case alone unless cutting it gives back at least this many ms per run |
 | `--fix` | Rewrite the weak cases and remove the redundant ones in the checkout. Calls the generator backend. Opens no PR unless `--pr` is given too |
-| `--max-fixes <n>` | With `--fix`, rewrite at most this many cases per run (default 10), counted across a resume |
-| `--resume <journal>` | Finish an `--fix` run a signal or a crash stopped, from its journal, without auditing again. Implies `--fix` |
+| `--max-fixes <n>` | With `--fix`, rewrite at most this many cases per run (default 10), counted across a resume. With `--gaps --fix`, ask about at most this many bugs, counted the same way |
+| `--resume <journal>` | Finish an `--fix` or `--gaps --fix` run a signal, a ceiling or a crash stopped, from its journal, without auditing or listing the gaps again. The journal says which kind of run it was. Implies `--fix` |
 
 The unit of judgment is the test case (an `it`/`test` block, a Go `TestXxx`, a
 pytest function), not the file; file totals are derived from it. vitest, jest,
@@ -146,13 +146,19 @@ Things to know when reading it:
   be in it. A signal and a hard kill are covered in "Killing a run".
 
 `--gaps --fix` goes on to write tests for that list. It takes the bugs in report
-order and asks the generator backend once for each: one new test case that passes
+order and asks the generator backend for each: one new test case that passes
 on the code as it is and fails with that bug planted. The case is kept only when
 all of this holds, checked in this order:
 
 - it breaks none of the rules every generated test follows;
 - it adds exactly one case, under a name no other case in the file has, and every
   case that was there keeps its name;
+- it names no focus or skip spelling (`it.only`, `describe.only`, `fit`,
+  `test.skip`, `#[ignore]` and the like), read as text, and it adds nothing
+  outside its one case: no import, no setup hook, no call at the top of the
+  file and no block around the case. Code outside the case runs under every
+  name filter, so the check on existing cases further down would count it for
+  each of them and could not see them silenced;
 - the runner's own check on the file and the repo's `validate` commands pass;
 - the new case passes `gate.k` times alone;
 - it fails with the bug planted, and not because nothing compiled;
@@ -163,16 +169,23 @@ all of this holds, checked in this order:
   filter also runs the new case, for instance through the name of a block
   around it;
 - each case the file already had, run alone by name, still covers every source
-  line it covered without the new case, and still passes if it passed. A reply
-  that focuses the file on itself (`it.only`, `describe.only` and the like)
-  fails this, because the other cases stop covering anything;
+  line it covered without the new case, and still passes if it passed. This
+  stands behind the list of spellings above, which cannot be complete: a reply
+  that focuses the file on itself under a spelling the list does not know
+  still fails here, because the other cases stop covering anything;
 - the whole suite passes with it in place and covers every source line it covered
   before.
 
 A new covered line is never required, which is the difference from `run` and
 `sweep`: they still refuse a test that covers no new line. An accepted case is
 appended to the spec file the config names for that source. A refused one leaves
-that file byte for byte as it was and is reported once, with no repair round.
+that file byte for byte as it was and goes back to the generator with the reason,
+up to `gate.max_repair_rounds` times. Each reason has its own message: for a test
+that passed with the bug planted it names the line and the edit and says the test
+passed on both versions. A rule violation, a source that changed while the reply
+was on its way and a planted run that timed out are not sent back. A bug whose
+replies were all refused is reported once, with the last verdict and the number
+of replies.
 Before a call is spent on the next bug, it is planted against the tests the run
 has already added, and when one of them fails the bug is marked caught for free.
 The command prints one line per bug: `added`, `caught by an added test`, `refused`
@@ -182,8 +195,9 @@ Things to know:
 
 - It refuses to start when a spec file it would write has uncommitted changes, when
   the runner cannot run one case by name, or when the suite fails with nothing added.
-- `--max-fixes` caps the bugs asked about (default 10). The ceilings
-  `sweep.max_tokens_per_run` and `sweep.max_minutes` are checked between bugs.
+- `--max-fixes` caps the bugs asked about (default 10), counted across a resume.
+  The ceilings `sweep.max_tokens_per_run` and `sweep.max_minutes` are checked
+  between bugs, so a bug in hand finishes its repair rounds first.
 - A bug whose line changed since the list was made is reported and skipped. So is
   one whose source has no spec file yet, or keeps its tests inside the source file.
 - Some bugs change nothing a test could see. Those end as refused, which is not an
@@ -201,16 +215,50 @@ Things to know:
   that far.
 - If the run breaks partway, the lines for the bugs already decided are printed
   before the error, since the tests already added are in the checkout.
+- The focus and skip check reads text, so it can refuse a harmless reply: a case
+  that calls a function of its own named `fit(`, say. The model is told why and
+  asked again.
+- A case that cannot be bounded as one block (a one-line Ruby brace block, a Rust
+  case under four or more attribute lines) is refused as `outside_case`, since
+  nothing then shows the reply is only that case.
 - On a signal the spec and the source in hand are put back and the tests already
-  added stay. Nothing is committed, journaled or pushed, so there is no `--resume`
-  and no `--pr` for it yet: commit the new tests yourself.
+  added stay. Nothing is committed or pushed, and there is no `--pr` for it yet:
+  commit the new tests yourself. `covergen pr --from` refuses such a journal and
+  says so.
 
-`npm run demo:gaps` shows both on `fixtures/audit-gaps`, with the real vitest and no
-model: one bug listed, one test added from a replayed reply, then no bug listed
-and the same coverage.
+Finishing a stopped run. Every decision is written to a journal as it is made,
+`<repo>/.covergen/runs/<id>.json`, with the gaps report beside it as
+`<id>.gaps.json`. Each bug decided has an entry under `added`: the spec, the case
+name, the bug's id and line fingerprint, how many replies it took, the status
+(`added`, `caught`, `refused` or `not_tried`), the passes, and the verdict and
+reason when refused. The command prints the journal's path, and when bugs are
+left without a decision (a signal, a ceiling, `--max-fixes`, a crash) it prints
+the line that finishes the run:
+
+```sh
+covergen audit --repo <name> --resume <journal>
+```
+
+A resume does not list the gaps again and does not ask about a bug that has a
+decision. It goes on with the rest, against the tests already added. It refuses,
+naming the file, when a spec the run wrote or read, or a source it read, has
+changed since or is gone. Both are compared over raw bytes, so a whitespace
+edit counts: a case is added at a place in the file and a bug is planted again
+by its line. A bug that was in hand when the run stopped has no entry and is
+asked about again from its first reply. A run stopped while the gaps were still
+being listed wrote no journal, and starts again.
+
+`npm run demo:gaps` shows all of it on `fixtures/audit-gaps`, with the real vitest
+and no model: two bugs listed; a test added for the first from one replayed
+reply; the second bug's first reply passes without catching it, goes back with
+the reason, and its second reply is added; the same run on a second copy stopped
+by a signal after its first decision and finished with `--resume`, ending with
+the same spec files and journal entries; then no bug listed and the same
+coverage.
 
 What it spends: plain `audit`, `--gaps` and `--pr` call no model. `--gaps --fix` calls
-the generator backend at most once per listed bug. `--fix` calls the
+the generator backend once per listed bug plus up to `gate.max_repair_rounds`
+repairs, for at most `--max-fixes` bugs. `--fix` calls the
 generator backend once per rewrite plus up to `gate.max_repair_rounds` repairs,
 at most `--max-fixes` rewrites per run, under the run-wide ceilings
 `sweep.max_tokens_per_run` and `sweep.max_minutes`, checked between cases. A

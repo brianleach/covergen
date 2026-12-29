@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { hashCode } from "./generate.js";
-import { repairLoop, repairMessage } from "./repair.js";
+import { GAP_SHARED_ROUNDS, GAP_UNREPAIRED, gapRepairMessage, repairLoop, repairMessage, type GapRepairCandidate } from "./repair.js";
 import type { Candidate, CoverageDelta, GateResult, RunResult } from "./types.js";
 
 const segment = {
@@ -411,3 +411,64 @@ describe("repairLoop", () => {
     expect(msg).toBe("Return the full corrected test in exactly one fenced code block, and nothing else.");
     expect(msg).not.toContain("no-sleep: uses sleep");
   });
+
+describe("gapRepairMessage", () => {
+  const candidate: GapRepairCandidate = {
+    spec: "src/parking.test.ts",
+    bug: { path: "src/parking.ts", line: 5, description: "numeric: 20 to 21", text: "if (fee > 20) return 20;", edited: "  if (fee > 21) return 20;" },
+  };
+  const ONE = "Return the one new test case again, corrected, in exactly one fenced code block, and nothing else.";
+  const say = (status: string, error?: string): string => gapRepairMessage(candidate, { status, error });
+
+  it("names the line and the edit, and says the test passed on both versions, on bug_missed", () => {
+    expect(say("bug_missed", "the test still passed with the bug planted")).toBe(
+      [
+        "That test passed on both versions of the code, so it does not catch the bug. The bug is on line 5 of src/parking.ts, numeric: 20 to 21:",
+        "",
+        "```",
+        "if (fee > 20) return 20;",
+        "```",
+        "",
+        "becomes",
+        "",
+        "```",
+        "if (fee > 21) return 20;",
+        "```",
+        "",
+        "Pick an input for which those two lines give different results, and assert on the exact result the line as it is gives.",
+        ONE,
+      ].join("\n"),
+    );
+  });
+
+  it.each([
+    ["bug_not_compiled", "SyntaxError: Unexpected token", ["With the bug planted on line 5 of src/parking.ts the test run did not build", "```\nSyntaxError: Unexpected token\n```", "fail on an assertion with the bug planted"]],
+    ["build_failed", "TS2304: Cannot find name 'fee'", ["That test did not build. The runner said:", "```\nTS2304: Cannot find name 'fee'\n```", "Use only what src/parking.test.ts already imports or declares."]],
+    ["test_failed", "expected 21 to be 20", ["That test built but failed on the code as it is.", "```\nexpected 21 to be 20\n```", "The code as it is is correct"]],
+    ["flaky", "failed on run 2", ["passed once and then failed on a repeat run", "```\nfailed on run 2\n```", "Remove the source of nondeterminism"]],
+    ["not_one_case", "the file gained 2", ["That reply was not one new case that can be run alone: the file gained 2.", "Add exactly one case, change no existing one"]],
+    ["outside_case", "1 line of the reply is not part of the case", ["That reply put code outside its one test case: 1 line of the reply is not part of the case.", "Nothing may be added to src/parking.test.ts but the case itself"]],
+    ["focused_or_skipped", "the reply has `it.only`", ["That reply focuses or skips a test: the reply has `it.only`.", "Write a plain test case."]],
+    ["cases_silenced", 'the existing case "a" no longer runs as it did', ['another case in src/parking.test.ts stopped running as it did: the existing case "a" no longer runs as it did.', "Leave every other case exactly as it was"]],
+    ["suite_broken", "1 failed", ["That test passes alone, but with it in place the whole suite fails.", "```\n1 failed\n```", "Undo anything the case changes before it ends"]],
+    ["coverage_lost", "the suite no longer covers src/parking.ts:3", ["the suite stopped running lines it ran before: the suite no longer covers src/parking.ts:3.", "must not change which other tests run"]],
+  ] as const)("has a message of its own for %s", (status, error, parts) => {
+    const message = say(status, error);
+    for (const part of parts) expect(message).toContain(part);
+    expect(message.endsWith(ONE)).toBe(true);
+    // No two reasons share a message.
+    expect(message).not.toBe(say("bug_missed", error));
+    expect(message).not.toBe(ONE);
+  });
+
+  it("gives each reason a different message, and falls back to the one-block instruction for any other", () => {
+    const reasons = ["bug_missed", "bug_not_compiled", "build_failed", "test_failed", "flaky", "not_one_case", "outside_case", "focused_or_skipped", "cases_silenced", "suite_broken", "coverage_lost"];
+    expect(new Set(reasons.map((status) => say(status, "why"))).size).toBe(reasons.length);
+    expect(say("something_else", "why")).toBe(ONE);
+  });
+
+  it("never repairs what a rewrite is never repaired from, and gives flaky one round", () => {
+    expect(GAP_UNREPAIRED).toEqual(["rule_violation", "tautological", "declaration_snapshot", "os_specific", "source_moved", "not_judged"]);
+    expect(GAP_SHARED_ROUNDS).toEqual([["flaky"]]);
+  });
+});
