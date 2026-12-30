@@ -18,8 +18,8 @@ pushed, so a push that fails leaves a journal `pr --from` can finish.
 | `--limit <n>` | Audit at most this many spec files, cheapest-value first. `0` (the default) audits every one. With `--gaps`: plant bugs in at most this many source files, highest-value first |
 | `--report <path>` | Write the JSON report to this path. The markdown always goes to `<repo>/.covergen/audit.md`, or `gaps.md` there with `--gaps` |
 | `--deep` | Plant bugs against every case, not only the ones the static pass flagged |
-| `--gaps` | List the planted bugs on covered lines that no test in the suite catches, instead of judging cases (see below). Alone it only reports. With `--fix` it adds a test for each bug it lists. Refused with `--resume`, `--pr` or `--deep`: a stopped `--gaps --fix` run is finished with `--resume <journal>` alone |
-| `--pr` | The go-ahead to open a draft PR. Alone: cut the cases that catch nothing and cover nothing unique, and open a PR proposing it. With `--fix`: open the PR for the rewrites and removals the run made |
+| `--gaps` | List the planted bugs on covered lines that no test in the suite catches, instead of judging cases (see below). Alone it only reports. With `--fix` it adds a test for each bug it lists, and with `--fix --pr` it opens a draft PR for those tests. Refused with `--resume` or `--deep`, and with `--pr` unless `--fix` is there too: a stopped `--gaps --fix` run is finished with `--resume <journal>` alone |
+| `--pr` | The go-ahead to open a draft PR. Alone: cut the cases that catch nothing and cover nothing unique, and open a PR proposing it. With `--fix`: open the PR for the rewrites and removals the run made. With `--gaps --fix`, or with `--resume` on its journal: open the PR for the tests the run added |
 | `--min-savings-ms <n>` | Leave a case alone unless cutting it gives back at least this many ms per run |
 | `--fix` | Rewrite the weak cases and remove the redundant ones in the checkout. Calls the generator backend. Opens no PR unless `--pr` is given too |
 | `--max-fixes <n>` | With `--fix`, rewrite at most this many cases per run (default 10), counted across a resume. With `--gaps --fix`, ask about at most this many bugs, counted the same way |
@@ -222,16 +222,47 @@ Things to know:
   case under four or more attribute lines) is refused as `outside_case`, since
   nothing then shows the reply is only that case.
 - On a signal the spec and the source in hand are put back and the tests already
-  added stay. Nothing is committed or pushed, and there is no `--pr` for it yet:
-  commit the new tests yourself. `covergen pr --from` refuses such a journal and
-  says so.
+  added stay. Nothing is committed or pushed unless `--pr` is given.
+
+The pull request. `--gaps --fix --pr` opens a draft PR for the tests the run
+added, and `covergen pr --from <journal>` opens the same one later: both build
+it from the journal alone, through one function, so no gate is run again and no
+model is called. Only the spec files the run added a case to are committed. The
+title is `covergen audit: N tests added for bugs the suite missed in <repo>`,
+and the body says, in this order:
+
+- how many planted bugs the suite passed with, and how many it fails on now;
+- one table row per added test: its spec, its name, the source line, the edit it
+  catches and its passes, then any bug an added test already catches;
+- that line coverage is unchanged, or by how many lines it rose;
+- the bugs still missed, each with the reason: asked about with no reply kept,
+  not asked about, or left without a decision;
+- that some planted bugs change nothing a test could see.
+
+Things to know about it:
+
+- `--gaps --pr` without `--fix` is refused: a listing has no test to open one
+  with. A run that added no test opens nothing and says so, and so does
+  `pr --from` on its journal.
+- A spec that changed since the run wrote it, or is gone, is refused, by raw
+  bytes as on a resume. A spec the run only read is not checked: it is not in
+  the PR.
+- `sweep.pr_max_lines` and `--pr-max-lines` apply. A spec counts as the lines of
+  the cases added to it, not as the whole file, since those are what is read.
+- A run a signal stopped opens no PR: finish it with `--resume <journal> --pr`,
+  or open what it added with `pr --from`. A run a ceiling or `--max-fixes`
+  stopped does open one, for the tests it added. Opening a PR moves those tests
+  onto its branch, so that journal cannot be resumed afterwards: list the bugs
+  that are left with `--gaps --fix` again once the PR is merged.
 
 Finishing a stopped run. Every decision is written to a journal as it is made,
 `<repo>/.covergen/runs/<id>.json`, with the gaps report beside it as
 `<id>.gaps.json`. Each bug decided has an entry under `added`: the spec, the case
-name, the bug's id and line fingerprint, how many replies it took, the status
-(`added`, `caught`, `refused` or `not_tried`), the passes, and the verdict and
-reason when refused. The command prints the journal's path, and when bugs are
+name, the bug's id and line fingerprint, its source line and edit, how many
+replies it took, the status (`added`, `caught`, `refused` or `not_tried`), the
+passes and the lines added, and the verdict and reason when refused. The journal
+also holds how many bugs were listed and how many source lines the suite covered
+before and after, which is what the PR body is written from. The command prints the journal's path, and when bugs are
 left without a decision (a signal, a ceiling, `--max-fixes`, a crash) it prints
 the line that finishes the run:
 
@@ -253,8 +284,10 @@ and no model: two bugs listed; a test added for the first from one replayed
 reply; the second bug's first reply passes without catching it, goes back with
 the reason, and its second reply is added; the same run on a second copy stopped
 by a signal after its first decision and finished with `--resume`, ending with
-the same spec files and journal entries; then no bug listed and the same
-coverage.
+the same spec files and journal entries; the title, files and body of the PR
+for the added tests, built from the journal and not opened; then no bug listed
+and the same coverage. `src/fixtures.test.ts` runs the same steps with the real
+`go test` and `pytest` on `fixtures/gaps-go` and `fixtures/gaps-pytest`.
 
 What it spends: plain `audit`, `--gaps` and `--pr` call no model. `--gaps --fix` calls
 the generator backend once per listed bug plus up to `gate.max_repair_rounds`

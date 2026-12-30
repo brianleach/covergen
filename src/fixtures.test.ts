@@ -16,19 +16,24 @@ import { join, resolve } from "node:path";
 import pino from "pino";
 import { beforeAll, describe, expect, it } from "vitest";
 import { replayGenerator, type ReplayCall } from "../fixtures/audit-fix/replay.js";
+import { replayGenerator as replayGapReplies } from "../fixtures/audit-gaps/replay.js";
 import { entriesOf, probeFailure } from "../scripts/audit-cases-demo.js";
 import { watchForAbort, type SignalSource } from "./abort.js";
 import { runAudit, type AuditReport } from "./audit.js";
 import { auditFixLines, planFixes, runAuditFix, type AuditFixSummary } from "./audit-fix.js";
 import { findRepo, loadConfig } from "./config.js";
-import { readJournal, type RunJournal } from "./journal.js";
+import { runGaps } from "./gaps.js";
+import { gapsFixLines, runGapsFix, type GapsFixArgs } from "./gaps-fix.js";
+import { gapsFixBody, readJournal, type RunJournal } from "./journal.js";
 import { diffCoverage, discardCoverageDir, readLcov } from "./lcov.js";
 import { createLimits } from "./limits.js";
 import { createLogger, type Logger } from "./logger.js";
+import type { openDraftPrs } from "./pr.js";
 import { planRemovals, proveRemoval } from "./removal.js";
 import { ruleViolations } from "./rules.js";
 import { getRunner } from "./runners/index.js";
 import { buildSegments } from "./segments.js";
+import { openPrFromJournal } from "./sweep.js";
 import type { RepoConfig, TestCase } from "./types.js";
 
 const CONFIG = resolve(import.meta.dirname, "..", "fixtures", "covergen.fixtures.yaml");
@@ -818,4 +823,119 @@ describe("audit --fix on the audit-pytest fixture", () => {
     },
     300_000,
   );
+});
+
+/**
+ * `audit --gaps --fix --pr` on a go and a pytest suite with the real runner and
+ * a replayed generator, so no model is called: the one bug the suite misses is
+ * listed, the replayed test for it is kept by the gap gate, the bug is gone
+ * from the next listing, and the PR is built from the journal. The PR step is
+ * a stand-in that records what it was asked to open, so nothing is pushed.
+ */
+describe("audit --gaps --fix on a second and a third runner", () => {
+  const git = onPath("git") ? undefined : "`git --version` failed: the fix run needs a committed copy";
+  const GIT_ENV = {
+    ...process.env,
+    GIT_AUTHOR_NAME: "covergen test",
+    GIT_AUTHOR_EMAIL: "test@example.invalid",
+    GIT_COMMITTER_NAME: "covergen test",
+    GIT_COMMITTER_EMAIL: "test@example.invalid",
+  };
+  const log = createLogger({ level: "silent" });
+
+  const cases = [
+    {
+      name: "gaps-go",
+      missing: !hasGo() ? "hasGo: `go version` failed" : git,
+      source: "shipping.go",
+      line: 9,
+      spec: "shipping_test.go",
+      added: "TestFeeOfExactlyTwentyOneIsCapped",
+      planted: 7,
+    },
+    {
+      name: "gaps-pytest",
+      missing: !hasPytestCov("gaps-pytest") ? "hasPytestCov: `python3 -m pytest --version --version` lists no pytest-cov" : git,
+      source: "src/library/fines.py",
+      line: 6,
+      spec: "tests/library/test_fines.py",
+      added: "test_a_fine_of_exactly_21_is_capped",
+      planted: 12,
+    },
+  ];
+
+  for (const c of cases) {
+    const run = c.missing ? it.skip : it;
+    run(
+      `lists the bug ${c.name} misses, adds the replayed test for it, lists none after, and builds the PR from the journal${c.missing ? ` (skipped: ${c.missing})` : ""}`,
+      async () => {
+        const fixture = findRepo(config, c.name);
+        const dir = mkdtempSync(join(tmpdir(), `covergen-${c.name}-`));
+        try {
+          cpSync(fixture.cwd, dir, { recursive: true, filter: (src) => !/[\\/](replies|__pycache__|\.covergen)$/.test(src) });
+          writeFileSync(join(dir, ".gitignore"), ".covergen/\n__pycache__/\n.coverage\n");
+          for (const args of [["init", "--quiet"], ["add", "-A"], ["-c", "commit.gpgsign=false", "commit", "--quiet", "--no-verify", "-m", "fixture"]]) {
+            const res = spawnSync("git", args, { cwd: dir, encoding: "utf8", env: GIT_ENV });
+            if (res.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${res.stderr}`);
+          }
+          const repo: RepoConfig = { ...fixture, root: dir, cwd: dir };
+          const original = readFileSync(join(dir, c.spec), "utf8");
+          const gaps = () => runGaps({ config, repo, log, limit: 0, limits: createLimits({}) });
+
+          const before = await gaps();
+          const bug = `${c.source}#m${c.line}-numeric`;
+          expect(before.gaps.map((g) => g.id)).toEqual([bug]);
+          expect(before).toMatchObject({ planted: c.planted, caught: c.planted - 1 });
+          expect(before.coverage.covered).toBe(before.coverage.total);
+
+          const replay = replayGapReplies(join(fixture.cwd, "replies"));
+          const fixed = await runGapsFix({
+            config,
+            repo,
+            log,
+            report: before,
+            limits: createLimits({}),
+            maxFixes: 10,
+            generators: { generator: replay, repairer: replay } as unknown as GapsFixArgs["generators"],
+          });
+          expect(fixed.outcomes.map((o) => [o.status, o.case]), gapsFixLines(fixed)).toEqual([["added", c.added]]);
+          expect(replay.calls).toEqual([`line ${c.line} of ${c.source}, numeric: 20 to 21.`]);
+          const text = readFileSync(join(dir, c.spec), "utf8");
+          expect(text.startsWith(original.trimEnd())).toBe(true);
+          expect(text).toContain(c.added);
+          expect(readFileSync(join(dir, c.source), "utf8")).toBe(readFileSync(join(fixture.cwd, c.source), "utf8"));
+
+          const journal = await readJournal(fixed.journal);
+          expect(journal).toMatchObject({ kind: "gaps", status: "finished", gapsListed: 1 });
+          expect(journal.added).toMatchObject([{ status: "added", spec: c.spec, case: c.added, bug, source: c.source, line: c.line, edit: "numeric: 20 to 21", attempts: 1, passes: config.gate.k }]);
+          expect(journal.suiteLines?.after).toBe(journal.suiteLines?.before);
+
+          const asked: Parameters<typeof openDraftPrs>[0][] = [];
+          const urls = await openPrFromJournal({
+            config,
+            repo,
+            journal,
+            path: fixed.journal,
+            log,
+            openPr: async (a) => {
+              asked.push(a);
+              return ["https://example.invalid/pull/1"];
+            },
+          });
+          expect(urls).toEqual(["https://example.invalid/pull/1"]);
+          expect(asked).toHaveLength(1);
+          expect(asked[0]).toMatchObject({ files: [c.spec], title: `covergen audit: 1 test added for bugs the suite missed in ${c.name}`, body: gapsFixBody(journal) });
+          expect(asked[0]?.body).toContain(`| ${c.spec} | ${c.added} | ${c.source}:${c.line} | numeric: 20 to 21 | ${config.gate.k} of ${config.gate.k} |`);
+          expect(asked[0]?.body).toContain("Line coverage is unchanged");
+
+          const after = await gaps();
+          expect(after.gaps).toEqual([]);
+          expect(after).toMatchObject({ planted: c.planted, caught: c.planted });
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      },
+      600_000,
+    );
+  }
 });

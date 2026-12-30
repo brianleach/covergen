@@ -20,8 +20,8 @@ covergen baseline  --repo <name> [--top <n>] [--scope <sources|all>]
 covergen audit     --repo <name> [--limit <n>] [--report <path>] [--deep] [--pr]
                    [--min-savings-ms <n>] [--fix] [--max-fixes <n>] [--resume <journal>]
 covergen audit     --repo <name> --gaps [--limit <n>] [--report <path>]
-covergen audit     --repo <name> --gaps --fix [--max-fixes <n>] [--limit <n>] [--report <path>]
-covergen audit     --repo <name> --resume <journal>      # finishes an --fix or a --gaps --fix run
+covergen audit     --repo <name> --gaps --fix [--pr] [--max-fixes <n>] [--limit <n>] [--report <path>]
+covergen audit     --repo <name> --resume <journal> [--pr]   # finishes an --fix or a --gaps --fix run
 covergen pr        --from <journal> [--pr-max-lines <n>]
 covergen explore   --repo <name> [--dry-run] [--limit <n>] [--max-pages <n>] [--max-clicks <n>]
                    [--show-prompt]
@@ -133,6 +133,7 @@ FAIL. `audit` exits `0` when it flagged at least one case and `2` when it flagge
 with `--gaps`, `0` when it listed at least one bug, `2` when it listed none, and `1` when
 the suite started failing by itself or a source was edited during the run; with
 `--gaps --fix`, `0` when it added at least one test and `2` when it added none, a resumed
-run's earlier tests included, and `130` on a signal, after the line that finishes the run. `run` and
+run's earlier tests included, and `130` on a signal, after the line that finishes the run
+(with `--pr`, the code that names the signal, as for `audit --fix --pr`). `run` and
 `sweep` print a PR body to stdout and also write it to
 `<repo>/.covergen/last-run.md`.

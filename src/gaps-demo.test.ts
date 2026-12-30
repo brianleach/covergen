@@ -30,6 +30,9 @@ describe("the gaps demo", () => {
     // The second bug's first reply passed with the bug planted, and the message that sent it back says so.
     expect(run.whole.added[1]).toMatchObject({ bug: MISSED_PERMIT, spec: PERMIT_SPEC, case: ADDED_PERMIT, status: "added", attempts: 2 });
     expect(run.killed.calls).toHaveLength(1);
+    // The body is the journal's and nothing else's, and it names no path outside the copy.
+    expect(run.pr.body).not.toContain("covergen-gaps-demo-");
+    expect(run.pr.body).not.toContain("\u2014");
     expect(run.resumed.calls).toHaveLength(2);
 
     const emptyRun: FixRun = { fix: { ...run.whole.fix, outcomes: [], calls: 0, undecided: 0, aborted: undefined }, added: [], status: "running", calls: [], specs: {}, sources: {} };
@@ -38,6 +41,7 @@ describe("the gaps demo", () => {
       whole: emptyRun,
       killed: emptyRun,
       resumed: { ...emptyRun, calls: ["x"], added: [run.whole.added[0] as never], specs: { [SPEC]: "" }, fix: { ...emptyRun.fix, outcomes: [run.whole.fix.outcomes[0] as never], calls: 1, undecided: 1 } },
+      pr: { files: [], title: "", body: "", opened: 0 },
       after: { ...run.after, gaps: run.report.gaps },
     };
     expect(missingOutcomes(broken)).toEqual([
@@ -58,6 +62,12 @@ describe("the gaps demo", () => {
       "the resumed run ends with the same spec files as the whole one",
       "the resumed run ends with the same journal entries as the whole one",
       "the resumed run reports what the whole one reports",
+      "one pull request built, holding the two changed specs and nothing else",
+      "the pull request titled by the tests it adds",
+      "the body says how many bugs were missed and how many are caught now",
+      "the body has one line per added test: spec, name, source line, edit and passes",
+      "the body says line coverage is unchanged",
+      "the body says no bug is still missed, and that some planted bugs cannot be seen",
       "no bug missed with the added tests",
       "coverage unchanged",
       ...SOURCES.map((path) => `${path} put back`),

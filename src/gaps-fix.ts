@@ -18,7 +18,8 @@
  * Every decision is journaled as it is made, beside a copy of the gaps report,
  * so a run stopped by a signal or a ceiling is finished with `--resume`: the
  * gaps are not listed again and no decided bug is asked about twice. Nothing is
- * branched or pushed. The spec and the source the gate changes are guarded, so
+ * branched or pushed here: a PR is opened from the journal, by `--pr` or by
+ * `covergen pr --from`. The spec and the source the gate changes are guarded, so
  * a signal puts them back and the tests already added stay. The run-wide
  * ceilings are checked between gaps.
  */
@@ -28,6 +29,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { plant, snapshot, stoppable, stoppableGenerators, Stopped, watched, type AbortWatch } from "./abort.js";
 import { sourceLines } from "./audit.js";
+import { countLines } from "./chunk.js";
 import { stateDirFor, type Config } from "./config.js";
 import { evaluateAddedCase, type GapGateResult, type GapGateStatus } from "./gap-gate.js";
 import type { Gap, GapsReport } from "./gaps.js";
@@ -279,7 +281,7 @@ async function fixGaps(args: GapsFixArgs, watch: AbortWatch): Promise<GapsFixSum
     const specs = [...new Set(report.gaps.map(specOf))];
     const dirty = await dirtySpecs(repo, specs, exec);
     if (dirty.length > 0) throw new GapsFixRefused(`uncommitted changes on ${dirty.join(", ")}: commit or stash them and run the audit again`);
-    journal = { ...newJournal(repo.name, journalId(args.now), args.now), kind: "gaps", added: [], specHashes: {}, specHashKind: "raw", sourceHashes: {}, sourceHashKind: "raw" };
+    journal = { ...newJournal(repo.name, journalId(args.now), args.now), kind: "gaps", added: [], gapsListed: report.gaps.length, specHashes: {}, specHashKind: "raw", sourceHashes: {}, sourceHashKind: "raw" };
     path = journalPath(stateDir, journal.id);
     const head = await exec("git", ["rev-parse", "HEAD"], repo.root);
     if (head.exitCode === 0) journal.baseSha = head.stdout.trim();
@@ -345,7 +347,17 @@ async function fixGaps(args: GapsFixArgs, watch: AbortWatch): Promise<GapsFixSum
   /** The decision on one gap, or the reason it was left for the next run. */
   const fixOne = async (gap: Gap, suiteBefore: { lines: Set<string> }): Promise<AddedEntry | string> => {
     const spec = specOf(gap);
-    const entry = (rest: Pick<AddedEntry, "status"> & Partial<AddedEntry>): AddedEntry => ({ spec, bug: gap.id, fingerprint: gap.fingerprint, attempts: 0, ...rest });
+    const entry = (rest: Pick<AddedEntry, "status"> & Partial<AddedEntry>): AddedEntry => ({
+      spec,
+      bug: gap.id,
+      fingerprint: gap.fingerprint,
+      attempts: 0,
+      // What a PR body says about the bug, so it is built from the journal with no report.
+      source: gap.path,
+      line: gap.line,
+      edit: gap.description,
+      ...rest,
+    });
     const replant = async (): Promise<ReplantedMutant | undefined> => (await mutantsById(repo, [gap.id], { [gap.id]: gap.fingerprint })).mutants[0];
     const bug = await replant();
     if (!bug) return entry({ status: "not_tried", reason: "the source moved since the report, so the bug could not be planted again; run --gaps again" });
@@ -455,7 +467,7 @@ async function fixGaps(args: GapsFixArgs, watch: AbortWatch): Promise<GapsFixSum
     writeFileSync(join(repo.cwd, spec), spliceBlock(specText, candidate.code, repo.runner));
     added.push({ spec, case: result.caseName });
     if (result.suiteLines) suiteBefore.lines = result.suiteLines;
-    return entry({ status: "added", case: result.caseName, attempts: candidate.attempts, passes: config.gate.k });
+    return entry({ status: "added", case: result.caseName, attempts: candidate.attempts, passes: config.gate.k, lines: countLines(candidate.code) });
   };
 
   const summarize = (): GapsFixSummary => {
@@ -508,6 +520,8 @@ async function fixGaps(args: GapsFixArgs, watch: AbortWatch): Promise<GapsFixSum
           const map = await readLcov(run.lcovPath, { cwd: repo.cwd });
           await discardCoverageDir(run.lcovPath);
           suiteBefore = { lines: sourceLines(repo, map) };
+          // A resume measures the suite with the earlier tests in it, so the first measurement stands as the one before.
+          journal.suiteLines = { before: journal.suiteLines?.before ?? suiteBefore.lines.size, after: suiteBefore.lines.size };
         }
         const outcome = await fixOne(gap, suiteBefore);
         if (typeof outcome === "string") {
@@ -516,7 +530,10 @@ async function fixGaps(args: GapsFixArgs, watch: AbortWatch): Promise<GapsFixSum
         }
         entries.push(outcome);
         decided.add(gap.id);
-        if (outcome.status === "added") specHashes[outcome.spec] = (await sourceFileHash(repo.cwd, outcome.spec)) ?? null;
+        if (outcome.status === "added") {
+          specHashes[outcome.spec] = (await sourceFileHash(repo.cwd, outcome.spec)) ?? null;
+          journal.suiteLines = { before: journal.suiteLines?.before ?? suiteBefore.lines.size, after: suiteBefore.lines.size };
+        }
         // Written before the decision is announced, so a run killed on that line can be finished from it.
         await note();
         log.info({ repo: repo.name, gap: gap.id, status: outcome.status }, "gap decided");

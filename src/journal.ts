@@ -177,6 +177,16 @@ export interface AddedEntry {
   passes?: number;
   /** Why it was refused or not tried. */
   reason?: string;
+  /**
+   * The bug's source file, its line and the edit planted there, from the gaps
+   * report, so a PR body needs no report. Absent on a journal written before
+   * they were recorded, which names the bug by its id instead.
+   */
+  source?: string;
+  line?: number;
+  edit?: string;
+  /** Lines of the added case, which is what a reviewer reads of its spec. Set on added. */
+  lines?: number;
 }
 
 export interface RunJournal {
@@ -207,6 +217,13 @@ export interface RunJournal {
   gapsReport?: string;
   /** Gaps only: every planted bug the run decided, in the order it decided them. */
   added?: AddedEntry[];
+  /** Gaps only: how many bugs the gaps report listed, decided or not. */
+  gapsListed?: number;
+  /**
+   * Gaps only: source lines the whole suite covered before the run added
+   * anything and with every test it added, as counts of distinct lines.
+   */
+  suiteLines?: { before: number; after: number };
   /**
    * Gaps only: "raw" when `specHashes` are over raw bytes, as a gaps run writes
    * them. Absent on an audit journal, whose spec hashes collapse whitespace.
@@ -406,6 +423,24 @@ export async function driftedGapsFiles(cwd: string, journal: RunJournal): Promis
   return out;
 }
 
+/** Tests an `audit --gaps --fix` run added, each one a case in a spec. */
+export const addedTests = (journal: RunJournal): AddedEntry[] => (journal.added ?? []).filter((e) => e.status === "added");
+
+/**
+ * Why each spec a gaps journal added a case to can no longer be trusted, empty
+ * when they all can. Only these go into a PR, so a spec the run read and left
+ * alone is not checked here.
+ */
+export async function driftedGapsSpecs(cwd: string, journal: RunJournal): Promise<string[]> {
+  const out: string[] = [];
+  for (const spec of new Set(addedTests(journal).map((e) => e.spec))) {
+    const now = await sourceFileHash(cwd, spec);
+    if (now === undefined) out.push(`${spec} is gone from the checkout`);
+    else if (now !== journal.specHashes?.[spec]) out.push(`${spec} has changed since the run wrote it`);
+  }
+  return out;
+}
+
 /**
  * Specs whose latest journal entry carries no specHash, so the only thing that
  * can be checked about them is that the file still exists. Journals written
@@ -427,6 +462,7 @@ export function unopened(journal: RunJournal): RunJournal {
     accepted: left(journal.accepted),
     ...(journal.rewritten && { rewritten: left(journal.rewritten) }),
     ...(journal.removed && { removed: left(journal.removed) }),
+    ...(journal.added && { added: left(journal.added) }),
     ...(journal.specHashes && { specHashes: Object.fromEntries(Object.entries(journal.specHashes).filter(([spec]) => !opened.includes(spec))) }),
   };
 }
@@ -453,8 +489,7 @@ export function journalTitle(journal: RunJournal): string {
     return `covergen audit: ${what || "0 tests changed"} in ${journal.repo}`;
   }
   if (journal.kind === "gaps") {
-    const added = (journal.added ?? []).filter((e) => e.status === "added").length;
-    return `covergen audit --gaps: ${plural(added, "test")} added in ${journal.repo}`;
+    return `covergen audit: ${plural(addedTests(journal).length, "test")} added for bugs the suite missed in ${journal.repo}`;
   }
   if (journal.kind === "explore") return `covergen explore: ${n} end to end ${n === 1 ? "spec" : "specs"} accepted in ${journal.repo}`;
   return `covergen: ${n} ${n === 1 ? "test" : "tests"} accepted in ${journal.repo}`;
@@ -663,6 +698,98 @@ export function auditFixBody(journal: RunJournal, uncommitted: ReadonlySet<strin
     rewrites.length > 0
       ? "The rewrites were written by a model and accepted only by that gate. The removals involved no model. A human reviews it like any code."
       : "No model was involved in it: the cases were chosen by the assertion rules and by planting bugs on the lines each case runs. A human reviews it like any code.",
+    "",
+    "Nothing was regenerated for this PR; the files are the ones the run left, checked against the hashes it recorded.",
+  );
+  return out.join("\n");
+}
+
+/** Where a gaps entry's bug sits and what it is: its line and edit when the journal recorded them, its id when not. */
+const bugOf = (e: AddedEntry): { at: string; edit: string } =>
+  ({ at: e.source !== undefined && e.line !== undefined ? `${e.source}:${e.line}` : e.bug, edit: e.edit ?? "" });
+
+/**
+ * The PR body for an `audit --gaps --fix` run, from its journal alone: how many
+ * bugs the suite let through and how many it fails on now, the bug each added
+ * test was written for, what line coverage did, and every bug that is still
+ * missed with the reason. Nothing is re-run and no model is called.
+ */
+export function gapsFixBody(journal: RunJournal): string {
+  const entries = journal.added ?? [];
+  const added = addedTests(journal);
+  const caught = entries.filter((e) => e.status === "caught");
+  const refused = entries.filter((e) => e.status === "refused");
+  const notTried = entries.filter((e) => e.status === "not_tried");
+  const listed = journal.gapsListed ?? entries.length;
+  const undecided = Math.max(0, listed - entries.length);
+  const now = added.length + caught.length;
+  const out = [
+    `# ${journalTitle(journal)}`,
+    "",
+    `The whole suite passed with ${plural(listed, "planted bug")} on lines its tests already run. With the ${added.length === 1 ? "test" : "tests"} here it fails on ${now} of ${listed === 1 ? "it" : "them"}: ` +
+      `${plural(added.length, "test")} added, each written for one bug${caught.length > 0 ? `, and ${caught.length} more ${caught.length === 1 ? "bug" : "bugs"} caught by one of those tests` : ""}. ` +
+      `${journal.tokens.toLocaleString("en-US")} tokens spent.`,
+    "",
+    `From the run journal \`${journal.id}\`, a run that ended ${ending(journal)}`,
+    "",
+    "## Tests added",
+    "",
+    "| spec | test | source line | the edit it catches | passes |",
+    "| --- | --- | --- | --- | --- |",
+  ];
+  for (const e of added) {
+    const bug = bugOf(e);
+    out.push(`| ${cell(e.spec)} | ${cell(e.case ?? "")} | ${cell(bug.at)} | ${cell(bug.edit)} | ${e.passes ?? 0} of ${e.passes ?? 0} |`);
+  }
+  if (caught.length > 0) {
+    out.push("", "Bugs one of those tests already fails on, so nothing was written for them:", "");
+    for (const e of caught) {
+      const bug = bugOf(e);
+      out.push(`- ${bug.at}${bug.edit ? ` ${bug.edit}` : ""}: caught by "${e.case ?? ""}" in ${e.spec}`);
+    }
+  }
+
+  out.push("", "## Line coverage", "");
+  const lines = journal.suiteLines;
+  if (!lines) out.push("The journal did not record line coverage. No added test had to cover a new line.");
+  else if (lines.after > lines.before) {
+    out.push(
+      `Line coverage rose by ${plural(lines.after - lines.before, "line")}: the suite covered ${lines.before} source lines before and covers ${lines.after} with these tests. No test here had to cover a new line to be kept.`,
+    );
+  } else {
+    out.push(
+      `Line coverage is unchanged: the suite covered ${plural(lines.before, "source line")} before and covers the same ${lines.before === 1 ? "one" : "ones"} now. Every bug here sits on a line a test already ran, which is why a coverage number could not show it.`,
+    );
+  }
+
+  out.push("", "## Still missed", "");
+  if (refused.length === 0 && notTried.length === 0 && undecided === 0) out.push("None. Every bug the suite missed is caught now.");
+  if (refused.length > 0) {
+    out.push("Asked about, and no reply was kept:", "");
+    for (const e of refused) {
+      const bug = bugOf(e);
+      const why = [e.verdict ?? "", e.reason ? firstLine(e.reason) : ""].filter(Boolean).join(": ");
+      out.push(`- ${bug.at}${bug.edit ? ` ${bug.edit}` : ""}: ${why || "no reason recorded"}, after ${e.attempts === 1 ? "1 reply" : `${e.attempts} replies`}`);
+    }
+  }
+  if (notTried.length > 0) {
+    out.push(...(refused.length > 0 ? [""] : []), "Not asked about:", "");
+    for (const e of notTried) {
+      const bug = bugOf(e);
+      out.push(`- ${bug.at}${bug.edit ? ` ${bug.edit}` : ""}: ${e.reason ? firstLine(e.reason) : "no reason recorded"}`);
+    }
+  }
+  if (undecided > 0) out.push(...(refused.length + notTried.length > 0 ? [""] : []), `${plural(undecided, "bug")} had no decision when the run ended.`);
+
+  out.push(
+    "",
+    "## How it was checked",
+    "",
+    "A test was kept only when it added exactly one case and nothing outside it, passed k times in a row alone on the code as it is, failed with its bug planted, left every case the file already had running as before, and left the whole suite green and covering every line it covered. A bug is one small edit to one line, planted and then put back.",
+    "",
+    "Some planted bugs change nothing a test could see, so a bug still listed above is a place to look, not a failure.",
+    "",
+    "The tests were written by a model and kept only by that gate. A human reviews them like any code.",
     "",
     "Nothing was regenerated for this PR; the files are the ones the run left, checked against the hashes it recorded.",
   );
