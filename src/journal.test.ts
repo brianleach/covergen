@@ -340,8 +340,8 @@ describe("a gaps journal", () => {
         { spec: "a.test.ts", bug: "a.ts#m2-numeric", fingerprint: "g", attempts: 4, status: "refused", verdict: "bug_missed", reason: "still passed" },
       ],
     };
-    expect(journalTitle(journal)).toBe("covergen audit --gaps: 1 test added in r");
-    expect(journalTitle({ ...newJournal("r", "j"), kind: "gaps" })).toBe("covergen audit --gaps: 0 tests added in r");
+    expect(journalTitle(journal)).toBe("covergen audit: 1 test added for bugs the suite missed in r");
+    expect(journalTitle({ ...newJournal("r", "j"), kind: "gaps" })).toBe("covergen audit: 0 tests added for bugs the suite missed in r");
 
     const dir = await mkdtemp(join(tmpdir(), "covergen-gaps-journal-"));
     const path = join(dir, "old.json");

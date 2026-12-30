@@ -551,7 +551,11 @@ describe("audit --gaps", () => {
     expect((await command({}, report(over))).code).toBe(EXIT_ERROR);
   });
 
-  it.each([{ resume: "run.json" }, { pr: true }, { deep: true }, { fix: true, pr: true }, { fix: true, resume: "run.json" }])("refuses to be combined with %o", async (over) => {
-    await expect(command(over, report())).rejects.toThrow("--gaps cannot be combined with --resume, --pr or --deep");
+  it.each([{ resume: "run.json" }, { deep: true }, { fix: true, deep: true }, { fix: true, resume: "run.json" }])("refuses to be combined with %o", async (over) => {
+    await expect(command(over, report())).rejects.toThrow("--gaps cannot be combined with --resume or --deep");
+  });
+
+  it("refuses --pr without --fix, since a listing has nothing to open one with", async () => {
+    await expect(command({ pr: true }, report())).rejects.toThrow("--gaps --pr needs --fix");
   });
 });

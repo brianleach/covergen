@@ -18,10 +18,13 @@ import { mutationScore, prBody, prTitle, specQuality, type MutationScore, type S
 import { changedFiles, listSources, matchesSources, toCwdRelative } from "./git.js";
 import {
   acceptedRewrites,
+  addedTests,
   auditFixBody,
   driftedAuditSpecs,
+  driftedGapsSpecs,
   driftedSpecs,
   exploreBody,
+  gapsFixBody,
   journalBody,
   journalPath,
   journalTitle,
@@ -569,6 +572,51 @@ async function openAuditPrFromJournal(args: PrFromJournalArgs, openPr: typeof op
 }
 
 /**
+ * A gaps journal's PR: the specs the run added a case to, as the run left them,
+ * and no other file. A spec counts as the lines of the cases added to it, since
+ * that is what a reviewer reads, so one new case in a long spec stays one small
+ * PR; a journal that recorded no such count measures the whole file.
+ */
+async function openGapsPrFromJournal(args: PrFromJournalArgs, openPr: typeof openDraftPrs): Promise<string[]> {
+  const { config, repo, journal, log } = args;
+  const added = addedTests(journal);
+  if (added.length === 0) {
+    throw new Error(`journal ${journal.id} added no test, so there is nothing to open a PR with.`);
+  }
+  if (journal.status === "running") {
+    log.warn({ journal: journal.id }, "this journal was never closed, so check that no covergen run is still using this checkout");
+  }
+  const drift = await driftedGapsSpecs(repo.cwd, journal);
+  if (drift.length > 0) {
+    throw new Error(
+      `refusing to open a PR from journal ${journal.id}: ${drift.join(", ")}. ` +
+        "These tests were proven as the run left them, so put the files back or run the audit again.",
+    );
+  }
+  const files = [...new Set(added.map((e) => e.spec))];
+  const counted = files.filter((path) => added.every((e) => e.spec !== path || e.lines !== undefined));
+  const measured = await specSizes(repo, files.filter((path) => !counted.includes(path)));
+  const sizes = files.map(
+    (path) => measured.find((m) => m.path === path) ?? { path, lines: added.filter((e) => e.spec === path).reduce((sum, e) => sum + (e.lines ?? 0), 0) },
+  );
+  const urls = await openPr({
+    repo,
+    files,
+    title: journalTitle(journal),
+    body: gapsFixBody(journal),
+    maxLines: args.prMaxLines ?? config.sweep.pr_max_lines,
+    sizes,
+    baseSha: journal.baseSha,
+    now: args.now,
+    abort: args.abort,
+    // Random, since a branch of this journal may be on the remote already without a PR.
+    suffixes: files.map((_, i) => `${Math.random().toString(36).slice(2, 8)}-gaps${i === 0 ? "" : `-${i + 1}`}`),
+  });
+  log.info({ repo: repo.name, journal: journal.id, urls, files: files.length }, "draft PR opened from a gaps journal");
+  return urls;
+}
+
+/**
  * Open the draft PR a run never got to, from the journal it left behind.
  *
  * Nothing is regenerated and no gate is re-run: the accepted specs are already
@@ -595,9 +643,7 @@ async function openRest(args: PrFromJournalArgs, openPr: typeof openDraftPrs): P
   if (journal.repo !== repo.name) {
     throw new Error(`journal ${journal.id} belongs to repo "${journal.repo}", not "${repo.name}".`);
   }
-  if (journal.kind === "gaps") {
-    throw new Error(`journal ${journal.id} is an audit --gaps --fix journal, and no pull request can be opened from one yet. Its tests are in the checkout: commit them by hand.`);
-  }
+  if (journal.kind === "gaps") return openGapsPrFromJournal(args, openPr);
   if (journal.kind === "audit") return openAuditPrFromJournal(args, openPr);
   if (journal.accepted.length === 0) {
     throw new Error(`journal ${journal.id} accepted no test, so there is nothing to open a PR with.`);

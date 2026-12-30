@@ -4,6 +4,11 @@ What changed for someone using covergen, newest release first.
 
 ## Unreleased
 
+- `audit --gaps --fix --pr` opens a draft PR for the tests it added, and
+  `covergen pr --from <journal>` opens the same one later. The PR says which bug
+  each test catches that nothing caught before, what line coverage did, and
+  which bugs are still missed and why. Only the spec files a test was added to
+  are committed. `--gaps --pr` without `--fix` is refused.
 - `audit --gaps --fix` gives a missed bug a second try, and a stopped run can be
   finished. A test that passes without catching its bug goes back with the
   reason. A run that was killed or reached a limit prints the

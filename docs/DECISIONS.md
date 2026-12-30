@@ -501,6 +501,13 @@ case, and a focus or skip spelling is refused as text before any run. The measur
 that list, which cannot be complete. No rule was added to the shared registry, so `run`, `sweep` and
 `audit --fix` behave as before.
 
+Update 2026-12-30: `audit --gaps --fix --pr` and `covergen pr --from` on a gaps journal open the draft
+PR for the added tests, through the same function as every other journal, so there is still no third
+path to a push. The journal now records each bug's source line and edit, the lines each case added
+and the suite's covered lines before and after, because the body has to be written from the journal
+alone and has to lead with the bugs, not with coverage, which does not move. Only the specs a case was
+added to are committed.
+
 ## 24. The audit fixes what it finds, behind the same gate
 
 2026-12-11
