@@ -366,6 +366,17 @@ test("a command loads the config and project .env before it validates its own fl
   ).rejects.toThrow("--all sweeps every repo; do not also pass --repo.");
 });
 
+test("audit takes --changed-since, and refuses it without --gaps before anything runs", async () => {
+  const { buildProgram } = await import("./cli.js");
+  const dir = mkdtempSync(join(tmpdir(), "covergen-changed-"));
+  const configPath = join(dir, "covergen.yaml");
+  writeFileSync(configPath, JSON.stringify({ repos: [{ name: "demo", runner: "vitest", root: dir, sources: ["src/**/*.ts"] }] }));
+  const audit = (...flags: string[]): Promise<unknown> =>
+    buildProgram().parseAsync(["node", "covergen", "--config", configPath, "--log-level", "silent", "audit", "--repo", "demo", ...flags]);
+  await expect(audit("--changed-since", "main")).rejects.toThrow("--changed-since needs --gaps");
+  await expect(audit("--gaps", "--changed-since", "main", "--fix")).rejects.toThrow("--gaps --changed-since cannot be combined with --fix yet");
+});
+
   test("runs main when the module is executed as the entry point", async () => {
     const { vi } = await import("vitest");
     const here = fileURLToPath(import.meta.url).replace(/\.test\.ts$/, ".ts");

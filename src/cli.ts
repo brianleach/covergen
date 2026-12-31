@@ -205,6 +205,7 @@ export interface AuditOpts {
   maxFixes?: string;
   resume?: string;
   gaps?: boolean;
+  changedSince?: string;
 }
 
 /**
@@ -323,6 +324,10 @@ async function auditSteps(args: AuditCommandArgs, watch: AbortWatch): Promise<nu
     return late ? auditStopCode(opts, late) : EXIT_OK;
   };
 
+  if (opts.changedSince !== undefined && !opts.gaps) {
+    throw new Error("--changed-since needs --gaps: it lists the changed lines no test runs and the planted bugs on changed lines the suite misses. `sweep --changed-since` is the one that writes tests for changed files.");
+  }
+
   if (opts.gaps) {
     if (opts.resume !== undefined || opts.deep) {
       throw new Error("--gaps cannot be combined with --resume or --deep. Add --fix to write a test for each bug it lists, and finish a stopped --gaps --fix run with --resume <journal> alone.");
@@ -330,10 +335,14 @@ async function auditSteps(args: AuditCommandArgs, watch: AbortWatch): Promise<nu
     if (opts.pr && !opts.fix) {
       throw new Error("--gaps --pr needs --fix: --gaps alone only lists the bugs, so there is no test to open a pull request with.");
     }
+    if (opts.changedSince !== undefined && opts.fix) {
+      throw new Error("--gaps --changed-since cannot be combined with --fix yet: it only lists. Run --gaps --fix without --changed-since to add tests.");
+    }
     const found = await (args.gaps ?? runGaps)({
       config,
       repo,
       log,
+      ...(opts.changedSince === undefined ? {} : { changedSince: opts.changedSince }),
       limit: parseCeiling(opts.limit, "--limit", 0),
       limits: createLimits({ maxMinutes: config.sweep.max_minutes }),
       abort: watch,
@@ -343,7 +352,7 @@ async function auditSteps(args: AuditCommandArgs, watch: AbortWatch): Promise<nu
     out(`\nWritten to ${path}\n`);
     if (found.unreliable || found.edited) return EXIT_ERROR;
     if (found.aborted) return EXIT_ABORTED;
-    if (!opts.fix) return found.gaps.length > 0 ? EXIT_OK : EXIT_NONE_ACCEPTED;
+    if (!opts.fix) return found.gaps.length > 0 || (found.uncovered?.length ?? 0) > 0 ? EXIT_OK : EXIT_NONE_ACCEPTED;
     // Nothing missed leaves nothing to write a test for, and no model is called.
     if (found.gaps.length === 0) return EXIT_NONE_ACCEPTED;
     return fixGaps({ report: found });
@@ -732,6 +741,7 @@ export function buildProgram(): Command {
     .option("--report <path>", "write the JSON report to this path")
     .option("--deep", "plant bugs against every case, not only the ones the static pass flagged", false)
     .option("--gaps", "list the planted bugs on covered lines that no test in the suite catches, instead of judging cases; calls no model. With --fix, add a test for each one, which calls the generator backend", false)
+    .option("--changed-since <ref>", "with --gaps, look only at the source lines changed since this git ref: list the ones no test runs, and the planted bugs on the covered ones that no test catches; calls no model")
     .option("--pr", "the go-ahead to open a draft PR: alone, for removing the cases that catch nothing and cover nothing unique; with --fix, for everything the run changed; with --gaps --fix, for the tests it added", false)
     .option("--min-savings-ms <n>", "leave a case alone unless cutting it gives back at least this many ms per run", "0")
     .option("--fix", "rewrite the weak cases and remove the redundant ones in the checkout; calls the generator backend. With --pr, opens the draft PR from the run's journal", false)

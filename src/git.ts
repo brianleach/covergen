@@ -110,6 +110,83 @@ export async function changedFiles(repoRoot: string, sinceRef: string, deps: Git
   return out;
 }
 
+/** Git quotes a path with a quote, a backslash or a control byte in it, C style. */
+function unquotePath(raw: string): string {
+  if (!raw.startsWith('"') || !raw.endsWith('"')) return raw;
+  const simple: Record<string, number> = { n: 10, t: 9, r: 13, a: 7, b: 8, f: 12, v: 11 };
+  const bytes: number[] = [];
+  const body = raw.slice(1, -1);
+  for (let i = 0; i < body.length; i += 1) {
+    if (body[i] !== "\\") {
+      bytes.push(...Buffer.from(body[i]!, "utf8"));
+      continue;
+    }
+    const octal = /^[0-7]{3}/.exec(body.slice(i + 1));
+    if (octal) {
+      bytes.push(Number.parseInt(octal[0], 8));
+      i += 3;
+      continue;
+    }
+    i += 1;
+    const ch = body[i] ?? "";
+    bytes.push(simple[ch] ?? ch.charCodeAt(0));
+  }
+  return Buffer.from(bytes).toString("utf8");
+}
+
+/**
+ * The lines changed since `sinceRef`, as each changed file's line numbers in
+ * the checkout, by path relative to `repoRoot`.
+ *
+ * Only the new side counts: a hunk that only deletes adds nothing, and a deleted
+ * file is not there to have lines. Untracked files are not in `git diff`, as
+ * with `changedFiles`.
+ */
+export async function changedLines(repoRoot: string, sinceRef: string, deps: GitDeps = {}): Promise<Map<string, number[]>> {
+  const exec = deps.exec ?? runGit;
+  // The prefixes and the quoting are pinned so a user's git config cannot change what is parsed.
+  const res = await exec(["-c", "core.quotePath=false", "diff", "--unified=0", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", sinceRef], repoRoot);
+  if (res.exitCode !== 0) {
+    const detail = (res.stderr || res.stdout).trim();
+    throw new Error(`git diff --unified=0 ${sinceRef} failed in ${repoRoot}: ${detail || `exit ${res.exitCode}`}`);
+  }
+
+  const found = new Map<string, Set<number>>();
+  let current: Set<number> | undefined;
+  // Lines of the hunk still to come. Counted, because an added line that reads
+  // `++ b/x` shows up as `+++ b/x` and must not be taken for a header.
+  let body = 0;
+  for (const line of res.stdout.split("\n")) {
+    if (body > 0) {
+      if (!line.startsWith("\\")) body -= 1;
+      continue;
+    }
+    if (line.startsWith("+++ ")) {
+      // Git ends a path that holds a space with a tab.
+      const path = unquotePath(line.slice(4).replace(/\t$/, ""));
+      current = undefined;
+      if (!path.startsWith("b/")) continue;
+      const rel = toPosix(path.slice(2));
+      current = found.get(rel) ?? new Set();
+      found.set(rel, current);
+      continue;
+    }
+    const hunk = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    if (!hunk) continue;
+    const removed = hunk[1] === undefined ? 1 : Number(hunk[1]);
+    const start = Number(hunk[2]);
+    const added = hunk[3] === undefined ? 1 : Number(hunk[3]);
+    body = removed + added;
+    for (let n = 0; n < added; n += 1) current?.add(start + n);
+  }
+
+  const out = new Map<string, number[]>();
+  for (const [path, lines] of found) {
+    if (lines.size > 0) out.set(path, [...lines].sort((a, b) => a - b));
+  }
+  return out;
+}
+
 const TEST_FILE_PATTERNS = [
   /(^|\/)__tests__\//,
   /(^|\/)(spec|test|tests)\//,

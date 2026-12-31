@@ -508,6 +508,15 @@ and the suite's covered lines before and after, because the body has to be writt
 alone and has to lead with the bugs, not with coverage, which does not move. Only the specs a case was
 added to are committed.
 
+Update 2026-12-31: `audit --gaps --changed-since <ref>` asks the question about one change instead of
+the whole repo, which is what makes it cheap enough to run before a merge. It plants bugs only on the
+changed lines some test runs, and it also lists the changed lines no test runs, which the whole-repo
+report never did because line coverage already shows them. For a change they are the first thing to
+know, so both lists come from one run. That run measures the whole project, so a changed file no test
+loads shows its lines at no hits instead of being absent, and a file that is absent anyway has every
+changed line listed. A changed line the runner does not measure in a measured file is left out: a
+comment is not untested code. It reports only, like plain `--gaps`.
+
 ## 24. The audit fixes what it finds, behind the same gate
 
 2026-12-11

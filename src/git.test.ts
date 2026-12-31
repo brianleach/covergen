@@ -1,10 +1,11 @@
 import { execFileSync } from "node:child_process";
-import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
   changedFiles,
+  changedLines,
   globToRegExp,
   isExcluded,
   isTestFile,
@@ -69,6 +70,100 @@ describe("changedFiles", () => {
   it("throws with the git stderr when the diff fails", async () => {
     const { exec } = fakeExec("", 128, "fatal: bad revision 'nope'");
     await expect(changedFiles("/repo", "nope", { exec, exists: () => true })).rejects.toThrow(/bad revision/);
+  });
+});
+
+describe("changedLines", () => {
+  const lines = async (stdout: string): Promise<Record<string, number[]>> => Object.fromEntries(await changedLines("/repo", "main", { exec: fakeExec(stdout).exec }));
+
+  it("asks git for a zero-context diff against the ref in the repo root, with the prefixes pinned", async () => {
+    const { exec, calls } = fakeExec("");
+    expect((await changedLines("/repo", "origin/main", { exec })).size).toBe(0);
+    expect(calls).toEqual([{ args: ["-c", "core.quotePath=false", "diff", "--unified=0", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", "origin/main"], cwd: "/repo" }]);
+  });
+
+  it("gives the new-side line numbers of added and modified hunks, and merges the hunks of one file", async () => {
+    const diff = [
+      "diff --git a/app/a.rb b/app/a.rb",
+      "index 1111111..2222222 100644",
+      "--- a/app/a.rb",
+      "+++ b/app/a.rb",
+      "@@ -3 +3 @@ def a",
+      "-old",
+      "+new",
+      "@@ -10,0 +11,2 @@",
+      "+one",
+      "+two",
+      "",
+    ].join("\n");
+    expect(await lines(diff)).toEqual({ "app/a.rb": [3, 11, 12] });
+  });
+
+  it("adds nothing for a hunk that only deletes", async () => {
+    const diff = ["--- a/app/a.rb", "+++ b/app/a.rb", "@@ -4,2 +3,0 @@", "-gone", "-gone too", "@@ -9 +7 @@", "-was", "+is", ""].join("\n");
+    expect(await lines(diff)).toEqual({ "app/a.rb": [7] });
+    const only = ["--- a/app/b.rb", "+++ b/app/b.rb", "@@ -4,2 +3,0 @@", "-gone", "-gone too", ""].join("\n");
+    expect(await lines(only)).toEqual({});
+  });
+
+  it("gives every line of a new file, and ignores a deleted one", async () => {
+    const diff = [
+      "diff --git a/app/new.rb b/app/new.rb",
+      "new file mode 100644",
+      "--- /dev/null",
+      "+++ b/app/new.rb",
+      "@@ -0,0 +1,3 @@",
+      "+a",
+      "+b",
+      "+c",
+      "diff --git a/app/gone.rb b/app/gone.rb",
+      "deleted file mode 100644",
+      "--- a/app/gone.rb",
+      "+++ /dev/null",
+      "@@ -1,2 +0,0 @@",
+      "-a",
+      "-b",
+      "",
+    ].join("\n");
+    expect(await lines(diff)).toEqual({ "app/new.rb": [1, 2, 3] });
+    // Whatever follows a header that names no file in the checkout belongs to no file.
+    expect(await lines(["--- a/app/gone.rb", "+++ /dev/null", "@@ -1 +1 @@", "-a", "+b", ""].join("\n"))).toEqual({});
+  });
+
+  it("does not take an added line that reads like a header for one", async () => {
+    const diff = ["--- a/app/a.rb", "+++ b/app/a.rb", "@@ -1,0 +2,2 @@", "+++ b/app/fake.rb", "+@@ -1 +50 @@", "\\ No newline at end of file", "@@ -9 +11 @@", "-was", "+is", ""].join("\n");
+    expect(await lines(diff)).toEqual({ "app/a.rb": [2, 3, 11] });
+  });
+
+  it("reads a path git quoted, and one that ends in a tab because it holds a space", async () => {
+    const diff = ['--- "a/app/caf\\303\\251 \\"x\\".rb"', '+++ "b/app/caf\\303\\251 \\"x\\".rb"', "@@ -1 +1 @@", "-a", "+b", "--- a/app/my file.rb\t", "+++ b/app/my file.rb\t", "@@ -2 +2 @@", "-a", "+b", ""].join("\n");
+    expect(await lines(diff)).toEqual({ 'app/caf\u00e9 "x".rb': [1], "app/my file.rb": [2] });
+  });
+
+  it("throws with the git stderr when the diff fails", async () => {
+    const { exec } = fakeExec("", 128, "fatal: bad revision 'nope'");
+    await expect(changedLines("/repo", "nope", { exec })).rejects.toThrow(/git diff --unified=0 nope failed in \/repo: fatal: bad revision 'nope'/);
+  });
+
+  it("reads a real repo: an edit, an added line, a deleted line, a new tracked file and a deleted one", async () => {
+    const root = await mkdtemp(join(tmpdir(), "covergen-changed-lines-"));
+    const git = (...args: string[]): void => void execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", ...args], { cwd: root, stdio: "ignore" });
+    await mkdir(join(root, "app"), { recursive: true });
+    await writeFile(join(root, "app/a.rb"), "one\ntwo\nthree\nfour\n");
+    await writeFile(join(root, "app/gone.rb"), "x\n");
+    git("init", "-q");
+    // A user's own prefix setting must not change what is parsed.
+    git("config", "diff.mnemonicPrefix", "true");
+    git("add", ".");
+    git("commit", "-q", "-m", "first");
+    await writeFile(join(root, "app/a.rb"), "one\nTWO\nfour\nfive\n");
+    await rm(join(root, "app/gone.rb"));
+    await writeFile(join(root, "app/new file.rb"), "n\n");
+    await writeFile(join(root, "app/untracked.rb"), "u\n");
+    git("add", "app/new file.rb");
+    expect(Object.fromEntries(await changedLines(root, "HEAD"))).toEqual({ "app/a.rb": [2, 4], "app/new file.rb": [1] });
+    await expect(changedLines(root, "no-such-ref")).rejects.toThrow(/no-such-ref/);
+    await rm(root, { recursive: true, force: true });
   });
 });
 
