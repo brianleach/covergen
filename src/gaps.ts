@@ -19,6 +19,10 @@
  * each file the commands that failed on a bug are run again with nothing
  * planted, and a failure there throws that file's results out and ends the run:
  * a suite that broke halfway would otherwise read as one that catches everything.
+ *
+ * With a ref (`--changed-since`) the same run is about one change: bugs go only
+ * on the changed lines some test runs, and the changed lines no test runs are
+ * listed too, since for a change that is the first thing to know.
  */
 
 import { accessSync, constants, existsSync } from "node:fs";
@@ -27,7 +31,7 @@ import { dirname, join, resolve } from "node:path";
 import { holds, plant, watched, type AbortWatch } from "./abort.js";
 import { stateDirFor, type Config } from "./config.js";
 import { mutantCompiled, tailOf } from "./gate.js";
-import { matchesSources } from "./git.js";
+import { changedLines, matchesSources, toCwdRelative, type GitDeps } from "./git.js";
 import { discardCoverageDir, readLcov } from "./lcov.js";
 import { ceilingHit, type LimitKind, type RunLimits } from "./limits.js";
 import { warnAlways, type Logger } from "./logger.js";
@@ -50,6 +54,14 @@ export interface Gap {
   text: string;
   /** `lineFingerprint` of the unmutated line, so a later replant can tell it moved. */
   fingerprint: string;
+}
+
+/** One changed source line no test runs. */
+export interface UncoveredLine {
+  path: string;
+  line: number;
+  /** The line as it is in the checkout, trimmed. */
+  text: string;
 }
 
 export interface GapsReport {
@@ -82,8 +94,14 @@ export interface GapsReport {
   warnings?: string[];
   /** What a reader has to know before trusting the lists above. */
   notes: string[];
-  /** By path, then line. */
+  /** By path, then line. With `changedSince`, only bugs on changed lines. */
   gaps: Gap[];
+  /** The ref of a `--changed-since` run, as given. Absent on a whole-repo run. */
+  changedSince?: string;
+  /** The changed source files and their changed lines, after everything outside the repo's sources was dropped. */
+  changed?: { files: number; lines: number };
+  /** The changed source lines no test runs, by path then line. Absent on a whole-repo run, and when a run stopped before coverage was measured. */
+  uncovered?: UncoveredLine[];
 }
 
 export interface GapsArgs {
@@ -93,8 +111,12 @@ export interface GapsArgs {
   /** Source files to plant bugs in at most, highest value first. 0 takes every one. */
   limit: number;
   limits: RunLimits;
+  /** Look only at the source lines changed since this ref, and list the ones no test runs as well. */
+  changedSince?: string;
   /** Injected in tests so no toolchain is needed. */
   runner?: Runner;
+  /** Injected in tests so no real git is run. */
+  git?: GitDeps;
   /** Injected in tests so no real signal is sent. */
   abort?: AbortWatch;
 }
@@ -104,15 +126,47 @@ const NOTES = [
   "A bug counts as caught when a run fails without timing out. A timed-out run is left untried. A test that fails now and then can hide a missed bug, so with flaky tests this list can be too short. One that fails while nothing is planted ends the run as unreliable.",
 ];
 
-/** Each source file's covered lines, the most valuable file first. */
-async function coveredFiles(repo: RepoConfig, suite: CoverageMap): Promise<{ path: string; lines: number[] }[]> {
+/** The repo's source lines changed since a ref, by cwd-relative path. */
+async function changedScope(repo: RepoConfig, sinceRef: string, git: GitDeps | undefined): Promise<Map<string, number[]>> {
+  const scope = new Map<string, number[]>();
+  for (const [path, lines] of await changedLines(repo.root, sinceRef, git)) {
+    const [rel] = toCwdRelative(repo, [path]);
+    if (rel !== undefined && matchesSources(repo, rel)) scope.set(rel, lines);
+  }
+  return scope;
+}
+
+/**
+ * The changed lines no test runs: the ones measured at no hits, and every one
+ * in a file the coverage run never reported. A changed line the runner does not
+ * instrument in a measured file (a comment, a blank line, a type) is not one.
+ */
+async function uncoveredLines(repo: RepoConfig, suite: CoverageMap, scope: Map<string, number[]>): Promise<UncoveredLine[]> {
+  const out: UncoveredLine[] = [];
+  for (const [path, lines] of scope) {
+    const measured = suite.get(path)?.lines;
+    const missed = measured ? lines.filter((line) => measured.get(line) === 0) : lines;
+    if (missed.length === 0) continue;
+    const text = (await readFile(join(repo.cwd, path), "utf8").catch(() => "")).split("\n");
+    for (const line of missed) out.push({ path, line, text: (text[line - 1] ?? "").trim() });
+  }
+  return out.sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line);
+}
+
+/**
+ * Each source file's covered lines, the most valuable file first. With `only`,
+ * the files it names and, of their covered lines, the ones it lists.
+ */
+async function coveredFiles(repo: RepoConfig, suite: CoverageMap, only?: Map<string, number[]>): Promise<{ path: string; lines: number[] }[]> {
   const covered = new Map<string, number[]>();
   // The ranking scores lines with no hits. Here the covered lines are the ones
   // to score, so it is handed the map with hit and missed swapped.
   const swapped: CoverageMap = new Map();
   for (const file of suite.values()) {
     if (!matchesSources(repo, file.path)) continue;
-    const lines = [...file.lines].filter(([, hits]) => hits > 0).map(([line]) => line);
+    const within = only?.get(file.path);
+    if (only && !within) continue;
+    const lines = [...file.lines].filter(([line, hits]) => hits > 0 && (!within || within.includes(line))).map(([line]) => line);
     if (lines.length === 0) continue;
     covered.set(file.path, lines);
     swapped.set(file.path, { path: file.path, lines: new Map([...file.lines].map(([line, hits]) => [line, hits > 0 ? 0 : 1])) });
@@ -167,24 +221,39 @@ async function findGaps(args: GapsArgs, watch: AbortWatch): Promise<GapsReport> 
     return { ...report, endedAt: new Date(ended).toISOString(), durationMs: ended - started };
   };
 
+  const scope = args.changedSince === undefined ? undefined : await changedScope(repo, args.changedSince, args.git);
+  if (scope) {
+    report.changedSince = args.changedSince;
+    report.changed = { files: scope.size, lines: [...scope.values()].reduce((sum, lines) => sum + lines.length, 0) };
+    // Nothing in scope leaves nothing to measure, so the suite is not run for it.
+    if (scope.size === 0) {
+      report.uncovered = [];
+      return finish();
+    }
+  }
+
   // A suite that already fails would look as if it caught every bug. This is the
   // command each bug is judged with: no coverage, so a repo's own coverage
   // threshold cannot fail it.
   const clean = await run([], false, config.gate.baseline_timeout_ms);
   if (watch.aborted()) return finish();
   if (!clean.ok) throw new Error(`audit --gaps needs a passing suite, and ${repo.name}'s fails with no bug planted:\n${tailOf(clean) ?? `exit ${clean.exitCode}`}`);
-  const measured = await run([], true, config.gate.baseline_timeout_ms);
+  // A changed file no test loads has to show up with its lines at no hits, which only a whole-project run promises.
+  const measured = scope
+    ? await runner.run(repo, { files: [], coverage: true, timeoutMs: config.gate.baseline_timeout_ms, wholeProject: true })
+    : await run([], true, config.gate.baseline_timeout_ms);
   if (!measured.lcovPath) throw new Error(`audit --gaps needs a suite coverage run for ${repo.name}, and the runner produced no lcov (exit ${measured.exitCode}).`);
   const suite = await readLcov(measured.lcovPath, { cwd: repo.cwd });
   await discardCoverageDir(measured.lcovPath);
   report.coverage = scopeCoverage(repo, suite).sources;
+  if (scope) report.uncovered = await uncoveredLines(repo, suite, scope);
 
   // A timed-out run is left untried, so a run slower than the bug timeout even
   // with nothing planted has to be given longer.
   const patience = (unbroken: RunResult): number => Math.max(config.mutation.timeout_ms, 2 * unbroken.durationMs);
   const suitePatience = patience(clean);
 
-  const all = await coveredFiles(repo, suite);
+  const all = await coveredFiles(repo, suite, scope);
   const files = args.limit > 0 ? all.slice(0, args.limit) : all;
   report.files = all.length;
   report.filesSkipped = all.length - files.length;
@@ -301,8 +370,19 @@ const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? "" 
 
 /** The report, led by whatever makes it wrong to trust, then by how many planted bugs nothing caught. */
 export function gapsMarkdown(report: GapsReport): string {
-  const { gaps, planted, unreliable, edited } = report;
-  const out = ["# Planted bugs no test catches", ""];
+  const { gaps, planted, unreliable, edited, changed, uncovered } = report;
+  const since = report.changedSince;
+  const out = [since === undefined ? "# Planted bugs no test catches" : "# Changed lines no test checks", ""];
+  if (since !== undefined && changed) {
+    if (changed.lines === 0) {
+      out.push(`No source line changed since ${since}, so nothing was run. Deleted lines, untracked files and files outside the repo's sources are not counted.`, "");
+      return out.join("\n");
+    }
+    out.push(
+      `Since ${since}: ${plural(changed.lines, "changed line")} in ${plural(changed.files, "source file")}. Deleted lines, untracked files and files outside the repo's sources are not counted.`,
+      "",
+    );
+  }
   for (const warning of report.warnings ?? []) out.push(`WARNING: ${warning}`, "");
   const left = `${plural(report.untried, "bug")} not judged`;
   if (unreliable) {
@@ -317,12 +397,22 @@ export function gapsMarkdown(report: GapsReport): string {
     const bug = edited.planted ? ` It may still hold the bug planted there: ${edited.planted}. Check that line.` : "";
     out.push(`STOPPED. ${edited.path} was changed by something else during the run, so it was left as it is.${bug} ${left}.`, "");
   }
+  if (since !== undefined) {
+    out.push("## Changed lines no test runs", "");
+    if (uncovered === undefined) out.push("The run stopped before coverage was measured, so this list was not made.", "");
+    else if (uncovered.length === 0) out.push("Every changed line that can run is run by some test.", "");
+    else out.push(`${plural(uncovered.length, "changed line")} no test runs:`, "", ...uncovered.map((u) => `- ${u.path}:${u.line} ${u.text}`), "");
+    out.push("## Planted bugs on changed lines no test catches", "");
+  }
+  const where = since === undefined ? "" : " on the changed lines";
   out.push(
     planted === 0
-      ? "No planted bug was judged."
+      ? since === undefined
+        ? "No planted bug was judged."
+        : "No planted bug was judged on a changed line."
       : gaps.length === 0
-        ? `The whole suite caught every one of ${plural(planted, "planted bug")}.`
-        : `The whole suite missed ${gaps.length} of ${plural(planted, "planted bug")}, each on a line it already covers.`,
+        ? `The whole suite caught every one of ${plural(planted, "planted bug")}${where}.`
+        : `The whole suite missed ${gaps.length} of ${plural(planted, "planted bug")}, each on a ${since === undefined ? "" : "changed "}line it already covers.`,
     "",
     `${report.repo} (${report.runner}). Source coverage: ${summaryText(report.coverage)}. ${edited ? "Every other source file was" : "Every source file was"} put back, and no test was changed.`,
     "",

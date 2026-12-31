@@ -110,6 +110,111 @@ export async function changedFiles(repoRoot: string, sinceRef: string, deps: Git
   return out;
 }
 
+/** Git quotes a path with a quote, a backslash or a control byte in it, C style. */
+function unquotePath(raw: string): string {
+  if (!raw.startsWith('"') || !raw.endsWith('"')) return raw;
+  const simple: Record<string, number> = { n: 10, t: 9, r: 13, a: 7, b: 8, f: 12, v: 11 };
+  const bytes: number[] = [];
+  // One character per byte, since the escapes stand for bytes.
+  const body = Buffer.from(raw.slice(1, -1)).toString("latin1");
+  for (let i = 0; i < body.length; i += 1) {
+    if (body[i] !== "\\") {
+      bytes.push(body.charCodeAt(i));
+      continue;
+    }
+    const octal = /^[0-7]{3}/.exec(body.slice(i + 1));
+    if (octal) {
+      bytes.push(Number.parseInt(octal[0], 8));
+      i += 3;
+      continue;
+    }
+    i += 1;
+    bytes.push(simple[body[i]!] ?? body.charCodeAt(i));
+  }
+  return Buffer.from(bytes).toString("utf8");
+}
+
+/**
+ * How `changedLines` calls `git diff`. Each option here overrides a setting in
+ * the user's git config or the checkout's attributes that would change which
+ * lines count or how a path is written. The diff algorithm stays the user's.
+ */
+const LINE_DIFF = [
+  ...["-c", "core.quotePath=false", "diff", "--unified=0", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/"],
+  // Paths from the folder asked about, which may sit inside a larger checkout.
+  "--relative",
+  // A renamed file counts for its edited lines, and a copy for every line.
+  ...["--find-renames", "-l1000"],
+  "--ignore-submodules=all",
+  // The lines of the file itself, also for one the attributes convert or mark as not to be diffed.
+  ...["--no-textconv", "--text"],
+];
+
+/**
+ * The lines changed since `sinceRef`, as each changed file's line numbers in
+ * the checkout, by path relative to `repoRoot`.
+ *
+ * Only the new side counts: a hunk that only deletes adds nothing, and a deleted
+ * file is not there to have lines. Untracked files are not in `git diff`, as
+ * with `changedFiles`.
+ */
+export async function changedLines(repoRoot: string, sinceRef: string, deps: GitDeps = {}): Promise<Map<string, number[]>> {
+  const exec = deps.exec ?? runGit;
+  // The ref is a user's text: `--end-of-options` keeps it from being read as an option, and the
+  // closing `--` from being read as a path. `--` itself still ends the refs, so it is refused here.
+  const res =
+    sinceRef === "--"
+      ? { stdout: "", stderr: "that is not a ref", exitCode: 128 }
+      : await exec([...LINE_DIFF, "--end-of-options", sinceRef, "--"], repoRoot);
+  if (res.exitCode !== 0) {
+    const detail = (res.stderr || res.stdout).trim();
+    throw new Error(`git diff --unified=0 ${sinceRef} failed in ${repoRoot}: ${detail || `exit ${res.exitCode}`}`);
+  }
+
+  const found = new Map<string, number[]>();
+  // The file the next hunks belong to. None after a header that names no file in the checkout.
+  let current: string | undefined;
+  // Old and new lines of the hunk still to come. Counted, because an added line that reads
+  // `++ b/x` shows up as `+++ b/x` and must not be taken for a header.
+  let before = 0;
+  let after = 0;
+  let at = 0;
+  for (const line of res.stdout.split("\n")) {
+    if (before > 0 || after > 0) {
+      if (line.startsWith("\\")) continue;
+      if (line.startsWith("-")) {
+        before -= 1;
+        continue;
+      }
+      if (line.startsWith("+")) {
+        if (current !== undefined) {
+          const lines = found.get(current) ?? [];
+          lines.push(at);
+          found.set(current, lines);
+        }
+      } else {
+        // An unchanged line. GIT_DIFF_OPTS and diff.interHunkContext put them in a zero-context diff.
+        before -= 1;
+      }
+      after -= 1;
+      at += 1;
+      continue;
+    }
+    if (line.startsWith("+++ ")) {
+      // Git ends a path that holds a space with a tab.
+      const path = unquotePath(line.slice(4).replace(/\t$/, ""));
+      current = path.startsWith("b/") ? toPosix(path.slice(2)) : undefined;
+      continue;
+    }
+    const hunk = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    if (!hunk) continue;
+    before = Number(hunk[1] ?? 1);
+    at = Number(hunk[2]);
+    after = Number(hunk[3] ?? 1);
+  }
+  return found;
+}
+
 const TEST_FILE_PATTERNS = [
   /(^|\/)__tests__\//,
   /(^|\/)(spec|test|tests)\//,

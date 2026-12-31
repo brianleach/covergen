@@ -19,6 +19,7 @@ pushed, so a push that fails leaves a journal `pr --from` can finish.
 | `--report <path>` | Write the JSON report to this path. The markdown always goes to `<repo>/.covergen/audit.md`, or `gaps.md` there with `--gaps` |
 | `--deep` | Plant bugs against every case, not only the ones the static pass flagged |
 | `--gaps` | List the planted bugs on covered lines that no test in the suite catches, instead of judging cases (see below). Alone it only reports. With `--fix` it adds a test for each bug it lists, and with `--fix --pr` it opens a draft PR for those tests. Refused with `--resume` or `--deep`, and with `--pr` unless `--fix` is there too: a stopped `--gaps --fix` run is finished with `--resume <journal>` alone |
+| `--changed-since <ref>` | With `--gaps` only: look at the source lines changed since this git ref, list the ones no test runs, and plant bugs only on the ones some test runs (see below). Refused without `--gaps`, and with `--fix` |
 | `--pr` | The go-ahead to open a draft PR. Alone: cut the cases that catch nothing and cover nothing unique, and open a PR proposing it. With `--fix`: open the PR for the rewrites and removals the run made. With `--gaps --fix`, or with `--resume` on its journal: open the PR for the tests the run added |
 | `--min-savings-ms <n>` | Leave a case alone unless cutting it gives back at least this many ms per run |
 | `--fix` | Rewrite the weak cases and remove the redundant ones in the checkout. Calls the generator backend. Opens no PR unless `--pr` is given too |
@@ -144,6 +145,42 @@ Things to know when reading it:
 - Do not edit the sources while it runs. If one changes under it, the run stops
   with exit code `1`, leaves that file as it is, and names the bug that may still
   be in it. A signal and a hard kill are covered in "Killing a run".
+
+`--gaps --changed-since <ref>` asks both questions about one change, for example a
+branch before it is merged: `covergen audit --repo <name> --gaps --changed-since main`.
+It reads `git diff <ref>` for the lines that are new or changed in the checkout,
+and reports two lists:
+
+```
+## Changed lines no test runs
+
+- src/parking.ts:11 return parkingFee(hours) / 2;
+
+## Planted bugs on changed lines no test catches
+
+- src/parking.ts:5 numeric: 20 to 21, in: if (fee > 20) return 20;
+```
+
+What is in scope and what is not:
+
+- Only files that match the repo's `sources` and are not tests or excluded count,
+  as for `sweep --changed-since`. Deleted lines and deleted files have nothing to
+  list. Untracked files are not in `git diff`, so `git add` a new file first. A
+  renamed file counts for the lines edited in it, and a file marked `-diff` in
+  `.gitattributes` counts like any other.
+- A changed line is on the first list when the coverage run measured it at no
+  hits, or when no test loads its file at all, in which case every changed line
+  of that file is listed. A changed line the runner does not measure in a file it
+  did measure (a comment, a blank line, a type) is not listed. This coverage run
+  asks the runner for the whole project, so a file no test loads is reported.
+- Bugs are planted only on changed lines some test runs, so the second list never
+  names an unchanged line. `--limit` caps how many changed files get bugs
+  planted, highest-value first, and never shortens the first list.
+- The report and the JSON name the ref (`changedSince`), the changed files and
+  lines in scope (`changed`) and the first list (`uncovered`), next to the usual
+  `gaps`. When no source line changed, the suite is not run at all.
+- It only reports. `--fix` is refused with it for now, and `--resume`, `--deep`
+  and `--pr` are refused as for plain `--gaps`.
 
 `--gaps --fix` goes on to write tests for that list. It takes the bugs in report
 order and asks the generator backend for each: one new test case that passes
