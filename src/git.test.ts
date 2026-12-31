@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -76,10 +76,10 @@ describe("changedFiles", () => {
 describe("changedLines", () => {
   const lines = async (stdout: string): Promise<Record<string, number[]>> => Object.fromEntries(await changedLines("/repo", "main", { exec: fakeExec(stdout).exec }));
 
-  it("asks git for a zero-context diff against the ref in the repo root, with the prefixes pinned", async () => {
+  it("asks git for a zero-context diff against the ref in the repo root, with every option pinned", async () => {
     const { exec, calls } = fakeExec("");
     expect((await changedLines("/repo", "origin/main", { exec })).size).toBe(0);
-    expect(calls).toEqual([{ args: ["-c", "core.quotePath=false", "diff", "--unified=0", "--inter-hunk-context=0", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "origin/main", "--"], cwd: "/repo" }]);
+    expect(calls).toEqual([{ args: ["-c", "core.quotePath=false", "diff", "--unified=0", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", "--relative", "--find-renames", "-l1000", "--ignore-submodules=all", "--no-textconv", "--text", "--end-of-options", "origin/main", "--"], cwd: "/repo" }]);
   });
 
   it("gives the new-side line numbers of added and modified hunks, and merges the hunks of one file", async () => {
@@ -203,6 +203,95 @@ describe("changedLines", () => {
   it("refuses a folder given where a ref belongs, instead of comparing with the index", async () => {
     const { root } = await edited();
     await expect(changedLines(root, "app")).rejects.toThrow(/git diff --unified=0 app failed/);
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it.each(["--output=app/a.rb", "--cached", "--stat", "--", ""])("refuses %j as a ref, and changes no file", async (ref) => {
+    const { root } = await edited();
+    const before = await readFile(join(root, "app/a.rb"), "utf8");
+    await expect(changedLines(root, ref)).rejects.toThrow(`git diff --unified=0 ${ref} failed`);
+    expect(await readFile(join(root, "app/a.rb"), "utf8")).toBe(before);
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it("counts only the changed lines when the environment asks git for lines around them, blank ones included", async () => {
+    const { root, git } = await edited();
+    await writeFile(join(root, "app/b.rb"), "one\n\nthree\n");
+    git("add", ".");
+    git("commit", "-q", "-m", "second");
+    await writeFile(join(root, "app/b.rb"), "one\n\nTHREE\n");
+    git("config", "diff.suppressBlankEmpty", "true");
+    vi.stubEnv("GIT_DIFF_OPTS", "-u5");
+    try {
+      expect(Object.fromEntries(await changedLines(root, "HEAD"))).toEqual({ "app/b.rb": [3] });
+      expect(Object.fromEntries(await changedLines(root, "HEAD~1"))).toEqual({ "app/a.rb": [2, 5], "app/b.rb": [1, 2, 3] });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it.each([
+    ["diff.renames", "false"],
+    ["diff.renames", "copies"],
+    ["diff.renameLimit", "1"],
+  ])("counts the edited lines of a renamed file and every line of a copy, with %s set to %s", async (key, value) => {
+    const { root, git } = await edited();
+    const other = Array.from({ length: 12 }, (_, i) => `other ${i + 1}`);
+    await writeFile(join(root, "app/b.rb"), `${other.join("\n")}\n`);
+    git("add", ".");
+    git("commit", "-q", "-m", "second");
+    git("config", key, value);
+    const a = (await readFile(join(root, "app/a.rb"), "utf8")).replace("line 9\n", "moved\n");
+    other[2] = "moved";
+    git("mv", "app/a.rb", "app/a2.rb");
+    git("mv", "app/b.rb", "app/b2.rb");
+    await writeFile(join(root, "app/a2.rb"), a);
+    await writeFile(join(root, "app/b2.rb"), `${other.join("\n")}\n`);
+    git("add", ".");
+    expect(Object.fromEntries(await changedLines(root, "HEAD"))).toEqual({ "app/a2.rb": [9], "app/b2.rb": [3] });
+    git("commit", "-q", "-m", "third");
+    // The original changes too, which is when git looks for a copy of it.
+    await writeFile(join(root, "app/copy.rb"), a);
+    await writeFile(join(root, "app/a2.rb"), a.replace("line 1\n", "first\n"));
+    git("add", ".");
+    expect(Object.fromEntries(await changedLines(root, "HEAD"))).toEqual({ "app/a2.rb": [1], "app/copy.rb": Array.from({ length: 12 }, (_, i) => i + 1) });
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it.each(["short", "log", "diff"])("counts nothing in a submodule, with diff.submodule set to %s", async (value) => {
+    const { root, git } = await edited();
+    const inner = await edited();
+    git("-c", "protocol.file.allow=always", "submodule", "add", "-q", inner.root, "lib");
+    git("commit", "-q", "-m", "second", "--", "lib", ".gitmodules");
+    git("config", "diff.submodule", value);
+    await writeFile(join(root, "lib/app/a.rb"), "changed\n");
+    execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qam", "inside"], { cwd: join(root, "lib"), stdio: "ignore" });
+    expect(Object.fromEntries(await changedLines(root, "HEAD"))).toEqual({ "app/a.rb": [2, 5] });
+    await rm(root, { recursive: true, force: true });
+    await rm(inner.root, { recursive: true, force: true });
+  });
+
+  it("reads a path that holds both a quote and an emoji", async () => {
+    const { root, git } = await edited();
+    await writeFile(join(root, 'app/"🚗" café.rb'), "n\n");
+    git("add", ".");
+    expect((await changedLines(root, "HEAD")).get('app/"🚗" café.rb')).toEqual([1]);
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it("gives paths from the folder it was asked about when that is inside a larger checkout", async () => {
+    const { root, git } = await edited();
+    await writeFile(join(root, "outside.rb"), "n\n");
+    git("add", ".");
+    expect(Object.fromEntries(await changedLines(join(root, "app"), "HEAD"))).toEqual({ "a.rb": [2, 5] });
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it("counts the lines of a file the checkout marks as not to be diffed", async () => {
+    const { root } = await edited();
+    await writeFile(join(root, ".git/info/attributes"), "*.rb -diff\n");
+    expect(Object.fromEntries(await changedLines(root, "HEAD"))).toEqual({ "app/a.rb": [2, 5] });
     await rm(root, { recursive: true, force: true });
   });
 });

@@ -165,7 +165,9 @@ What is in scope and what is not:
 
 - Only files that match the repo's `sources` and are not tests or excluded count,
   as for `sweep --changed-since`. Deleted lines and deleted files have nothing to
-  list. Untracked files are not in `git diff`, so `git add` a new file first.
+  list. Untracked files are not in `git diff`, so `git add` a new file first. A
+  renamed file counts for the lines edited in it, and a file marked `-diff` in
+  `.gitattributes` counts like any other.
 - A changed line is on the first list when the coverage run measured it at no
   hits, or when no test loads its file at all, in which case every changed line
   of that file is listed. A changed line the runner does not measure in a file it

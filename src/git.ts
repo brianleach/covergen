@@ -115,10 +115,11 @@ function unquotePath(raw: string): string {
   if (!raw.startsWith('"') || !raw.endsWith('"')) return raw;
   const simple: Record<string, number> = { n: 10, t: 9, r: 13, a: 7, b: 8, f: 12, v: 11 };
   const bytes: number[] = [];
-  const body = raw.slice(1, -1);
+  // One character per byte, since the escapes stand for bytes.
+  const body = Buffer.from(raw.slice(1, -1)).toString("latin1");
   for (let i = 0; i < body.length; i += 1) {
     if (body[i] !== "\\") {
-      bytes.push(...Buffer.from(body[i]!, "utf8"));
+      bytes.push(body.charCodeAt(i));
       continue;
     }
     const octal = /^[0-7]{3}/.exec(body.slice(i + 1));
@@ -128,11 +129,26 @@ function unquotePath(raw: string): string {
       continue;
     }
     i += 1;
-    const ch = body[i] ?? "";
-    bytes.push(simple[ch] ?? ch.charCodeAt(0));
+    bytes.push(simple[body[i]!] ?? body.charCodeAt(i));
   }
   return Buffer.from(bytes).toString("utf8");
 }
+
+/**
+ * How `changedLines` calls `git diff`. Each option here overrides a setting in
+ * the user's git config or the checkout's attributes that would change which
+ * lines count or how a path is written. The diff algorithm stays the user's.
+ */
+const LINE_DIFF = [
+  ...["-c", "core.quotePath=false", "diff", "--unified=0", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/"],
+  // Paths from the folder asked about, which may sit inside a larger checkout.
+  "--relative",
+  // A renamed file counts for its edited lines, and a copy for every line.
+  ...["--find-renames", "-l1000"],
+  "--ignore-submodules=all",
+  // The lines of the file itself, also for one the attributes convert or mark as not to be diffed.
+  ...["--no-textconv", "--text"],
+];
 
 /**
  * The lines changed since `sinceRef`, as each changed file's line numbers in
@@ -144,10 +160,12 @@ function unquotePath(raw: string): string {
  */
 export async function changedLines(repoRoot: string, sinceRef: string, deps: GitDeps = {}): Promise<Map<string, number[]>> {
   const exec = deps.exec ?? runGit;
-  // Every option a user's git config could set differently is pinned, so it cannot change what is
-  // parsed. The closing `--` keeps a folder's name from being taken for a path to compare.
-  const pinned = ["--unified=0", "--inter-hunk-context=0", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/"];
-  const res = await exec(["-c", "core.quotePath=false", "diff", ...pinned, sinceRef, "--"], repoRoot);
+  // The ref is a user's text: `--end-of-options` keeps it from being read as an option, and the
+  // closing `--` from being read as a path. `--` itself still ends the refs, so it is refused here.
+  const res =
+    sinceRef === "--"
+      ? { stdout: "", stderr: "that is not a ref", exitCode: 128 }
+      : await exec([...LINE_DIFF, "--end-of-options", sinceRef, "--"], repoRoot);
   if (res.exitCode !== 0) {
     const detail = (res.stderr || res.stdout).trim();
     throw new Error(`git diff --unified=0 ${sinceRef} failed in ${repoRoot}: ${detail || `exit ${res.exitCode}`}`);
@@ -156,12 +174,30 @@ export async function changedLines(repoRoot: string, sinceRef: string, deps: Git
   const found = new Map<string, number[]>();
   // The file the next hunks belong to. None after a header that names no file in the checkout.
   let current: string | undefined;
-  // Lines of the hunk still to come. Counted, because an added line that reads
+  // Old and new lines of the hunk still to come. Counted, because an added line that reads
   // `++ b/x` shows up as `+++ b/x` and must not be taken for a header.
-  let body = 0;
+  let before = 0;
+  let after = 0;
+  let at = 0;
   for (const line of res.stdout.split("\n")) {
-    if (body > 0) {
-      if (!line.startsWith("\\")) body -= 1;
+    if (before > 0 || after > 0) {
+      if (line.startsWith("\\")) continue;
+      if (line.startsWith("-")) {
+        before -= 1;
+        continue;
+      }
+      if (line.startsWith("+")) {
+        if (current !== undefined) {
+          const lines = found.get(current) ?? [];
+          lines.push(at);
+          found.set(current, lines);
+        }
+      } else {
+        // An unchanged line. GIT_DIFF_OPTS and diff.interHunkContext put them in a zero-context diff.
+        before -= 1;
+      }
+      after -= 1;
+      at += 1;
       continue;
     }
     if (line.startsWith("+++ ")) {
@@ -172,14 +208,9 @@ export async function changedLines(repoRoot: string, sinceRef: string, deps: Git
     }
     const hunk = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
     if (!hunk) continue;
-    const removed = hunk[1] === undefined ? 1 : Number(hunk[1]);
-    const start = Number(hunk[2]);
-    const added = hunk[3] === undefined ? 1 : Number(hunk[3]);
-    body = removed + added;
-    if (current === undefined || added === 0) continue;
-    const lines = found.get(current) ?? [];
-    for (let n = 0; n < added; n += 1) lines.push(start + n);
-    found.set(current, lines);
+    before = Number(hunk[1] ?? 1);
+    at = Number(hunk[2]);
+    after = Number(hunk[3] ?? 1);
   }
   return found;
 }
