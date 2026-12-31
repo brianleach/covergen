@@ -79,7 +79,7 @@ describe("changedLines", () => {
   it("asks git for a zero-context diff against the ref in the repo root, with the prefixes pinned", async () => {
     const { exec, calls } = fakeExec("");
     expect((await changedLines("/repo", "origin/main", { exec })).size).toBe(0);
-    expect(calls).toEqual([{ args: ["-c", "core.quotePath=false", "diff", "--unified=0", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", "origin/main"], cwd: "/repo" }]);
+    expect(calls).toEqual([{ args: ["-c", "core.quotePath=false", "diff", "--unified=0", "--inter-hunk-context=0", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "origin/main", "--"], cwd: "/repo" }]);
   });
 
   it("gives the new-side line numbers of added and modified hunks, and merges the hunks of one file", async () => {
@@ -133,6 +133,9 @@ describe("changedLines", () => {
   it("does not take an added line that reads like a header for one", async () => {
     const diff = ["--- a/app/a.rb", "+++ b/app/a.rb", "@@ -1,0 +2,2 @@", "+++ b/app/fake.rb", "+@@ -1 +50 @@", "\\ No newline at end of file", "@@ -9 +11 @@", "-was", "+is", ""].join("\n");
     expect(await lines(diff)).toEqual({ "app/a.rb": [2, 3, 11] });
+    // The note after an old last line sits inside the hunk and is not one of its counted lines.
+    const noted = ["--- a/app/a.rb", "+++ b/app/a.rb", "@@ -1 +1 @@", "-was", "\\ No newline at end of file", "+++ b/app/fake.rb", "@@ -9 +11 @@", "-was", "+is", ""].join("\n");
+    expect(await lines(noted)).toEqual({ "app/a.rb": [1, 11] });
   });
 
   it("reads a path git quoted, and one that ends in a tab because it holds a space", async () => {
@@ -163,6 +166,43 @@ describe("changedLines", () => {
     git("add", "app/new file.rb");
     expect(Object.fromEntries(await changedLines(root, "HEAD"))).toEqual({ "app/a.rb": [2, 4], "app/new file.rb": [1] });
     await expect(changedLines(root, "no-such-ref")).rejects.toThrow(/no-such-ref/);
+    await rm(root, { recursive: true, force: true });
+  });
+
+  /** A committed checkout of one twelve-line file, with lines 2 and 5 then edited. */
+  async function edited(): Promise<{ root: string; git: (...args: string[]) => void }> {
+    const root = await mkdtemp(join(tmpdir(), "covergen-changed-lines-"));
+    const git = (...args: string[]): void => void execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", ...args], { cwd: root, stdio: "ignore" });
+    const lines = Array.from({ length: 12 }, (_, i) => `line ${i + 1}`);
+    await mkdir(join(root, "app"));
+    await writeFile(join(root, "app/a.rb"), `${lines.join("\n")}\n`);
+    git("init", "-q");
+    git("add", ".");
+    git("commit", "-q", "-m", "first");
+    lines[1] = "edited";
+    lines[4] = "edited";
+    await writeFile(join(root, "app/a.rb"), `${lines.join("\n")}\n`);
+    return { root, git };
+  }
+
+  it("does not count the unchanged lines between two hunks a user's git setting joins", async () => {
+    const { root, git } = await edited();
+    git("config", "diff.interHunkContext", "5");
+    expect(Object.fromEntries(await changedLines(root, "HEAD"))).toEqual({ "app/a.rb": [2, 5] });
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it("numbers the lines of the file itself, not of a text conversion the checkout sets up", async () => {
+    const { root, git } = await edited();
+    git("config", "diff.shifted.textconv", "sed 1d");
+    await writeFile(join(root, ".git/info/attributes"), "*.rb diff=shifted\n");
+    expect(Object.fromEntries(await changedLines(root, "HEAD"))).toEqual({ "app/a.rb": [2, 5] });
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it("refuses a folder given where a ref belongs, instead of comparing with the index", async () => {
+    const { root } = await edited();
+    await expect(changedLines(root, "app")).rejects.toThrow(/git diff --unified=0 app failed/);
     await rm(root, { recursive: true, force: true });
   });
 });

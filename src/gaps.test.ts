@@ -505,7 +505,7 @@ describe("runGaps --changed-since", () => {
       for (const line of lines) out.push(`@@ -${line} +${line} @@`, "-before", "+after");
     }
     const exec: GitExec = async (args) => {
-      refs.push(args.at(-1) ?? "");
+      refs.push(args.at(-2) ?? "");
       return { stdout: [...out, ...extra, ""].join("\n"), stderr: "", exitCode: 0 };
     };
     return { exec, refs };
@@ -601,10 +601,10 @@ describe("runGaps --changed-since", () => {
   it("caps the changed files it plants in with the limit, and never the list of lines no test runs", async () => {
     const repo = await checkout();
     const { runner } = suite(repo, { [RECEIPT]: [5], [PARKING]: [3, 4, 5, 6] }, () => ({}));
-    const report = await since(repo, runner, { [RECEIPT]: [4, 5], [PARKING]: [4, 5], [PERMIT]: [3] }, { limit: 1 });
+    const report = await since(repo, runner, { [RECEIPT]: [1, 5], [PARKING]: [4, 5], [PERMIT]: [3] }, { limit: 1 });
     expect(new Set(report.gaps.map((g) => g.path))).toEqual(new Set([PARKING]));
     expect(report).toMatchObject({ files: 2, filesSkipped: 1, changed: { files: 3, lines: 5 } });
-    expect(report.uncovered?.map((u) => `${u.path}:${u.line}`)).toEqual([`${PERMIT}:3`, `${RECEIPT}:4`]);
+    expect(report.uncovered?.map((u) => `${u.path}:${u.line}`)).toEqual([`${PERMIT}:3`, `${RECEIPT}:1`]);
   });
 
   it("skips a changed file with no covered changed line for planting, and still lists its lines", async () => {
