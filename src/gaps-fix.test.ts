@@ -239,6 +239,35 @@ describe("runGapsFix", () => {
     expect(await readJournal(summary.journal)).toMatchObject({ changedSince: "main", earlierSpecs: [SPEC] });
   });
 
+  it("refuses a resume when a spec the command wrote earlier is gone or edited, instead of reading its failure as a catch", async () => {
+    const EARLIER = "src/extra.test.ts";
+    for (const change of ["delete", "edit"] as const) {
+      const repo = await checkout();
+      const { runner } = suite(repo);
+      await writeFile(join(repo.cwd, EARLIER), "// a test for a changed line\n");
+      const first = await fix(repo, runner, generator(), [NUMERIC], { earlierSpecs: [EARLIER], maxFixes: 0 });
+      expect(first.undecided).toBe(1);
+      expect(Object.keys((await readJournal(first.journal)).specHashes ?? {})).toContain(EARLIER);
+      if (change === "delete") await rm(join(repo.cwd, EARLIER));
+      else await writeFile(join(repo.cwd, EARLIER), "// a test for a changed line \n");
+      const gen = generator();
+      const why = change === "delete" ? `${EARLIER} is gone from the checkout` : `${EARLIER} has changed since the run read it`;
+      await expect(fix(repo, runner, gen, [], { resume: first.journal, report: undefined })).rejects.toThrow(new GapsFixRefused(`cannot resume ${first.journal}: ${why}`));
+      expect(gen.asked).toHaveLength(0);
+      expect((await readJournal(first.journal)).added).toEqual([]);
+    }
+  });
+
+  it("does not count a run of a spec that is not there as catching a bug", async () => {
+    const repo = await checkout();
+    const { runner } = suite(repo);
+    const inner = runner.run;
+    runner.run = async (r, opts) => (opts.files.includes("src/gone.test.ts") ? result(FAILED) : inner(r, opts));
+    const gen = generator();
+    expect(statuses(await fix(repo, runner, gen, [NUMERIC], { earlierSpecs: ["src/gone.test.ts"] }))).toEqual(["added"]);
+    expect(gen.asked).toHaveLength(1);
+  });
+
   it("asks about a gap the added tests miss", async () => {
     const repo = await checkout();
     // The first added case sees only the limit moving to 21.

@@ -9,7 +9,7 @@ import { cp, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { watchForAbort, type SignalSource } from "./abort.js";
+import { Stopped, watchForAbort, type SignalSource } from "./abort.js";
 import { auditCommand, EXIT_ERROR, EXIT_NONE_ACCEPTED, EXIT_OK, type AuditOpts } from "./cli.js";
 import { findRepo, loadConfig } from "./config.js";
 import { runGaps, type Gap, type GapsReport, type UncoveredLine } from "./gaps.js";
@@ -158,6 +158,25 @@ describe("runUncoveredFix", () => {
     expect(summary).toMatchObject({ tests: 0, written: [], outcomes: [{ status: "refused" }] });
     expect(uncoveredFixLines(summary)).toContain("every one was taken out and the missed bugs were not asked about:\n    combined accepted specs failed on run 1 of 3:\n    boom\n");
     await expect(fix(reportOf([line(1)]), () => { throw new Error("no lcov"); })).rejects.toThrow("no lcov");
+  });
+
+  it("says which tests are still in the checkout when the run breaks on an ordinary error", async () => {
+    let status = "";
+    const exec: UncoveredFixArgs["exec"] = (command, args) => git(status)(command, args);
+    const crash = (): RunSummary => {
+      status = ` M ${SPEC}\n`;
+      throw new Error("the backend went away");
+    };
+    await expect(fix(reportOf([line(1)]), crash, { exec })).rejects.toThrow(
+      `the backend went away\nThe tests kept before that are in the checkout, in ${SPEC}. Commit them, then run the same command again for the rest.`,
+    );
+    const stop = (): RunSummary => {
+      status = ` M ${SPEC}\n`;
+      throw new Stopped("SIGTERM");
+    };
+    status = "";
+    await expect(fix(reportOf([line(1)]), stop, { exec })).rejects.toThrow(Stopped);
+    await expect(fix(reportOf([line(1)]), () => { throw new Error("no lcov"); })).rejects.toThrow(/^no lcov$/);
   });
 
   it("refuses a dirty spec of either half before anything runs", async () => {

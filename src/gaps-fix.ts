@@ -293,8 +293,10 @@ async function fixGaps(args: GapsFixArgs, watch: AbortWatch): Promise<GapsFixSum
     path = journalPath(stateDir, journal.id);
     const head = await exec("git", ["rev-parse", "HEAD"], repo.root);
     if (head.exitCode === 0) journal.baseSha = head.stdout.trim();
-    // Every file the run reads to decide a gap, hashed before it reads one.
-    for (const spec of specs.sort()) {
+    // Every file the run reads to decide a gap, hashed before it reads one. The
+    // earlier specs are among them: a resume that finds one gone or edited would
+    // read its failing run as a bug caught.
+    for (const spec of [...new Set([...specs, ...earlierSpecs])].sort()) {
       const hash = await sourceFileHash(repo.cwd, spec);
       if (hash !== undefined) (journal.specHashes as Record<string, string | null>)[spec] = hash;
     }
@@ -345,6 +347,8 @@ async function fixGaps(args: GapsFixArgs, watch: AbortWatch): Promise<GapsFixSum
   const caughtByAdded = async (bug: ReplantedMutant): Promise<{ spec: string; case?: string } | undefined> => {
     const earlier: { spec: string; case?: string }[] = (journal.earlierSpecs ?? []).map((spec) => ({ spec }));
     for (const test of [...earlier, ...added]) {
+      // A run of a file that is not there fails whatever is planted.
+      if (!existsSync(join(repo.cwd, test.spec))) continue;
       const planted = plant(watch, snapshot(join(repo.cwd, bug.path)), bug.mutant.source);
       let run;
       try {

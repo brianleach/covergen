@@ -11,7 +11,7 @@
 
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
-import { stoppable, watched, type AbortWatch } from "./abort.js";
+import { stoppable, Stopped, watched, type AbortWatch } from "./abort.js";
 import type { Config } from "./config.js";
 import type { GapsReport, UncoveredLine } from "./gaps.js";
 import { GapsFixRefused } from "./gaps-fix.js";
@@ -128,7 +128,14 @@ export async function runUncoveredFix(args: UncoveredFixArgs): Promise<Uncovered
         changed: { since: report.changedSince ?? "", lines: wanted, maxSegments: args.maxFixes },
       });
     } catch (err) {
-      if (!(err instanceof RunFailed)) throw err;
+      if (err instanceof Stopped) throw err;
+      if (!(err instanceof RunFailed)) {
+        // These specs were clean when the run began, so an edit on one is a test it kept before it broke.
+        const kept = await dirtySpecs(repo, [...specs], exec).catch(() => []);
+        if (kept.length === 0) throw err;
+        const why = err instanceof Error ? err.message : String(err);
+        throw new Error(`${why}\nThe tests kept before that are in the checkout, in ${kept.join(", ")}. Commit them, then run the same command again for the rest.`, { cause: err });
+      }
       summary = err.summary;
       reverted = err.message;
     }
