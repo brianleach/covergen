@@ -68,7 +68,8 @@ export async function sweepTargets(args: TargetArgs): Promise<string[]> {
     throw new Error(`Unknown --order "${order}". Use value, gap or glob.`);
   }
   let targets: string[];
-  if (args.changedSince) {
+  // An empty ref is a mistake git refuses, not a request for the whole repo.
+  if (args.changedSince !== undefined) {
     const changed = await changedFiles(repo.root, args.changedSince);
     targets = toCwdRelative(repo, changed).filter((rel) => matchesSources(repo, rel));
   } else {

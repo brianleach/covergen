@@ -8,6 +8,9 @@ What changed for someone using covergen, newest release first.
   branch changed: the changed lines no test runs, then the planted bugs on
   changed lines the suite misses. It says what became of each, and leaves the
   tests in the checkout for you to read and commit.
+- `sweep --changed-since <ref>` now finds the changed files of a repo that is a
+  subfolder of a larger checkout, and an empty ref is refused instead of sweeping
+  the whole repo.
 - `audit --gaps --changed-since <ref>` looks only at the source lines changed
   since a git ref. It lists the changed lines no test runs, and the planted bugs
   on the changed lines some test runs that the whole suite still misses. Alone it
