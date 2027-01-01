@@ -48,7 +48,8 @@ export const OLD_MISSED = "src/deposit.ts:3 numeric: 30 to 31";
 
 const silent = createLogger({ level: "silent" });
 const loaded = loadConfig(join(CHECKOUT, "fixtures", "covergen.fixtures.yaml"));
-// One model for both jobs, so the replay also answers repairs and nothing reaches the network.
+// One model for both jobs, so the replay also answers repairs. With the key-only backend and no real
+// key below, nothing reaches the network and no generator program is looked for on PATH.
 const config = { ...loaded, anthropic: { ...loaded.anthropic, repair_model: loaded.anthropic.generator_model } };
 
 /** The synthetic identity the temp copy is committed with. */
@@ -151,7 +152,7 @@ export async function runDemo(): Promise<DemoRun> {
       log: silent,
       opts,
       gaps: async (args) => (report = await runGaps(args)),
-      linesFix: async (args) => (lines = await runUncoveredFix({ ...args, wrapGenerator: () => replayPlaces(calls) })),
+      linesFix: async (args) => (lines = await runUncoveredFix({ ...args, backend: "api", apiKey: "not-a-key", wrapGenerator: () => replayPlaces(calls) })),
       gapsFix: (args) => runGapsFix({ ...args, generators: { generator: bugs, repairer: bugs } as unknown as GapsFixArgs["generators"] }),
       out: (text) => (out += text),
       err: (text) => (out += text),

@@ -45,6 +45,8 @@ export interface UncoveredFixArgs {
   /** Places the generator is asked about at most. */
   maxFixes: number;
   abort?: AbortWatch;
+  /** Backend for this run, over the config. Set by the demo, whose replies are replayed. */
+  backend?: PipelineArgs["backend"];
   /** Injected in tests so no model is called. */
   wrapGenerator?: PipelineArgs["wrapGenerator"];
   /** Injected in tests so no toolchain is needed. */
@@ -121,6 +123,7 @@ export async function runUncoveredFix(args: UncoveredFixArgs): Promise<Uncovered
         ...(head.exitCode === 0 ? { baseSha: head.stdout.trim() } : {}),
         limits,
         abort: watch,
+        ...(args.backend ? { backend: args.backend } : {}),
         ...(args.wrapGenerator ? { wrapGenerator: args.wrapGenerator } : {}),
         changed: { since: report.changedSince ?? "", lines: wanted, maxSegments: args.maxFixes },
       });
