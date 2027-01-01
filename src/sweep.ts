@@ -234,7 +234,7 @@ async function waitingJournal(config: Config, repo: RepoConfig, dirty: string[])
   for (const name of (await readdir(dir).catch(() => [])).sort().reverse()) {
     const path = join(dir, name);
     const journal = await readJournal(path).then(unopened, () => undefined);
-    if (journal?.repo !== repo.name || journal.status === "running") continue;
+    if (journal?.repo !== repo.name || journal.status === "running" || journal.changedSince !== undefined) continue;
     const audit = journal.kind === "audit";
     const specs = audit ? Object.keys(journal.specHashes ?? {}) : journal.accepted.map((e) => e.spec);
     if (specs.length === 0 || !specs.every(isDirty)) continue;
@@ -642,6 +642,11 @@ async function openRest(args: PrFromJournalArgs, openPr: typeof openDraftPrs): P
   const { config, repo, journal, log } = args;
   if (journal.repo !== repo.name) {
     throw new Error(`journal ${journal.id} belongs to repo "${journal.repo}", not "${repo.name}".`);
+  }
+  if (journal.changedSince !== undefined) {
+    throw new Error(
+      `journal ${journal.id} is from an audit --gaps --changed-since --fix run, which opens no pull request yet. Its tests are in the checkout: read them and commit them yourself.`,
+    );
   }
   if (journal.kind === "gaps") return openGapsPrFromJournal(args, openPr);
   if (journal.kind === "audit") return openAuditPrFromJournal(args, openPr);

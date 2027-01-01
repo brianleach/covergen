@@ -230,6 +230,9 @@ describe("sweepAll", () => {
     expect(await skipped(["src/a.test.ts", "notes.txt"])).toMatchObject({ journal: older });
     const audit = await save("8", "src/a.test.ts", { kind: "audit", accepted: [], specHashes: { "src/a.test.ts": await specFileHash(r1.cwd, "src/a.test.ts") as string } });
     expect(await skipped(["src/a.test.ts"])).toMatchObject({ journal: audit });
+    // pr --from refuses the journal of a --changed-since run, so it is not offered.
+    await save("9", "src/a.test.ts", { changedSince: "main" });
+    expect(await skipped(["src/a.test.ts"])).toMatchObject({ journal: audit });
     // Edited since, so pr --from would refuse it.
     await writeFile(join(r1.cwd, "src", "a.test.ts"), "// edited\n");
     const plain = await skipped(["src/a.test.ts"]);

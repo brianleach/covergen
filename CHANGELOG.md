@@ -4,10 +4,14 @@ What changed for someone using covergen, newest release first.
 
 ## Unreleased
 
+- `audit --gaps --changed-since <ref> --fix` adds tests for what a
+  branch changed: the changed lines no test runs, then the planted bugs on
+  changed lines the suite misses. It says what became of each, and leaves the
+  tests in the checkout for you to read and commit.
 - `audit --gaps --changed-since <ref>` looks only at the source lines changed
   since a git ref. It lists the changed lines no test runs, and the planted bugs
-  on the changed lines some test runs that the whole suite still misses. It only
-  reports: nothing is edited, and it is refused with `--fix` for now.
+  on the changed lines some test runs that the whole suite still misses. Alone it
+  only reports, and nothing is edited.
 - `audit --gaps --fix --pr` opens a draft PR for the tests it added, and
   `covergen pr --from <journal>` opens the same one later. The PR says which bug
   each test catches that nothing caught before, what line coverage did, and

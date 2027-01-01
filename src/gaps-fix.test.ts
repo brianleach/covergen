@@ -215,6 +215,30 @@ describe("runGapsFix", () => {
     expect(await specNow(repo)).toBe(`${SPEC_TEXT.trimEnd()}\n\n${caseCode(1)}\n`);
   });
 
+  it("takes a spec the same command has just written as its own, and spends no call on a bug one of its tests catches", async () => {
+    const repo = await checkout();
+    // The spec as a whole fails with the numeric bug planted, as a test for a changed line would make it.
+    const { runner, calls } = suite(repo, () => true, {});
+    const inner = runner.run;
+    runner.run = async (r, opts) => {
+      const source = await readFile(join(repo.cwd, SOURCE), "utf8");
+      const whole = opts.files.length === 1 && opts.caseFilter === undefined && !opts.coverage;
+      return whole && source.includes("fee > 21") ? result(FAILED) : inner(r, opts);
+    };
+    const gen = generator();
+    const dirty = async (_command: string, args: string[]): Promise<GitExecResult> => ({ stdout: args.includes("status") ? ` M ${SPEC}\n` : "", stderr: "", exitCode: 0 });
+    const gaps = [await gapOf(repo, NUMERIC), await gapOf(repo, RELATIONAL)];
+    const summary = await fix(repo, runner, gen, [], { exec: dirty, earlierSpecs: [SPEC], report: { ...reportOf(gaps), changedSince: "main" } });
+    expect(statuses(summary)).toEqual(["caught", "added"]);
+    expect(summary.outcomes[0]).toMatchObject({ spec: SPEC });
+    expect(summary.outcomes[0]?.case).toBeUndefined();
+    expect(gen.asked).toHaveLength(1);
+    expect(calls.length).toBeGreaterThan(0);
+    expect(gapsFixLines(summary)).toContain(`caught by an added test ${SOURCE}:5 numeric: 20 to 21: a new test in ${SPEC} already fails with it`);
+    // A resume reads both from the journal.
+    expect(await readJournal(summary.journal)).toMatchObject({ changedSince: "main", earlierSpecs: [SPEC] });
+  });
+
   it("asks about a gap the added tests miss", async () => {
     const repo = await checkout();
     // The first added case sees only the limit moving to 21.
@@ -939,11 +963,11 @@ describe("audit --gaps --fix", () => {
   });
 
   /** `covergen audit --resume <journal>` on a journal of the given kind, with every step stubbed. */
-  async function resumeCommand(kind: RunJournal["kind"] | "unreadable", over: Partial<AuditOpts> = {}) {
+  async function resumeCommand(kind: RunJournal["kind"] | "unreadable", over: Partial<AuditOpts> = {}, journal: Partial<RunJournal> = {}) {
     const repo = await checkout();
     const path = join(repo.cwd, "journal.json");
     if (kind === "unreadable") await writeFile(path, "not json");
-    else await writeJournal(path, { ...newJournal("audit-gaps", "j1"), ...(kind === undefined ? {} : { kind }) });
+    else await writeJournal(path, { ...newJournal("audit-gaps", "j1"), ...(kind === undefined ? {} : { kind }), ...journal });
     const gap = await gapOf(repo, NUMERIC);
     const ran: string[] = [];
     const seen: GapsFixArgs[] = [];
@@ -990,6 +1014,14 @@ describe("audit --gaps --fix", () => {
       expect(await resumed.code, String(kind)).toBe(EXIT_NONE_ACCEPTED);
       expect(resumed.ran, String(kind)).toEqual(["audit fix resume"]);
     }
+  });
+
+  it("refuses --pr on the journal of a --changed-since run before anything runs", async () => {
+    const plain = await resumeCommand("gaps", {}, { changedSince: "main" });
+    expect(await plain.code).toBe(EXIT_OK);
+    const withPr = await resumeCommand("gaps", { pr: true }, { changedSince: "main" });
+    await expect(withPr.code).rejects.toThrow("--pr cannot open a pull request for a --changed-since run yet");
+    expect(withPr.ran).toEqual([]);
   });
 
   it("refuses --gaps with --resume", async () => {

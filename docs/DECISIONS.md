@@ -517,6 +517,15 @@ loads shows its lines at no hits instead of being absent, and a file that is abs
 changed line listed. A changed line the runner does not measure in a measured file is left out: a
 comment is not untested code. It reports only, like plain `--gaps`.
 
+Update 2027-01-01: `--gaps --changed-since <ref> --fix` adds tests for both lists. The lines no test
+runs go through the unit pipeline and its gate, not a third one, told which lines the run is about:
+segments are cut from those lines, a test has to run one of them, and its planted bugs go there. The
+missed bugs go last and through the gap gate as before, because their journal hashes the specs as it
+starts, so a stopped run can still be resumed. That gate assumes the suite passes with the bug
+planted, which a test added a minute earlier can break, so those specs are asked about each bug
+before a call is spent. Neither journal describes the whole run, so no pull request is opened from
+either yet.
+
 ## 24. The audit fixes what it finds, behind the same gate
 
 2026-12-11

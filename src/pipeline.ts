@@ -43,6 +43,7 @@ import { freezableHashes, loadState, recordRun, saveState, skipSet } from "./sta
 import type {
   Candidate,
   CoverageMap,
+  FileCoverage,
   GateResult,
   GeneratorBackend,
   RepoConfig,
@@ -104,6 +105,35 @@ export interface PipelineArgs {
    * hashes cannot skip the next generator's candidates. Default true.
    */
   saveState?: boolean;
+  /** Write tests only for these lines, the ones a change touched and no test runs. */
+  changed?: ChangedScope;
+}
+
+/** What an `audit --gaps --changed-since --fix` run asks of the pipeline. */
+export interface ChangedScope {
+  /** The ref as given, for the journal. */
+  since: string;
+  /** The lines to write tests for, by path relative to repo.cwd. */
+  lines: ReadonlyMap<string, readonly number[]>;
+  /** Segments the generator is asked about at most, over every target. */
+  maxSegments: number;
+}
+
+/**
+ * The coverage a segment is cut from when a run is about some lines only: those
+ * lines, at no hits. A file the baseline never reported has no record to hold
+ * them, so they are taken as they are.
+ */
+function onlyLines(path: string, file: FileCoverage | undefined, lines: readonly number[]): FileCoverage {
+  return { path, lines: new Map(lines.filter((line) => file === undefined || file.lines.get(line) === 0).map((line) => [line, 0])) };
+}
+
+/** The spec an existing test of `target` is in, and the one a new test goes to. */
+export async function specForTarget(repo: RepoConfig, target: string, exists: (rel: string) => boolean): Promise<{ nearest?: string; spec: string }> {
+  const nearest = await findNearestSpec(repo, target, exists);
+  // A template the config states wins; the nearest spec is then only the
+  // prompt's style example.
+  return { nearest, spec: repo.specTemplateExplicit ? repo.specPath(target) : (nearest ?? repo.specPath(target)) };
 }
 
 const emptyTokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
@@ -600,11 +630,9 @@ async function prepare(args: PipelineArgs, runner: Runner, watch: AbortWatch) {
   const specFor = new Map<string, string>();
   const nearestFor = new Map<string, string>();
   for (const target of targets) {
-    const nearest = await findNearestSpec(repo, target, exists);
+    const { nearest, spec } = await specForTarget(repo, target, exists);
     if (nearest) nearestFor.set(target, nearest);
-    // A template the config states wins; the nearest spec is then only the
-    // prompt's style example.
-    specFor.set(target, repo.specTemplateExplicit ? repo.specPath(target) : (nearest ?? repo.specPath(target)));
+    specFor.set(target, spec);
   }
   const originalSpecs = new Map([...new Set(specFor.values())].map((spec) => [spec, snapshot(resolve(repo.cwd, spec))]));
 
@@ -658,6 +686,7 @@ async function runTargets(args: PipelineArgs, watch: AbortWatch): Promise<RunSum
   const stateDir = stateDirFor(config, repo);
   const journal = newJournal(repo.name, journalId());
   journal.baseSha = args.baseSha;
+  if (args.changed) journal.changedSince = args.changed.since;
   const journalFile = dryRun ? undefined : journalPath(stateDir, journal.id);
   /** True once the journal has been given an outcome, so a crash cannot overwrite one. */
   let journalClosed = false;
@@ -686,6 +715,12 @@ async function runTargets(args: PipelineArgs, watch: AbortWatch): Promise<RunSum
   gens = prepared;
 
   const candidates: Candidate[] = [];
+  /** Wanted lines nobody was asked about. Kept only on a run about some lines. */
+  const left: NonNullable<RunSummary["left"]> = [];
+  const leave = (path: string, lines: readonly number[], reason: string): void => {
+    if (args.changed && lines.length > 0) left.push({ path, lines: [...lines], reason });
+  };
+  let segmentsAsked = 0;
   /** Which run-wide ceiling stopped this run early, if any. */
   let limitHit: RunSummary["limitHit"];
   /** Spec files an accepted whole-file candidate wrote to disk this run. */
@@ -731,6 +766,7 @@ async function runTargets(args: PipelineArgs, watch: AbortWatch): Promise<RunSum
         source = await readFile(resolve(repo.cwd, target), "utf8");
       } catch (err) {
         log.warn({ target, err: String(err) }, "skipping target, source unreadable");
+        leave(target, args.changed?.lines.get(target) ?? [], "the source could not be read");
         continue;
       }
 
@@ -742,16 +778,27 @@ async function runTargets(args: PipelineArgs, watch: AbortWatch): Promise<RunSum
       const specLinesBefore = await specFileLines(repo.cwd, specPath);
       if (specFileFull(specLinesBefore, perFileCap)) {
         log.info({ target, spec: specPath, lines: specLinesBefore, max: perFileCap }, "spec is at the per-file ceiling, leaving it for the next run");
+        leave(target, args.changed?.lines.get(target) ?? [], `${specPath} is at the per-file ceiling of ${perFileCap} lines`);
         continue;
       }
 
-      const segments = buildSegments({
+      const wanted = args.changed?.lines.get(target);
+      const coverage = wanted ? onlyLines(target, baseline.get(target), wanted) : baseline.get(target);
+      const cut = buildSegments({
         path: target,
         source,
-        coverage: baseline.get(target),
+        coverage,
         maxLines: config.segments.max_lines,
         maxPerFile: config.segments.max_per_file,
       });
+      const segments = args.changed ? cut.slice(0, Math.max(0, args.changed.maxSegments - segmentsAsked)) : cut;
+      segmentsAsked += segments.length;
+      leave(target, cut.slice(segments.length).flatMap((s) => s.uncoveredLines), `--max-fixes ${args.changed?.maxSegments} reached`);
+      if (wanted) {
+        const held = new Set(cut.flatMap((s) => s.uncoveredLines));
+        leave(target, wanted.filter((line) => !coverage?.lines.has(line)), "some test ran it when the suite was measured again");
+        leave(target, wanted.filter((line) => coverage?.lines.has(line) && !held.has(line)), `segments.max_per_file (${config.segments.max_per_file}) left it out of this run`);
+      }
       if (segments.length === 0) {
         log.info({ target }, "no uncovered segments, skipping");
         continue;
@@ -813,6 +860,8 @@ async function runTargets(args: PipelineArgs, watch: AbortWatch): Promise<RunSum
               return await generator.generate(blocks, segment, specPath, asWholeFile);
             } catch (err) {
               log.warn({ target, segment: segment.startLine, err: String(err) }, "generation failed");
+              // A signal cuts a call off too, and the summary says that itself.
+              if (!watch.aborted()) leave(target, segment.uncoveredLines, `the generator gave no usable reply: ${String(err instanceof Error ? err.message : err).split("\n")[0]}`);
               return undefined;
             }
           },
@@ -861,6 +910,7 @@ async function runTargets(args: PipelineArgs, watch: AbortWatch): Promise<RunSum
             baseline,
             specBaseline,
             sourceRel: target,
+            ...(wanted ? { wanted } : {}),
             opts: { k: config.gate.k, timeoutMs: config.gate.timeout_ms },
             abort: watch,
             mutation: {
@@ -951,6 +1001,7 @@ async function runTargets(args: PipelineArgs, watch: AbortWatch): Promise<RunSum
           // segments are the next run's work, and the file stays reviewable.
           if (!dryRun && specFileFull(await specFileLines(repo.cwd, spec), perFileCap)) {
             const rest = queue.slice(i + 1).filter((c) => c.specPath !== spec);
+            leave(target, queue.slice(i + 1).filter((c) => c.specPath === spec).flatMap((c) => c.segment.uncoveredLines), `${spec} reached the per-file ceiling of ${perFileCap} lines`);
             if (rest.length < queue.length - i - 1) {
               log.info({ spec, max: perFileCap, dropped: queue.length - i - 1 - rest.length }, "spec reached the per-file ceiling, leaving its remaining segments for the next run");
             }
@@ -1024,6 +1075,7 @@ async function runTargets(args: PipelineArgs, watch: AbortWatch): Promise<RunSum
       backend,
       limitHit,
       aborted,
+      ...(args.changed ? { left } : {}),
       journal: journalFile,
       // A subscription run has no dollar meter, so it reports tokens and nothing else.
       // A local model has no bill at all, which is a figure, not an unknown.

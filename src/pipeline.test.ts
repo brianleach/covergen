@@ -302,6 +302,60 @@ describe("runPipeline", () => {
     expect((h.applyAccepted.mock.calls[0] as unknown[])?.[1]).toHaveLength(1);
   });
 
+  describe("on some lines only", () => {
+    const fileMap = (lines: [number, number][], path = TARGET): Map<string, unknown> => new Map([[path, { path, lines: new Map(lines) }]]);
+    const changedRun = async (lines: [string, number[]][], maxSegments = 10, over: Partial<Config> = {}) => {
+      const repo = await fixtureRepo();
+      const summary = await runPipeline({
+        config: config(repo, over),
+        repo,
+        targets: lines.map(([path]) => path),
+        dryRun: false,
+        log: silentLogger(),
+        changed: { since: "main", lines: new Map(lines), maxSegments },
+      });
+      return { summary, repo };
+    };
+    const cutFrom = (call: number): [number, number][] => [...(h.buildSegments.mock.calls[call]?.[0] as { coverage: { lines: Map<number, number> } }).coverage.lines];
+
+    it("cuts segments from the wanted lines the baseline has at no hits, hands them to the gate and names the ref in the journal", async () => {
+      h.readLcov.mockResolvedValue(fileMap([[1, 1], [2, 0], [3, 0], [4, 5]]));
+      const { summary } = await changedRun([[TARGET, [2, 4]]]);
+      expect(cutFrom(0)).toEqual([[2, 0]]);
+      expect(h.evaluate.mock.calls[0]?.[0]).toMatchObject({ wanted: [2, 4] });
+      expect(summary.left).toEqual([{ path: TARGET, lines: [4], reason: "some test ran it when the suite was measured again" }]);
+      expect(JSON.parse(await readFile(summary.journal as string, "utf8")).changedSince).toBe("main");
+    });
+
+    it("takes every wanted line of a file the baseline never reported", async () => {
+      await changedRun([[TARGET, [2, 3]]]);
+      expect(cutFrom(0)).toEqual([[2, 0], [3, 0]]);
+    });
+
+    it("asks about at most maxSegments places over every target, and says which lines were left and why", async () => {
+      h.buildSegments.mockImplementation(({ path }: { path: string }) => (path === TARGET ? [segment(1)] : [{ ...segment(1), path }, { ...segment(2), path }]));
+      const { summary } = await changedRun([[TARGET, [2]], [TARGET2, [2, 3, 4]]], 2);
+      expect(h.generate).toHaveBeenCalledTimes(2);
+      expect(summary.left).toEqual([
+        { path: TARGET2, lines: [3], reason: "--max-fixes 2 reached" },
+        { path: TARGET2, lines: [4], reason: "segments.max_per_file (8) left it out of this run" },
+      ]);
+    });
+
+    it("says which lines got no usable reply, and which sit behind a full spec or an unreadable source", async () => {
+      h.generate.mockRejectedValue(new Error("the backend went away\nmore"));
+      expect((await changedRun([[TARGET, [2]]])).summary.left).toEqual([{ path: TARGET, lines: [2], reason: "the generator gave no usable reply: the backend went away" }]);
+      expect((await changedRun([["app/services/gone.rb", [1]]])).summary.left).toEqual([{ path: "app/services/gone.rb", lines: [1], reason: "the source could not be read" }]);
+    });
+
+    it("leaves a run on whole files as it was", async () => {
+      const summary = await run(await fixtureRepo());
+      expect("left" in summary).toBe(false);
+      expect("wanted" in (h.evaluate.mock.calls[0]?.[0] as object)).toBe(false);
+      expect("changedSince" in JSON.parse(await readFile(summary.journal as string, "utf8"))).toBe(false);
+    });
+  });
+
   it("leaves a spec that has reached the per-file ceiling for the next run", async () => {
     const repo = await fixtureRepo();
     await mkdir(join(repo.cwd, "spec/services"), { recursive: true });
