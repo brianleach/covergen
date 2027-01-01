@@ -453,6 +453,9 @@ describe("sweepAll", () => {
       expect(changed).toHaveLength(1);
       expect(changed).toEqual(all.filter((t) => t.endsWith("a.ts")));
 
+      // An empty ref is handed to git to refuse, not read as "no ref", which would take the whole repo.
+      expect(await sweepTargets({ ...base, order: "glob", changedSince: "" })).toEqual(changed);
+
       await expect(sweepTargets({ ...base, order: "random" })).rejects.toThrow(/Unknown --order "random"/);
     } finally {
       info.mockRestore();

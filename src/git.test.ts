@@ -37,12 +37,28 @@ function fakeExec(stdout: string, exitCode = 0, stderr = ""): { exec: GitExec; c
   return { exec, calls };
 }
 
+/** A committed checkout of one twelve-line file, with lines 2 and 5 then edited. */
+async function edited(): Promise<{ root: string; git: (...args: string[]) => void }> {
+  const root = await mkdtemp(join(tmpdir(), "covergen-changed-lines-"));
+  const git = (...args: string[]): void => void execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", ...args], { cwd: root, stdio: "ignore" });
+  const lines = Array.from({ length: 12 }, (_, i) => `line ${i + 1}`);
+  await mkdir(join(root, "app"));
+  await writeFile(join(root, "app/a.rb"), `${lines.join("\n")}\n`);
+  git("init", "-q");
+  git("add", ".");
+  git("commit", "-q", "-m", "first");
+  lines[1] = "edited";
+  lines[4] = "edited";
+  await writeFile(join(root, "app/a.rb"), `${lines.join("\n")}\n`);
+  return { root, git };
+}
+
 describe("changedFiles", () => {
   it("calls git diff --name-only with the ref in the repo root", async () => {
     const { exec, calls } = fakeExec("app/a.rb\n");
     await changedFiles("/repo", "origin/main", { exec, exists: () => true });
     expect(calls).toHaveLength(1);
-    expect(calls[0]?.args).toEqual(["diff", "--name-only", "origin/main"]);
+    expect(calls[0]?.args).toEqual(["diff", "--name-only", "--relative", "--end-of-options", "origin/main", "--"]);
     expect(calls[0]?.cwd).toBe("/repo");
   });
 
@@ -70,6 +86,40 @@ describe("changedFiles", () => {
   it("throws with the git stderr when the diff fails", async () => {
     const { exec } = fakeExec("", 128, "fatal: bad revision 'nope'");
     await expect(changedFiles("/repo", "nope", { exec, exists: () => true })).rejects.toThrow(/bad revision/);
+  });
+
+  it("lists the same files as a plain git diff for a branch, a commit and a tag", async () => {
+    const { root, git } = await edited();
+    git("tag", "v1");
+    await writeFile(join(root, "app/b.rb"), "new\n");
+    await writeFile(join(root, "top.rb"), "new\n");
+    await writeFile(join(root, "untracked.rb"), "new\n");
+    git("add", "app/b.rb", "top.rb");
+    git("commit", "-q", "-m", "second");
+    const plain = (ref: string): string[] => execFileSync("git", ["diff", "--name-only", ref], { cwd: root }).toString().trim().split("\n");
+    for (const ref of ["v1", "HEAD~1", "HEAD~1..HEAD"]) expect(await changedFiles(root, ref)).toEqual(plain(ref));
+    expect(await changedFiles(root, "v1")).toEqual(["app/a.rb", "app/b.rb", "top.rb"]);
+    expect(await changedFiles(root, "HEAD")).toEqual(["app/a.rb"]);
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it.each(["--output=app/a.rb", "--cached", "--stat", "--", "", "nope", "app"])("refuses %j as a ref, and changes no file", async (ref) => {
+    const { root } = await edited();
+    const before = await readFile(join(root, "app/a.rb"), "utf8");
+    await expect(changedFiles(root, ref)).rejects.toThrow(`git diff --name-only ${ref} failed`);
+    expect(await readFile(join(root, "app/a.rb"), "utf8")).toBe(before);
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it("gives paths from the folder it was asked about when that is inside a larger checkout", async () => {
+    const { root, git } = await edited();
+    // Changed outside the folder, and named like an unchanged file inside it.
+    await mkdir(join(root, "app/app"));
+    await writeFile(join(root, "app/app/a.rb"), "same\n");
+    git("add", "app/app");
+    git("commit", "-q", "-m", "second");
+    expect(await changedFiles(join(root, "app"), "HEAD")).toEqual(["a.rb"]);
+    await rm(root, { recursive: true, force: true });
   });
 });
 
@@ -168,22 +218,6 @@ describe("changedLines", () => {
     await expect(changedLines(root, "no-such-ref")).rejects.toThrow(/no-such-ref/);
     await rm(root, { recursive: true, force: true });
   });
-
-  /** A committed checkout of one twelve-line file, with lines 2 and 5 then edited. */
-  async function edited(): Promise<{ root: string; git: (...args: string[]) => void }> {
-    const root = await mkdtemp(join(tmpdir(), "covergen-changed-lines-"));
-    const git = (...args: string[]): void => void execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", ...args], { cwd: root, stdio: "ignore" });
-    const lines = Array.from({ length: 12 }, (_, i) => `line ${i + 1}`);
-    await mkdir(join(root, "app"));
-    await writeFile(join(root, "app/a.rb"), `${lines.join("\n")}\n`);
-    git("init", "-q");
-    git("add", ".");
-    git("commit", "-q", "-m", "first");
-    lines[1] = "edited";
-    lines[4] = "edited";
-    await writeFile(join(root, "app/a.rb"), `${lines.join("\n")}\n`);
-    return { root, git };
-  }
 
   it("does not count the unchanged lines between two hunks a user's git setting joins", async () => {
     const { root, git } = await edited();

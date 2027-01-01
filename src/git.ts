@@ -82,6 +82,24 @@ function toPosix(p: string): string {
 }
 
 /**
+ * What `git <args> <sinceRef>` prints, or an error naming `command`.
+ *
+ * The ref is a user's text: `--end-of-options` keeps it from being read as an option, and the
+ * closing `--` from being read as a path. `--` itself still ends the refs, so it is refused here.
+ */
+async function diffSince(exec: GitExec, args: string[], command: string, sinceRef: string, repoRoot: string): Promise<string> {
+  const res =
+    sinceRef === "--"
+      ? { stdout: "", stderr: "that is not a ref", exitCode: 128 }
+      : await exec([...args, "--end-of-options", sinceRef, "--"], repoRoot);
+  if (res.exitCode !== 0) {
+    const detail = (res.stderr || res.stdout).trim();
+    throw new Error(`${command} ${sinceRef} failed in ${repoRoot}: ${detail || `exit ${res.exitCode}`}`);
+  }
+  return res.stdout;
+}
+
+/**
  * Files changed since `sinceRef`, as paths relative to `repoRoot`.
  *
  * Deleted and renamed-away files are filtered out: generating tests for a path
@@ -91,15 +109,12 @@ export async function changedFiles(repoRoot: string, sinceRef: string, deps: Git
   const exec = deps.exec ?? runGit;
   const exists = deps.exists ?? existsSync;
 
-  const res = await exec(["diff", "--name-only", sinceRef], repoRoot);
-  if (res.exitCode !== 0) {
-    const detail = (res.stderr || res.stdout).trim();
-    throw new Error(`git diff --name-only ${sinceRef} failed in ${repoRoot}: ${detail || `exit ${res.exitCode}`}`);
-  }
+  // `--relative` gives paths from `repoRoot`, which may sit inside a larger checkout.
+  const stdout = await diffSince(exec, ["diff", "--name-only", "--relative"], "git diff --name-only", sinceRef, repoRoot);
 
   const seen = new Set<string>();
   const out: string[] = [];
-  for (const raw of res.stdout.split("\n")) {
+  for (const raw of stdout.split("\n")) {
     const rel = toPosix(raw.trim());
     if (rel.length === 0) continue;
     if (seen.has(rel)) continue;
@@ -160,16 +175,7 @@ const LINE_DIFF = [
  */
 export async function changedLines(repoRoot: string, sinceRef: string, deps: GitDeps = {}): Promise<Map<string, number[]>> {
   const exec = deps.exec ?? runGit;
-  // The ref is a user's text: `--end-of-options` keeps it from being read as an option, and the
-  // closing `--` from being read as a path. `--` itself still ends the refs, so it is refused here.
-  const res =
-    sinceRef === "--"
-      ? { stdout: "", stderr: "that is not a ref", exitCode: 128 }
-      : await exec([...LINE_DIFF, "--end-of-options", sinceRef, "--"], repoRoot);
-  if (res.exitCode !== 0) {
-    const detail = (res.stderr || res.stdout).trim();
-    throw new Error(`git diff --unified=0 ${sinceRef} failed in ${repoRoot}: ${detail || `exit ${res.exitCode}`}`);
-  }
+  const stdout = await diffSince(exec, LINE_DIFF, "git diff --unified=0", sinceRef, repoRoot);
 
   const found = new Map<string, number[]>();
   // The file the next hunks belong to. None after a header that names no file in the checkout.
@@ -179,7 +185,7 @@ export async function changedLines(repoRoot: string, sinceRef: string, deps: Git
   let before = 0;
   let after = 0;
   let at = 0;
-  for (const line of res.stdout.split("\n")) {
+  for (const line of stdout.split("\n")) {
     if (before > 0 || after > 0) {
       if (line.startsWith("\\")) continue;
       if (line.startsWith("-")) {
