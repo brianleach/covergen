@@ -721,10 +721,18 @@ const bugOf = (e: AddedEntry): { at: string; edit: string } =>
  * bugs the suite let through and how many it fails on now, the bug each added
  * test was written for, what line coverage did, and every bug that is still
  * missed with the reason. Nothing is re-run and no model is called.
+ *
+ * It takes the whole journal, not what `unopened` leaves of it: a spec an
+ * earlier part opened is out of the title and the lists of tests, but its bugs
+ * were decided, so they stay in the counts.
  */
 export function gapsFixBody(journal: RunJournal): string {
   const entries = journal.added ?? [];
   const added = addedTests(journal);
+  const rest = unopened(journal);
+  const addedHere = addedTests(rest);
+  const caughtHere = (rest.added ?? []).filter((e) => e.status === "caught");
+  const earlier = [...new Set(added.map((e) => e.spec))].filter((spec) => journal.opened?.includes(spec));
   const caught = entries.filter((e) => e.status === "caught");
   const refused = entries.filter((e) => e.status === "refused");
   const notTried = entries.filter((e) => e.status === "not_tried");
@@ -732,12 +740,13 @@ export function gapsFixBody(journal: RunJournal): string {
   const undecided = Math.max(0, listed - entries.length);
   const now = added.length + caught.length;
   const out = [
-    `# ${journalTitle(journal)}`,
+    `# ${journalTitle(rest)}`,
     "",
-    `The whole suite passed with ${plural(listed, "planted bug")} on lines its tests already run. With the ${added.length === 1 ? "test" : "tests"} here it fails on ${now} of ${listed === 1 ? "it" : "them"}: ` +
+    `The whole suite passed with ${plural(listed, "planted bug")} on lines its tests already run. With ${earlier.length > 0 ? "every test the run added" : added.length === 1 ? "the test here" : "the tests here"} it fails on ${now} of ${listed === 1 ? "it" : "them"}: ` +
       `${plural(added.length, "test")} added, each written for one bug${caught.length > 0 ? `, and ${caught.length} more ${caught.length === 1 ? "bug" : "bugs"} caught by one of those tests` : ""}. ` +
       `${journal.tokens.toLocaleString("en-US")} tokens spent.`,
     "",
+    ...(earlier.length > 0 ? [`Already opened in an earlier part of this run, so not listed here: ${earlier.map((spec) => `\`${spec}\``).join(", ")}.`, ""] : []),
     `From the run journal \`${journal.id}\`, a run that ended ${ending(journal)}`,
     "",
     "## Tests added",
@@ -745,13 +754,13 @@ export function gapsFixBody(journal: RunJournal): string {
     "| spec | test | source line | the edit it catches | passes |",
     "| --- | --- | --- | --- | --- |",
   ];
-  for (const e of added) {
+  for (const e of addedHere) {
     const bug = bugOf(e);
     out.push(`| ${cell(e.spec)} | ${cell(e.case ?? "")} | ${cell(bug.at)} | ${cell(bug.edit)} | ${e.passes ?? 0} of ${e.passes ?? 0} |`);
   }
-  if (caught.length > 0) {
+  if (caughtHere.length > 0) {
     out.push("", "Bugs one of those tests already fails on, so nothing was written for them:", "");
-    for (const e of caught) {
+    for (const e of caughtHere) {
       const bug = bugOf(e);
       out.push(`- ${bug.at}${bug.edit ? ` ${bug.edit}` : ""}: caught by "${e.case ?? ""}" in ${e.spec}`);
     }
@@ -762,7 +771,7 @@ export function gapsFixBody(journal: RunJournal): string {
   if (!lines) out.push("The journal did not record line coverage. No added test had to cover a new line.");
   else if (lines.after > lines.before) {
     out.push(
-      `Line coverage rose by ${plural(lines.after - lines.before, "line")}: the suite covered ${lines.before} source lines before and covers ${lines.after} with these tests. No test here had to cover a new line to be kept.`,
+      `Line coverage rose by ${plural(lines.after - lines.before, "line")}: the suite covered ${lines.before} source lines before and covers ${lines.after} with ${earlier.length > 0 ? "every test the run added" : "these tests"}. No test here had to cover a new line to be kept.`,
     );
   } else {
     out.push(

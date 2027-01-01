@@ -16,7 +16,7 @@ import { findRepo, loadConfig } from "./config.js";
 import type { Gap, GapsReport } from "./gaps.js";
 import { buildGapBlocks, gapLine, GapsFixFailed, GapsFixRefused, gapsFixLines, runGapsFix, type GapsFixArgs, type GapsFixSummary } from "./gaps-fix.js";
 import type { GitExecResult } from "./git.js";
-import { journalPath, newJournal, readJournal, sourceFileHash, writeJournal, type RunJournal } from "./journal.js";
+import { gapsFixBody, journalPath, newJournal, readJournal, sourceFileHash, writeJournal, type RunJournal } from "./journal.js";
 import { createLimits } from "./limits.js";
 import { createLogger } from "./logger.js";
 import { openPrFromJournal } from "./sweep.js";
@@ -843,6 +843,25 @@ describe("runGapsFix journal and resume", () => {
     expect(asked[0]).toMatchObject({ files: [SPEC], title: "covergen audit: 1 test added for bugs the suite missed in audit-gaps", sizes: [{ path: SPEC, lines: 3 }] });
     expect(asked[0]?.body).toContain(`| ${SPEC} | added 1 | ${SOURCE}:5 | numeric: 20 to 21 | ${config.gate.k} of ${config.gate.k} |`);
     expect(asked[0]?.body).toContain("Line coverage is unchanged: the suite covered 6 source lines before");
+  });
+
+  it("records the line an added test newly covers, so the PR says how far coverage rose", async () => {
+    const repo = await checkout();
+    const { runner } = suite(repo);
+    const inner = runner.run;
+    // Line 7 is covered only once the added case is in the spec.
+    runner.run = async (r, opts) => {
+      const ran = await inner(r, opts);
+      if (ran.lcovPath && !(await specNow(repo)).includes("added 1")) {
+        await writeFile(ran.lcovPath, (await readFile(ran.lcovPath, "utf8")).replace("DA:7,1", "DA:7,0"), "utf8");
+      }
+      return ran;
+    };
+    const summary = await fix(repo, runner, generator(), [NUMERIC]);
+    expect(statuses(summary)).toEqual(["added"]);
+    const journal = await readJournal(summary.journal);
+    expect(journal.suiteLines).toEqual({ before: 5, after: 6 });
+    expect(gapsFixBody(journal)).toContain("Line coverage rose by 1 line: the suite covered 5 source lines before and covers 6 with these tests.");
   });
 
   it("keeps the covered lines of the first measurement as the ones before, across a resume", async () => {
