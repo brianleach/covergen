@@ -831,27 +831,6 @@ describe("audit --gaps", () => {
       await expect(command({ gaps: false, changedSince: "main" }, scoped())).rejects.toThrow("--changed-since needs --gaps");
     });
 
-    it("is refused with --fix, and no gaps run starts", async () => {
-      let ran = false;
-      const repo = await checkout();
-      const run = auditCommand({
-        config,
-        repo,
-        log,
-        opts: opts({ changedSince: "main", fix: true }),
-        gaps: async () => {
-          ran = true;
-          return scoped();
-        },
-        gapsFix: async () => {
-          throw new Error("no test may be written");
-        },
-        out: () => undefined,
-      });
-      await expect(run).rejects.toThrow("--gaps --changed-since cannot be combined with --fix yet");
-      expect(ran).toBe(false);
-    });
-
     it("is still refused with --resume, --deep and --pr", async () => {
       await expect(command({ changedSince: "main", resume: "run.json" }, scoped())).rejects.toThrow("--gaps cannot be combined with --resume or --deep");
       await expect(command({ changedSince: "main", deep: true }, scoped())).rejects.toThrow("--gaps cannot be combined with --resume or --deep");

@@ -162,7 +162,7 @@ export interface RepairEntry {
 export interface AddedEntry {
   /** The spec the catching case is in, or the one a case would have gone to. Relative to repo.cwd. */
   spec: string;
-  /** The catching case's name, for added and caught. */
+  /** The catching case's name, for added and caught. Absent when a test for a changed line caught it, found by running its whole spec. */
   case?: string;
   /** The bug's id, `path#<mutant id>`, as the gaps report lists it. */
   bug: string;
@@ -211,10 +211,18 @@ export interface RunJournal {
   tokens: number;
   /** Specs in a PR that did open, when a later part of the same run's PRs did not. */
   opened?: string[];
+  /**
+   * The ref of an `audit --gaps --changed-since --fix` run, on the journals of
+   * both its halves. Neither half alone describes what the run changed, so no PR
+   * is opened from one.
+   */
+  changedSince?: string;
   /** Absent means unit, which is every journal written before explore had one. */
   kind?: "unit" | "explore" | "audit" | "gaps";
   /** Gaps only: the JSON gaps report the run decides from, beside the journal. */
   gapsReport?: string;
+  /** Gaps only: specs the same command added tests to before this run, for changed lines no test ran. */
+  earlierSpecs?: string[];
   /** Gaps only: every planted bug the run decided, in the order it decided them. */
   added?: AddedEntry[];
   /** Gaps only: how many bugs the gaps report listed, decided or not. */

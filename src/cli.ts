@@ -30,13 +30,14 @@ import { matchesSources } from "./git.js";
 import { readJournal } from "./journal.js";
 import { PrNotOpened, type openDraftPrs } from "./pr.js";
 import { readLcov } from "./lcov.js";
-import { createLimits, limitNote, parseCeiling, totalTokens } from "./limits.js";
+import { createLimits, limitNote, parseCeiling, totalTokens, type RunLimits } from "./limits.js";
 import { createLogger, type Logger } from "./logger.js";
 import { mutationScore, prBody } from "./emit.js";
 import { runPipeline } from "./pipeline.js";
 import { runRemoval } from "./removal.js";
 import { parseScope, scopeCoverage, scopesDiffer } from "./scope.js";
 import { openPrFromJournal, reportLines, runFields, sweepAll, sweepTargets, writeReport } from "./sweep.js";
+import { runUncoveredFix, uncoveredFixLines, type UncoveredFixSummary } from "./uncovered-fix.js";
 import { getRunner } from "./runners/index.js";
 import { rankByValue, valueTable } from "./value.js";
 import type { CoverageMap, CoverageScope, CoverageSummary, ExploreOptions, GeneratorBackend, RepoConfig, RunSummary, ScopedCoverage } from "./types.js";
@@ -214,7 +215,8 @@ export interface AuditOpts {
  * --resume) is the only mode that calls a model, and with --pr it opens the PR
  * from its journal exactly as `covergen pr --from` would. --gaps --fix adds a
  * test for each bug --gaps lists, and with --pr opens the PR for them the same
- * way; --resume on its journal finishes it without listing the gaps again. One
+ * way; --resume on its journal finishes it without listing the gaps again. With
+ * --changed-since it writes tests for the changed lines no test runs first. One
  * signal watch covers every step, so a signal in one starts none of the next.
  */
 export async function auditCommand(args: AuditCommandArgs): Promise<number> {
@@ -247,6 +249,7 @@ interface AuditCommandArgs {
   fix?: typeof runAuditFix;
   gaps?: typeof runGaps;
   gapsFix?: typeof runGapsFix;
+  linesFix?: typeof runUncoveredFix;
   /** Injected in tests so --fix --pr opens no real PR. */
   openPr?: typeof openDraftPrs;
   /** Injected in tests so no real signal is sent. */
@@ -262,12 +265,42 @@ async function auditSteps(args: AuditCommandArgs, watch: AbortWatch): Promise<nu
   const fixing = opts.fix === true || opts.resume !== undefined;
   const maxFixes = parseCeiling(opts.maxFixes, "--max-fixes", DEFAULT_MAX_FIXES);
 
+  const fixLimits = (): RunLimits => createLimits({ maxTokens: config.sweep.max_tokens_per_run, maxMinutes: config.sweep.max_minutes });
+
+  /**
+   * The fix half of a --changed-since run: tests for the changed lines no test
+   * runs, then for the missed bugs, under one pair of ceilings. The bugs go last
+   * because their journal hashes the specs as it starts, which is what lets
+   * --resume finish them.
+   */
+  const fixChanged = async (report: GapsReport): Promise<number> => {
+    const limits = fixLimits();
+    let lines: UncoveredFixSummary;
+    try {
+      lines = await (args.linesFix ?? runUncoveredFix)({ config, repo, log, report, apiKey: args.apiKey, limits, maxFixes, abort: watch });
+    } catch (e) {
+      if (!(e instanceof GapsFixRefused)) throw e;
+      err(`${e.message}\n`);
+      return EXIT_ERROR;
+    }
+    out(uncoveredFixLines(lines));
+    if (lines.reverted !== undefined) return EXIT_ERROR;
+    const signal = watch.signal();
+    if (signal) {
+      const kept = lines.tests > 0 ? "The tests added so far are in the checkout. Commit them, then run" : "Run";
+      out(`Stopped by ${signal}${report.gaps.length > 0 ? " before any missed bug was asked about" : ""}. ${kept} the same command again for the rest.\n`);
+      return auditStopCode(opts, signal);
+    }
+    const code = report.gaps.length > 0 ? await fixGaps({ report, earlierSpecs: lines.written }, limits) : EXIT_NONE_ACCEPTED;
+    return code === EXIT_NONE_ACCEPTED && lines.tests > 0 ? EXIT_OK : code;
+  };
+
   /**
    * The fix half of a gaps run, fresh or resumed: its lines, the command that
    * finishes it, and the exit code. With --pr it then opens the PR from the
    * run's journal, through the function `pr --from` uses.
    */
-  const fixGaps = async (from: { report: GapsReport } | { resume: string }): Promise<number> => {
+  const fixGaps = async (from: { report: GapsReport; earlierSpecs?: string[] } | { resume: string }, limits = fixLimits()): Promise<number> => {
     const finishLine = (fixed: GapsFixSummary): string =>
       fixed.undecided > 0 ? `Finish the run with: covergen audit --repo ${repo.name} --resume ${fixed.journal}\n` : "";
     let fixed: GapsFixSummary;
@@ -278,7 +311,7 @@ async function auditSteps(args: AuditCommandArgs, watch: AbortWatch): Promise<nu
         log,
         ...from,
         apiKey: args.apiKey,
-        limits: createLimits({ maxTokens: config.sweep.max_tokens_per_run, maxMinutes: config.sweep.max_minutes }),
+        limits,
         maxFixes,
         abort: watch,
       });
@@ -325,7 +358,7 @@ async function auditSteps(args: AuditCommandArgs, watch: AbortWatch): Promise<nu
   };
 
   if (opts.changedSince !== undefined && !opts.gaps) {
-    throw new Error("--changed-since needs --gaps: it lists the changed lines no test runs and the planted bugs on changed lines the suite misses. `sweep --changed-since` is the one that writes tests for changed files.");
+    throw new Error("--changed-since needs --gaps: it lists the changed lines no test runs and the planted bugs on changed lines the suite misses. With --fix it adds tests for both. `sweep --changed-since` writes tests for whole changed files.");
   }
 
   if (opts.gaps) {
@@ -335,8 +368,8 @@ async function auditSteps(args: AuditCommandArgs, watch: AbortWatch): Promise<nu
     if (opts.pr && !opts.fix) {
       throw new Error("--gaps --pr needs --fix: --gaps alone only lists the bugs, so there is no test to open a pull request with.");
     }
-    if (opts.changedSince !== undefined && opts.fix) {
-      throw new Error("--gaps --changed-since cannot be combined with --fix yet: it only lists. Run --gaps --fix without --changed-since to add tests.");
+    if (opts.changedSince !== undefined && opts.pr) {
+      throw new Error("--gaps --changed-since --fix opens no pull request yet. Run it without --pr: the tests it adds are left in the checkout for you to commit.");
     }
     const found = await (args.gaps ?? runGaps)({
       config,
@@ -353,13 +386,18 @@ async function auditSteps(args: AuditCommandArgs, watch: AbortWatch): Promise<nu
     if (found.unreliable || found.edited) return EXIT_ERROR;
     if (found.aborted) return EXIT_ABORTED;
     if (!opts.fix) return found.gaps.length > 0 || (found.uncovered?.length ?? 0) > 0 ? EXIT_OK : EXIT_NONE_ACCEPTED;
+    if (found.changedSince !== undefined) return (found.uncovered?.length ?? 0) + found.gaps.length > 0 ? fixChanged(found) : EXIT_NONE_ACCEPTED;
     // Nothing missed leaves nothing to write a test for, and no model is called.
     if (found.gaps.length === 0) return EXIT_NONE_ACCEPTED;
     return fixGaps({ report: found });
   }
 
   // A journal says what kind of run wrote it, so one flag finishes either kind. One that cannot be read is left to the audit fix, which says why.
-  if (opts.resume !== undefined && (await readJournal(resolve(opts.resume)).catch(() => undefined))?.kind === "gaps") {
+  const resumed = opts.resume === undefined ? undefined : await readJournal(resolve(opts.resume)).catch(() => undefined);
+  if (opts.resume !== undefined && resumed?.kind === "gaps") {
+    if (opts.pr && resumed.changedSince !== undefined) {
+      throw new Error("--pr cannot open a pull request for a --changed-since run yet. Finish it with --resume alone: the tests it adds are left in the checkout for you to commit.");
+    }
     return fixGaps({ resume: resolve(opts.resume) });
   }
 
@@ -741,11 +779,11 @@ export function buildProgram(): Command {
     .option("--report <path>", "write the JSON report to this path")
     .option("--deep", "plant bugs against every case, not only the ones the static pass flagged", false)
     .option("--gaps", "list the planted bugs on covered lines that no test in the suite catches, instead of judging cases; calls no model. With --fix, add a test for each one, which calls the generator backend", false)
-    .option("--changed-since <ref>", "with --gaps, look only at the source lines changed since this git ref: list the ones no test runs, and the planted bugs on the covered ones that no test catches; calls no model")
+    .option("--changed-since <ref>", "with --gaps, look only at the source lines changed since this git ref: list the ones no test runs, and the planted bugs on the covered ones that no test catches; calls no model. With --fix, add tests for both, which calls the generator backend")
     .option("--pr", "the go-ahead to open a draft PR: alone, for removing the cases that catch nothing and cover nothing unique; with --fix, for everything the run changed; with --gaps --fix, for the tests it added", false)
     .option("--min-savings-ms <n>", "leave a case alone unless cutting it gives back at least this many ms per run", "0")
     .option("--fix", "rewrite the weak cases and remove the redundant ones in the checkout; calls the generator backend. With --pr, opens the draft PR from the run's journal", false)
-    .option("--max-fixes <n>", "with --fix, rewrite at most this many cases per run; with --gaps --fix, ask about at most this many bugs", String(DEFAULT_MAX_FIXES))
+    .option("--max-fixes <n>", "with --fix, rewrite at most this many cases per run; with --gaps --fix, ask about at most this many bugs, and with --changed-since about at most this many places no test runs as well", String(DEFAULT_MAX_FIXES))
     .option("--resume <journal>", "finish an audit --fix or audit --gaps --fix run from its journal, without auditing or listing the gaps again (implies --fix)")
     .action(async (opts: AuditOpts) => {
       const { config, log, apiKey } = context(program);

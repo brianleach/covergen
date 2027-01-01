@@ -477,6 +477,8 @@ export interface RunSummary {
   limitHit?: "tokens" | "minutes";
   /** The signal that stopped the run, when one did. The accepted specs are still on disk. */
   aborted?: NodeJS.Signals;
+  /** On a run about some lines only: the ones nobody was asked about, and why. */
+  left?: { path: string; lines: number[]; reason: string }[];
   /** This run's journal path. Absent on a dry run, which leaves nothing on disk to journal. */
   journal?: string;
   /** What those tokens cost, per model, when a price is known for the model. Never set on a subscription run. */

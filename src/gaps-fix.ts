@@ -79,7 +79,7 @@ export interface GapOutcome {
   status: "added" | "caught" | "refused" | "not_tried";
   /** The spec the catching case is in, for added and caught. */
   spec?: string;
-  /** The catching case's name, for added and caught. */
+  /** The catching case's name, for added and caught, when it is known. */
   case?: string;
   /** The gate's verdict on a refused case, when the gate was reached. */
   verdict?: GapGateStatus;
@@ -95,6 +95,11 @@ export interface GapsFixArgs {
   log: Logger;
   /** The gaps report this run acts on. Unset on a resume, which reads the journal's own copy. */
   report?: GapsReport;
+  /**
+   * Specs the same command has just added tests to. They hold edits nobody
+   * committed, and one of those tests may catch a listed bug already.
+   */
+  earlierSpecs?: string[];
   apiKey?: string;
   limits: RunLimits;
   /** Bugs asked about at most, counted across a resume. */
@@ -279,14 +284,19 @@ async function fixGaps(args: GapsFixArgs, watch: AbortWatch): Promise<GapsFixSum
     if (!args.report) throw new Error("runGapsFix needs a report or a journal to resume");
     report = args.report;
     const specs = [...new Set(report.gaps.map(specOf))];
-    const dirty = await dirtySpecs(repo, specs, exec);
+    const earlierSpecs = args.earlierSpecs ?? [];
+    const dirty = await dirtySpecs(repo, specs.filter((spec) => !earlierSpecs.includes(spec)), exec);
     if (dirty.length > 0) throw new GapsFixRefused(`uncommitted changes on ${dirty.join(", ")}: commit or stash them and run the audit again`);
     journal = { ...newJournal(repo.name, journalId(args.now), args.now), kind: "gaps", added: [], gapsListed: report.gaps.length, specHashes: {}, specHashKind: "raw", sourceHashes: {}, sourceHashKind: "raw" };
+    if (report.changedSince !== undefined) journal.changedSince = report.changedSince;
+    if (earlierSpecs.length > 0) journal.earlierSpecs = earlierSpecs;
     path = journalPath(stateDir, journal.id);
     const head = await exec("git", ["rev-parse", "HEAD"], repo.root);
     if (head.exitCode === 0) journal.baseSha = head.stdout.trim();
-    // Every file the run reads to decide a gap, hashed before it reads one.
-    for (const spec of specs.sort()) {
+    // Every file the run reads to decide a gap, hashed before it reads one. The
+    // earlier specs are among them: a resume that finds one gone or edited would
+    // read its failing run as a bug caught.
+    for (const spec of [...new Set([...specs, ...earlierSpecs])].sort()) {
       const hash = await sourceFileHash(repo.cwd, spec);
       if (hash !== undefined) (journal.specHashes as Record<string, string | null>)[spec] = hash;
     }
@@ -328,13 +338,21 @@ async function fixGaps(args: GapsFixArgs, watch: AbortWatch): Promise<GapsFixSum
   let failure: { err: unknown } | undefined;
   const tokensNow = (): number => (gens ? totalTokens(tokensOf(gens.generator, gens.repairer)) : 0);
 
-  /** The first case added in this run that fails with the bug planted. */
-  const caughtByAdded = async (bug: ReplantedMutant): Promise<{ spec: string; case: string } | undefined> => {
-    for (const test of added) {
+  /**
+   * The first case added in this run that fails with the bug planted, or the
+   * first spec the command added tests to before it. The suite passed with the
+   * bug before those tests, so a spec of theirs that fails now is one of them
+   * catching it. Left unasked, the gate would read that as a clash of names.
+   */
+  const caughtByAdded = async (bug: ReplantedMutant): Promise<{ spec: string; case?: string } | undefined> => {
+    const earlier: { spec: string; case?: string }[] = (journal.earlierSpecs ?? []).map((spec) => ({ spec }));
+    for (const test of [...earlier, ...added]) {
+      // A run of a file that is not there fails whatever is planted.
+      if (!existsSync(join(repo.cwd, test.spec))) continue;
       const planted = plant(watch, snapshot(join(repo.cwd, bug.path)), bug.mutant.source);
       let run;
       try {
-        run = await runner.run(repo, { files: [test.spec], coverage: false, timeoutMs: config.mutation.timeout_ms, gate: true, caseFilter: test.case });
+        run = await runner.run(repo, { files: [test.spec], coverage: false, timeoutMs: config.mutation.timeout_ms, gate: true, ...(test.case === undefined ? {} : { caseFilter: test.case }) });
       } finally {
         planted.undo();
       }
@@ -576,7 +594,7 @@ export function gapsFixLines(summary: GapsFixSummary): string {
   for (const o of summary.outcomes) {
     const at = describeGap(o.gap);
     if (o.status === "added") out.push(`added ${at}: "${o.case}" in ${o.spec} passes as the code is and fails with the bug${o.attempts ? `, on reply ${o.attempts}` : ""}`);
-    else if (o.status === "caught") out.push(`caught by an added test ${at}: "${o.case}" in ${o.spec} already fails with it, so no call was spent`);
+    else if (o.status === "caught") out.push(`caught by an added test ${at}: ${o.case === undefined ? "a new test" : `"${o.case}"`} in ${o.spec} already fails with it, so no call was spent`);
     else if (o.status === "refused") out.push(`refused ${at}: ${o.verdict ? `${o.verdict}: ` : ""}${o.reason ?? "no reason given"}${o.attempts ? `, after ${o.attempts} replies` : ""}`);
     else out.push(`not tried ${at}: ${o.reason ?? "no reason given"}`);
   }

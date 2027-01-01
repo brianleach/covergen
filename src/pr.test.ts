@@ -834,8 +834,12 @@ describe("runCmd", () => {
   it("runs in a process group of its own, which a cut ends as a whole", async () => {
     const cut = new AbortController();
     const started = Date.now();
-    const run = runCmd("sh", ["-c", "ps -o pgid= -p $$; echo $$; sleep 30 & wait"], tmpdir(), cut.signal);
-    setTimeout(() => cut.abort(), 300);
+    const dir = await mkdtemp(join(tmpdir(), "covergen-group-"));
+    const printed = join(dir, "printed");
+    const run = runCmd("sh", ["-c", 'ps -o pgid= -p $$; echo $$; : > "$0"; sleep 30 & wait', printed], tmpdir(), cut.signal);
+    // Cut once it has printed: on a busy machine a fixed wait can end it before that.
+    while (!existsSync(printed)) await new Promise((done) => setTimeout(done, 20));
+    cut.abort();
     const res = await run;
     const [group, pid] = res.stdout.trim().split(/\s+/);
     expect(group).toBe(pid);

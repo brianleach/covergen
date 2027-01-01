@@ -164,6 +164,11 @@ export interface EvaluateArgs {
   specBaseline?: CoverageMap;
   /** Source file under test, relative to repo.cwd. */
   sourceRel: string;
+  /**
+   * The source lines the run is about, when it is about some of them only. A
+   * candidate has to cover one of these, and its bugs are planted on them.
+   */
+  wanted?: readonly number[];
   opts: GateOptions;
   /** Puts the spec and the source back on a signal, and ends the gate with `Stopped`. */
   abort: AbortWatch;
@@ -287,6 +292,10 @@ export async function evaluate(args: EvaluateArgs): Promise<GateResult> {
     if (delta.newlyCovered.length === 0) {
       return { status: "no_coverage_gain", runs, delta, error: "passed but covered no new lines" };
     }
+    const reached = args.wanted ? delta.newlyCovered.filter((line) => args.wanted?.includes(line)) : delta.newlyCovered;
+    if (reached.length === 0) {
+      return { status: "no_coverage_gain", runs, delta, error: `passed but ran none of the changed lines no test runs: ${args.wanted?.join(", ")}` };
+    }
 
     // Repo-level validation (typecheck, lint) with the candidate still in place.
     for (const cmd of repo.validate ?? []) {
@@ -317,13 +326,12 @@ export async function evaluate(args: EvaluateArgs): Promise<GateResult> {
     // are dropped rather than scored, and the slots they would have burned are
     // refilled from the rest until `maxMutants` real results exist or the
     // operators run out of applicable edits.
-    const mutants = generateMutants({
-      path: sourceRel,
-      language: repo.language,
-      source: source.original.toString("utf8"),
-      lines: delta.newlyCovered,
-      max: mutation.maxMutants * MUTANT_ATTEMPT_FACTOR,
-    });
+    const text = source.original.toString("utf8");
+    const mutantsOn = (lines: number[]): ReturnType<typeof generateMutants> =>
+      generateMutants({ path: sourceRel, language: repo.language, source: text, lines, max: mutation.maxMutants * MUTANT_ATTEMPT_FACTOR });
+    let mutants = mutantsOn(reached);
+    // A changed line no edit applies to, a bare call for one, says nothing about the test, so its other new lines are asked.
+    if (mutants.length === 0) mutants = mutantsOn(delta.newlyCovered);
 
     let killed = 0;
     let tried = 0;

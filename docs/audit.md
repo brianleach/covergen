@@ -19,11 +19,11 @@ pushed, so a push that fails leaves a journal `pr --from` can finish.
 | `--report <path>` | Write the JSON report to this path. The markdown always goes to `<repo>/.covergen/audit.md`, or `gaps.md` there with `--gaps` |
 | `--deep` | Plant bugs against every case, not only the ones the static pass flagged |
 | `--gaps` | List the planted bugs on covered lines that no test in the suite catches, instead of judging cases (see below). Alone it only reports. With `--fix` it adds a test for each bug it lists, and with `--fix --pr` it opens a draft PR for those tests. Refused with `--resume` or `--deep`, and with `--pr` unless `--fix` is there too: a stopped `--gaps --fix` run is finished with `--resume <journal>` alone |
-| `--changed-since <ref>` | With `--gaps` only: look at the source lines changed since this git ref, list the ones no test runs, and plant bugs only on the ones some test runs (see below). Refused without `--gaps`, and with `--fix` |
+| `--changed-since <ref>` | With `--gaps` only: look at the source lines changed since this git ref, list the ones no test runs, and plant bugs only on the ones some test runs (see below). With `--fix` it adds tests for both. Refused without `--gaps`, and with `--pr` |
 | `--pr` | The go-ahead to open a draft PR. Alone: cut the cases that catch nothing and cover nothing unique, and open a PR proposing it. With `--fix`: open the PR for the rewrites and removals the run made. With `--gaps --fix`, or with `--resume` on its journal: open the PR for the tests the run added |
 | `--min-savings-ms <n>` | Leave a case alone unless cutting it gives back at least this many ms per run |
 | `--fix` | Rewrite the weak cases and remove the redundant ones in the checkout. Calls the generator backend. Opens no PR unless `--pr` is given too |
-| `--max-fixes <n>` | With `--fix`, rewrite at most this many cases per run (default 10), counted across a resume. With `--gaps --fix`, ask about at most this many bugs, counted the same way |
+| `--max-fixes <n>` | With `--fix`, rewrite at most this many cases per run (default 10), counted across a resume. With `--gaps --fix`, ask about at most this many bugs, counted the same way, and with `--changed-since` about at most this many places no test runs as well |
 | `--resume <journal>` | Finish an `--fix` or `--gaps --fix` run a signal, a ceiling or a crash stopped, from its journal, without auditing or listing the gaps again. The journal says which kind of run it was. Implies `--fix` |
 
 The unit of judgment is the test case (an `it`/`test` block, a Go `TestXxx`, a
@@ -179,8 +179,8 @@ What is in scope and what is not:
 - The report and the JSON name the ref (`changedSince`), the changed files and
   lines in scope (`changed`) and the first list (`uncovered`), next to the usual
   `gaps`. When no source line changed, the suite is not run at all.
-- It only reports. `--fix` is refused with it for now, and `--resume`, `--deep`
-  and `--pr` are refused as for plain `--gaps`.
+- Without `--fix` it only reports. `--resume` and `--deep` are refused as for
+  plain `--gaps`, and `--pr` is refused for now.
 
 `--gaps --fix` goes on to write tests for that list. It takes the bugs in report
 order and asks the generator backend for each: one new test case that passes
@@ -260,6 +260,46 @@ Things to know:
   nothing then shows the reply is only that case.
 - On a signal the spec and the source in hand are put back and the tests already
   added stay. Nothing is committed or pushed unless `--pr` is given.
+
+`--gaps --changed-since <ref> --fix` adds tests for both lists of a change, and
+for nothing outside it. It lists first, then works in this order:
+
+1. The changed lines no test runs. They go through the same generator, gate and
+   repair rounds as `run` and `sweep`, cut to the changed lines: one reply per
+   place, kept only when it runs at least one changed line that nothing ran
+   before, loses no line, passes `gate.k` times and fails with a bug planted. The
+   bugs go on the changed lines it reached, and on its other new lines only when
+   none can be planted there. A test that runs only an old hole goes back with the
+   reason. A file with no spec gets one.
+2. The planted bugs on changed lines the suite misses, exactly as `--gaps --fix`
+   does. A bug one of the new tests from step 1 already catches costs no call.
+
+It prints one line per changed line, `now run`, `still not run` or `not tried`,
+the last two with the reason, and then the usual line per bug.
+
+Things to know about it:
+
+- The tests are left in the checkout. It opens no pull request yet: `--pr` is
+  refused, and so is `pr --from` on a journal it wrote.
+- It refuses to start when a spec either step would write has uncommitted
+  changes. The changed sources themselves may be uncommitted.
+- `--max-fixes` caps the places asked about in step 1 and the bugs asked about in
+  step 2, each on its own. The token and time ceilings cover both steps together.
+- Stopped in step 1, it keeps the tests added so far and never starts step 2:
+  commit them and run the same command again. Stopped in step 2, it prints the
+  `--resume` line like any `--gaps --fix` run.
+- When the tests from step 1 pass alone and fail together, all of them are taken
+  out again, step 2 is not started and the exit code is `1`.
+- The bugs were listed before step 1, so a line it has just brought under test was
+  not on the second list. Step 1 plants a few bugs there itself. Run the audit
+  again to plant all of them.
+
+`npm run demo:changes` shows it on `fixtures/changed-lines`, with the real vitest
+and no model: a temporary git repo whose branch adds a function no test runs, a
+file with no spec and a limit no test pins down, beside an old hole and an old
+missed bug on main. One reply runs only the old hole and is sent back; three tests
+are kept; the audit then finds nothing left in the change, and main's own missed
+bug is still there, never asked about.
 
 The pull request. `--gaps --fix --pr` opens a draft PR for the tests the run
 added, and `covergen pr --from <journal>` opens the same one later: both build

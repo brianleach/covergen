@@ -480,6 +480,18 @@ describe("evaluate", () => {
     expect(result.error).toContain("covered no new lines");
   });
 
+  it("returns no_coverage_gain when the new lines are not the ones the run is about", async () => {
+    writeRel(SPEC, "RSpec.describe Charger do\nend\n");
+    const base = { repo: repoFor(), candidate: candidateFor(), baseline: baselineOf({ 1: 1, 2: 0, 9: 0 }), sourceRel: SOURCE, opts: { k: 1, timeoutMs: 1000 } };
+    const missed = await evaluate({ ...base, runner: fakeRunner([{ ok: true, coverage: { 1: 1, 2: 1, 9: 0 } }]), wanted: [9, 10] });
+    expect(missed.status).toBe("no_coverage_gain");
+    expect(missed.delta?.newlyCovered).toEqual([2]);
+    expect(missed.error).toBe("passed but ran none of the changed lines no test runs: 9, 10");
+    // One of them is enough, with an old hole closed beside it.
+    const reached = await evaluate({ ...base, runner: fakeRunner([{ ok: true, coverage: { 1: 1, 2: 1, 9: 1 } }]), wanted: [9, 10] });
+    expect(reached.status).toBe("accepted");
+  });
+
   it("returns no_coverage_gain when a line was lost", async () => {
     writeRel(SPEC, "RSpec.describe Charger do\nend\n");
     const runner = fakeRunner([{ ok: true, coverage: { 1: 0, 2: 1 } }]);
@@ -655,6 +667,22 @@ describe("evaluate mutation spot-check", () => {
     expect(result.error).toContain("line 2: relational: == to !=");
     expect(result.error).toContain("line 2: condition: if to unless");
     expect(readFileSync(join(tmp, SOURCE), "utf8")).toBe(MUTABLE);
+  });
+
+  it("plants bugs on the wanted lines the candidate reached, and on its other new lines only when none applies there", async () => {
+    writeRel(SPEC, "RSpec.describe Charger do\nend\n");
+    const TWO = "def charge(amount)\n  return :ok if amount == 0\n  return :no if amount == 9\n  do_the_thing\nend\n";
+    writeRel(SOURCE, TWO);
+    const all = { baseline: baselineOf({ 2: 0, 3: 0, 4: 0 }) };
+    const coverage = { 2: 1, 3: 1, 4: 1 };
+    const onWanted = fakeRunner([{ ok: true, coverage }, { ok: false }]);
+    expect((await evaluate(args({ ...all, runner: onWanted, mutation: on, wanted: [3] }))).status).toBe("accepted");
+    expect(onWanted.sourceSeen.slice(1)).toHaveLength(2);
+    for (const source of onWanted.sourceSeen.slice(1)) expect(source).toContain("return :ok if amount == 0\n");
+
+    const fallback = fakeRunner([{ ok: true, coverage }, { ok: false }]);
+    expect((await evaluate(args({ ...all, runner: fallback, mutation: on, wanted: [4] }))).status).toBe("accepted");
+    expect(fallback.sourceSeen[1]).toContain("amount != 0");
   });
 
   it("does not count timed-out mutant runs as killing or surviving, and accepts when none was judged", async () => {

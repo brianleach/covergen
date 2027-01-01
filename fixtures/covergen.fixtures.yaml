@@ -168,6 +168,14 @@ repos:
     runner: vitest
     sources: ["src/**/*.ts"]
     sweep: false
+  # The changed lines demo's suite, driven by scripts/changes-demo.ts against a
+  # temp copy: src/ is main, and branch/ holds the files a branch changed.
+  - name: changed-lines
+    root: ..
+    cwd: fixtures/changed-lines
+    runner: vitest
+    sources: ["src/**/*.ts"]
+    sweep: false
   # The same on go and pytest, one missed bug each, driven by src/fixtures.test.ts
   # against temp copies with the reply replayed from replies/.
   - name: gaps-go
