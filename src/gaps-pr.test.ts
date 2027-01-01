@@ -151,6 +151,96 @@ describe("gapsFixBody", () => {
     expect(body).not.toContain("had no decision");
   });
 
+  /** Four bugs: one test that catches two of them, one in a second spec, and one bug refused in a third. */
+  const fourBugs = (over: Partial<RunJournal> = {}): RunJournal => ({
+    ...newJournal("audit-gaps", "20261230T000000Z-four"),
+    kind: "gaps",
+    status: "finished",
+    tokens: 900,
+    gapsListed: 4,
+    suiteLines: { before: 14, after: 15 },
+    added: [
+      entry({ status: "added", bug: "src/a.ts#1", spec: "src/a.test.ts", case: "a one", passes: 3, source: "src/a.ts", line: 1, edit: "numeric: 1 to 2" }),
+      entry({ status: "caught", bug: "src/a.ts#2", spec: "src/a.test.ts", case: "a one", attempts: 0, source: "src/a.ts", line: 2, edit: "numeric: 2 to 3" }),
+      entry({ status: "added", bug: "src/b.ts#1", spec: "src/b.test.ts", case: "b one", passes: 3, source: "src/b.ts", line: 3, edit: "numeric: 3 to 4" }),
+      entry({ status: "refused", bug: "src/c.ts#1", spec: "src/c.test.ts", verdict: "bug_missed", reason: "still passed", source: "src/c.ts", line: 4, edit: "numeric: 4 to 5" }),
+    ],
+    ...over,
+  });
+
+  const STILL_MISSED_AND_CHECKED = [
+    "## Still missed",
+    "",
+    "Asked about, and no reply was kept:",
+    "",
+    "- src/c.ts:4 numeric: 4 to 5: bug_missed: still passed, after 1 reply",
+    "",
+    "## How it was checked",
+    "",
+    "A test was kept only when it added exactly one case and nothing outside it, passed k times in a row alone on the code as it is, failed with its bug planted, left every case the file already had running as before, and left the whole suite green and covering every line it covered. A bug is one small edit to one line, planted and then put back.",
+    "",
+    "Some planted bugs change nothing a test could see, so a bug still listed above is a place to look, not a failure.",
+    "",
+    "The tests were written by a model and kept only by that gate. A human reviews them like any code.",
+    "",
+    "Nothing was regenerated for this PR; the files are the ones the run left, checked against the hashes it recorded.",
+  ];
+
+  it("gives the whole body of a run no part of which is open yet", () => {
+    expect(gapsFixBody(fourBugs())).toBe(
+      [
+        "# covergen audit: 2 tests added for bugs the suite missed in audit-gaps",
+        "",
+        "The whole suite passed with 4 planted bugs on lines its tests already run. With the tests here it fails on 3 of them: 2 tests added, each written for one bug, and 1 more bug caught by one of those tests. 900 tokens spent.",
+        "",
+        "From the run journal `20261230T000000Z-four`, a run that ended finished.",
+        "",
+        "## Tests added",
+        "",
+        "| spec | test | source line | the edit it catches | passes |",
+        "| --- | --- | --- | --- | --- |",
+        "| src/a.test.ts | a one | src/a.ts:1 | numeric: 1 to 2 | 3 of 3 |",
+        "| src/b.test.ts | b one | src/b.ts:3 | numeric: 3 to 4 | 3 of 3 |",
+        "",
+        "Bugs one of those tests already fails on, so nothing was written for them:",
+        "",
+        '- src/a.ts:2 numeric: 2 to 3: caught by "a one" in src/a.test.ts',
+        "",
+        "## Line coverage",
+        "",
+        "Line coverage rose by 1 line: the suite covered 14 source lines before and covers 15 with these tests. No test here had to cover a new line to be kept.",
+        "",
+        ...STILL_MISSED_AND_CHECKED,
+      ].join("\n"),
+    );
+  });
+
+  it("counts the bugs of a spec an earlier part opened as decided, and lists only the tests left to open", () => {
+    expect(gapsFixBody(fourBugs({ opened: ["src/a.test.ts"] }))).toBe(
+      [
+        "# covergen audit: 1 test added for bugs the suite missed in audit-gaps",
+        "",
+        "The whole suite passed with 4 planted bugs on lines its tests already run. With every test the run added it fails on 3 of them: 2 tests added, each written for one bug, and 1 more bug caught by one of those tests. 900 tokens spent.",
+        "",
+        "Already opened in an earlier part of this run, so not listed here: `src/a.test.ts`.",
+        "",
+        "From the run journal `20261230T000000Z-four`, a run that ended finished.",
+        "",
+        "## Tests added",
+        "",
+        "| spec | test | source line | the edit it catches | passes |",
+        "| --- | --- | --- | --- | --- |",
+        "| src/b.test.ts | b one | src/b.ts:3 | numeric: 3 to 4 | 3 of 3 |",
+        "",
+        "## Line coverage",
+        "",
+        "Line coverage rose by 1 line: the suite covered 14 source lines before and covers 15 with every test the run added. No test here had to cover a new line to be kept.",
+        "",
+        ...STILL_MISSED_AND_CHECKED,
+      ].join("\n"),
+    );
+  });
+
   it("names a bug by its id, and says coverage was not recorded, for a journal written before those fields", async () => {
     const old = entry({ status: "added", bug: "src/parking.ts#m5-numeric", case: "a | b", passes: 3 });
     const journal = await fixedRun(await checkout(), { added: [old], gapsListed: undefined, suiteLines: undefined });
@@ -241,6 +331,36 @@ describe("pr --from a gaps journal", () => {
     const rest = unopened({ ...journal, opened: [SPEC] });
     expect(rest.added?.map((e) => e.spec)).toEqual([PERMIT_SPEC, RECEIPT_SPEC, RECEIPT_SPEC]);
     expect(journalTitle(rest)).toBe("covergen audit: 1 test added for bugs the suite missed in audit-gaps");
+  });
+
+  it("opens the part that failed on a second try, with the bugs of the opened part still counted", async () => {
+    const repo = await checkout();
+    const journal = await fixedRun(repo, { gapsListed: 5 });
+    const path = journalPath(stateDirFor(config, repo), journal.id);
+    await writeJournal(path, journal);
+    const fake = fakeExec([]);
+    let prs = 0;
+    const secondFails: CmdExec = async (command, args, ...rest) => {
+      if (command === "gh" && args.includes("create") && (prs += 1) === 2) return { stdout: "", stderr: "HTTP 502", exitCode: 1 };
+      return fake(command, args, ...rest);
+    };
+    await expect(openPrFromJournal({ config, repo, journal, log, prMaxLines: 6, openPr: (a) => openDraftPrs({ ...a, exec: secondFails }) })).rejects.toThrow("Opened before that");
+
+    const left = await readJournal(path);
+    expect(left.opened).toEqual([SPEC]);
+    const calls: string[][] = [];
+    const works = fakeExec(calls);
+    let body = "";
+    const readsBody: CmdExec = async (command, args, ...rest) => {
+      if (command === "gh") body = await readFile(args[args.indexOf("--body-file") + 1] ?? "", "utf8");
+      return works(command, args, ...rest);
+    };
+    await openPrFromJournal({ config, repo, journal: left, log, prMaxLines: 6, openPr: (a) => openDraftPrs({ ...a, exec: readsBody }) });
+    const add = calls.find((c) => c[0] === "git" && c[1] === "add") ?? [];
+    expect(add.filter((a) => a.endsWith(".ts"))).toEqual([PERMIT_SPEC]);
+    expect(body).toContain("passed with 5 planted bugs on lines its tests already run. With every test the run added it fails on 3 of them: 2 tests added");
+    expect(body).toContain(`so not listed here: \`${SPEC}\`.`);
+    expect(body).not.toContain("had no decision");
   });
 });
 

@@ -576,9 +576,10 @@ async function openAuditPrFromJournal(args: PrFromJournalArgs, openPr: typeof op
  * A gaps journal's PR: the specs the run added a case to, as the run left them,
  * and no other file. A spec counts as the lines of the cases added to it, since
  * that is what a reviewer reads, so one new case in a long spec stays one small
- * PR; a journal that recorded no such count measures the whole file.
+ * PR; a journal that recorded no such count measures the whole file. The body is
+ * built from the `whole` journal, since its counts are about the whole run.
  */
-async function openGapsPrFromJournal(args: PrFromJournalArgs, openPr: typeof openDraftPrs): Promise<string[]> {
+async function openGapsPrFromJournal(args: PrFromJournalArgs, whole: RunJournal, openPr: typeof openDraftPrs): Promise<string[]> {
   const { config, repo, journal, log } = args;
   const added = addedTests(journal);
   if (added.length === 0) {
@@ -604,7 +605,7 @@ async function openGapsPrFromJournal(args: PrFromJournalArgs, openPr: typeof ope
     repo,
     files,
     title: journalTitle(journal),
-    body: gapsFixBody(journal),
+    body: gapsFixBody(whole),
     maxLines: args.prMaxLines ?? config.sweep.pr_max_lines,
     sizes,
     baseSha: journal.baseSha,
@@ -636,10 +637,10 @@ export async function openPrFromJournal(args: PrFromJournalArgs): Promise<string
     return openPr(a);
   };
   const path = args.path ?? journalPath(stateDirFor(config, repo), args.journal.id);
-  return notingOpened(path, () => openRest({ ...args, journal: unopened(args.journal) }, openUnlessStopped));
+  return notingOpened(path, () => openRest({ ...args, journal: unopened(args.journal) }, args.journal, openUnlessStopped));
 }
 
-async function openRest(args: PrFromJournalArgs, openPr: typeof openDraftPrs): Promise<string[]> {
+async function openRest(args: PrFromJournalArgs, whole: RunJournal, openPr: typeof openDraftPrs): Promise<string[]> {
   const { config, repo, journal, log } = args;
   if (journal.repo !== repo.name) {
     throw new Error(`journal ${journal.id} belongs to repo "${journal.repo}", not "${repo.name}".`);
@@ -649,7 +650,7 @@ async function openRest(args: PrFromJournalArgs, openPr: typeof openDraftPrs): P
       `journal ${journal.id} is from an audit --gaps --changed-since --fix run, which opens no pull request yet. Its tests are in the checkout: read them and commit them yourself.`,
     );
   }
-  if (journal.kind === "gaps") return openGapsPrFromJournal(args, openPr);
+  if (journal.kind === "gaps") return openGapsPrFromJournal(args, whole, openPr);
   if (journal.kind === "audit") return openAuditPrFromJournal(args, openPr);
   if (journal.accepted.length === 0) {
     throw new Error(`journal ${journal.id} accepted no test, so there is nothing to open a PR with.`);
