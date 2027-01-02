@@ -4,6 +4,10 @@ What changed for someone using covergen, newest release first.
 
 ## Unreleased
 
+- `covergen explore` lists the errors each page logs while it loads: uncaught
+  exceptions, console errors and responses of 400 and up, by route. It only
+  reports them, with or without `--dry-run`. Ranking, the gate and exit codes
+  are unchanged.
 - `audit --gaps --changed-since <ref> --fix` adds tests for what a
   branch changed: the changed lines no test runs, then the planted bugs on
   changed lines the suite misses. It says what became of each, and leaves the

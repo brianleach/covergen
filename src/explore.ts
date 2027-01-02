@@ -59,6 +59,13 @@ export interface ClickRoute {
   blocked: number;
 }
 
+/** One thing that went wrong in a page while it was read, cleaned for the report. Built in explore-errors.ts. */
+export interface PageError {
+  text: string;
+  /** How many times it happened. */
+  count: number;
+}
+
 /** What a reader returns for one page: its shape, never its body. */
 export interface PageSnapshot {
   /** Absolute URL after redirects. */
@@ -71,6 +78,8 @@ export interface PageSnapshot {
   seeded?: boolean;
   /** HTTP status of the page, when the reader opened it by its address. */
   status?: number;
+  /** What went wrong while the page loaded. Absent when nothing watched: a static reader, or a page only clicks open. */
+  errors?: PageError[];
   /** The interactive controls in the accessibility tree, so a closed menu's items are not here. */
   visible?: Control[];
   /** The elements again, each paired with the accessibility tree by name, for the click pass. */
@@ -125,6 +134,8 @@ export interface Flow {
   writable: boolean;
   /** Set when only clicks reached this page. */
   via?: ClickRoute;
+  /** What went wrong while the page loaded. For the report alone: no rank, target or prompt uses it. */
+  errors?: PageError[];
 }
 
 const MONEY = /\b(checkout|billing|payment|pay|invoice|subscription|subscribe|order|cart|refund)\b/;
@@ -588,6 +599,7 @@ export function buildFlows(pages: readonly PageSnapshot[], baseUrl: string, spec
       covered: coveredBy.length > 0 && uncovered.length === 0,
       writable,
       ...(page.via ? { via: page.via } : {}),
+      ...(page.errors ? { errors: page.errors } : {}),
     };
   });
   return flows.sort((a, b) => b.value - a.value || a.route.localeCompare(b.route));
@@ -689,6 +701,20 @@ function clickLines(flows: readonly Flow[], clicks: ClickOutcome): string[] {
   return ["", ...lines];
 }
 
+const MAX_ERRORS_SHOWN = 5;
+
+/** What went wrong in each page as it loaded, and a line that says so when nothing did. Empty when nothing watched. */
+function errorLines(flows: readonly Flow[]): string[] {
+  const watched = flows.filter((f) => f.errors !== undefined);
+  if (watched.length === 0) return [];
+  const failing = watched.filter((f) => f.errors?.length);
+  const lines = failing.flatMap(({ route, errors = [] }) => [
+    ...errors.slice(0, MAX_ERRORS_SHOWN).map((e) => `  ${route}: ${e.text}${e.count > 1 ? ` (${e.count} times)` : ""}`),
+    ...(errors.length > MAX_ERRORS_SHOWN ? [`  ${route}: and ${errors.length - MAX_ERRORS_SHOWN} more`] : []),
+  ]);
+  return ["", `errors while loading: ${failing.length === 0 ? "none on" : `${failing.length} of`} ${plural(watched.length, "page")}`, ...lines];
+}
+
 /** The dry-run report: the flow map, covered against uncovered, and what blocks each. */
 export function renderReport(
   flows: readonly Flow[],
@@ -711,7 +737,7 @@ export function renderReport(
     ];
     lines.push(cells.join("  "));
   }
-  lines.push(...clickLines(flows, opts.clicks));
+  lines.push(...clickLines(flows, opts.clicks), ...errorLines(flows));
   const open = flows.filter((f) => blockedReason(f) === "");
   lines.push("", `${plural(open.length, "flow")} a generation pass would target:`);
   for (const flow of open.slice(0, 10)) {

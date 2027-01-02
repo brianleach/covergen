@@ -225,6 +225,34 @@ the site's host name, in any case, or something shaped like a credential, such a
 account button named by an email address, is left out of both. Nothing recognizes a
 person's name or a phone number, so check the flow map before the PR goes public.
 
+## Errors a page logs while it loads
+
+The crawl has each page open anyway, so the report also lists what went wrong in
+it, by route, with a count when something happened more than once:
+
+```
+errors while loading: 2 of 14 pages
+  /reports: HTTP 500 on GET /api/reports (2 times)
+  /reports: uncaught TypeError: rows is undefined
+  /settings: console error: Failed to load resource: net::ERR_FAILED (https://widgets.example/w.js)
+```
+
+It covers uncaught exceptions and unhandled rejections, `console.error`, and every
+response of 400 and up, the page's own included, so a link to a missing page shows
+as its 404. Third-party scripts count too.
+
+- **It only reports.** No rank, target, verdict or exit code depends on it, and
+  nothing of it goes into a prompt, a spec, the journal or a PR body. Pages log
+  errors they expect, and a gate on them would refuse good specs.
+- **It covers loading, not clicking.** During a click the crawl blocks requests, and
+  the errors that causes are not the site's. A page that only opens by clicks is not
+  in the count. Errors after the page has settled go unseen.
+- **The text is cleaned.** Only the first line is kept, at most 160 characters. URLs
+  lose their query, and a message holding something shaped like a credential is left
+  out. Nothing recognizes a person's name, so read the list before you share it.
+
+At most five errors are printed for one page, and the rest are counted.
+
 ## Config
 
 ```yaml
@@ -378,6 +406,7 @@ stops after the report: it generates nothing and writes nothing.
 | `src/explore.ts` | Flow model, route normalization, scope and ignore matching, crawl, ranking, report |
 | `src/explore-html.ts` | HTML to snapshot (title, links, role and accessible-name elements), the aria snapshot parser and merge, plus a static HTTP reader |
 | `src/explore-browser.ts` | Chromium reader: storage state in, `page.content()` into the same parser, names corrected by one aria snapshot per page; the click attempt and its guard |
+| `src/explore-errors.ts` | What goes wrong in a page while it loads, cleaned for the report |
 | `src/explore-specs.ts` | Scan existing specs for `page.goto`, address checks and `getByRole` targets, index them |
 | `src/explore-prompt.ts` | Prompt blocks for one flow: idiom pack, rules and format; a style spec and the flow map; the target and the clicks that reach it |
 | `src/explore-rules.ts` | The seven rejections as ids with prompt-ready descriptions |

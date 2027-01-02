@@ -20,6 +20,7 @@
 
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Browser, BrowserContext, Page, Request } from "playwright-core";
+import { watchErrors } from "./explore-errors.js";
 import { ACTS_ATTR, listedRoles, listElements, mergeAriaNames, parseAriaSnapshot, parseSnapshot, unquoteAria } from "./explore-html.js";
 import { inScope, type ClickResult, type Control, type PageReader, type PageSnapshot } from "./explore.js";
 
@@ -298,11 +299,13 @@ export async function openBrowserReader(options: BrowserReaderOptions = {}): Pro
     ...(options.scope ? { click: click(options.scope) } : {}),
     async read(url) {
       const page = await context.newPage();
+      // Only here: in `click` the guard fails requests, and the errors that causes are not the site's.
+      const errors = watchErrors(page, new URL(url).origin);
       try {
         const status = await open(page, url);
         const { page: snapshot, corrected, appended } = await snapshotOf(page);
         if (corrected !== undefined && appended !== undefined) options.onNames?.({ corrected, appended });
-        return { ...snapshot, status };
+        return { ...snapshot, status, errors: errors() };
       } finally {
         await page.close();
       }
