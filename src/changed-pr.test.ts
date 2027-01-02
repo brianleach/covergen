@@ -293,6 +293,7 @@ describe("pr --from a --changed-since journal", () => {
     // 4 + 3 lines in one spec and 6 in the other: 13 fit in one PR, and a ceiling of 12 makes two.
     await expect(openFrom(at, path, { prMaxLines: 12, exec: secondFails })).rejects.toThrow("Opened before that");
     expect((await readJournal(path)).opened).toEqual([SPEC]);
+    expect(at.asked[0]?.base).toBe(BRANCH);
     expect(at.asked[0]?.body).toContain(`Each part goes into \`${BRANCH}\` on its own`);
     expect(at.asked[0]?.body).toContain(`- \`${SPEC}\` (7 lines)`);
     await openFrom(at, path, { prMaxLines: 12 });
