@@ -39,7 +39,7 @@ const h = vi.hoisted(() => {
     createGenerator: vi.fn(),
     evaluate: vi.fn(),
     repairLoop: vi.fn(),
-    applyAccepted: vi.fn(async () => ({ written: ["spec/services/foo_spec.rb"], skipped: [], hashes: {} as Record<string, string> })),
+    applyAccepted: vi.fn(async () => ({ written: ["spec/services/foo_spec.rb"], skipped: [], contents: {} as Record<string, string> })),
     prBody: vi.fn(() => "PR BODY\n"),
     loadState: vi.fn(async () => ({ version: 1, ...state })),
     saveState: vi.fn(async () => "state.json"),
@@ -256,7 +256,7 @@ beforeEach(() => {
   h.generate.mockResolvedValue(candidate());
   h.dedupeCandidates.mockImplementation((list: Candidate[]) => list);
   h.evaluate.mockResolvedValue(accepted);
-  h.applyAccepted.mockResolvedValue({ written: ["spec/services/foo_spec.rb"], skipped: [], hashes: { "spec/services/foo_spec.rb": "h" } });
+  h.applyAccepted.mockResolvedValue({ written: ["spec/services/foo_spec.rb"], skipped: [], contents: { "spec/services/foo_spec.rb": "x\n" } });
   h.prBody.mockReturnValue("PR BODY\n");
 });
 
@@ -354,6 +354,32 @@ describe("runPipeline", () => {
           const journal = JSON.parse(await readFile(summary.journal as string, "utf8"));
           expect([journal.accepted, journal.specHashes]).toEqual([[], undefined]);
         }
+      });
+
+      it("spends no repair on a reply that was judged in an edited spec", async () => {
+        let at: RepoConfig | undefined;
+        h.findNearestSpec.mockResolvedValue(SPEC);
+        h.generate.mockResolvedValue(candidate({ wholeFile: false }));
+        h.evaluate.mockImplementation(async () => (await save(at as RepoConfig, `${NOTE}${CLEAN_SPEC}`), failed));
+        const { summary } = await changedRun([[TARGET, [2]]], 10, {}, async (r) => save((at = r), CLEAN_SPEC));
+        expect(h.evaluate.mock.calls[0]?.[0]).toMatchObject({ keepEdits: true });
+        expect(h.repairLoop).not.toHaveBeenCalled();
+        expect(summary.left).toEqual([{ path: TARGET, lines: [2], reason }]);
+      });
+
+      it("keeps the edit and takes out only its own tests when they fail together", async () => {
+        h.findNearestSpec.mockResolvedValue(SPEC);
+        h.generate.mockResolvedValue(candidate({ wholeFile: false }));
+        let at: RepoConfig | undefined;
+        const withTest = `${CLEAN_SPEC}\nit 'x' do\nend\n`;
+        h.applyAccepted.mockImplementation(async () => (await save(at as RepoConfig, withTest), { written: [SPEC], skipped: [], contents: { [SPEC]: withTest } }));
+        h.runnerRun.mockImplementation(async (...args: unknown[]) => {
+          if ((args[1] as { coverage: boolean }).coverage) return covered;
+          await save(at as RepoConfig, `${NOTE}${withTest}`);
+          return { ok: false, exitCode: 1, stdout: "", stderr: "boom", durationMs: 1 };
+        });
+        await expect(changedRun([[TARGET, [2]]], 10, {}, async (r) => save((at = r), CLEAN_SPEC))).rejects.toThrow("combined accepted specs failed");
+        expect(await readFile(join((at as unknown as RepoConfig).cwd, SPEC), "utf8")).toBe(`${NOTE}${CLEAN_SPEC}`);
       });
 
       it("asks about nothing when the spec was edited before its turn came", async () => {
@@ -712,7 +738,7 @@ describe("runPipeline", () => {
     h.applyAccepted.mockImplementation(async (...args: unknown[]) => {
       const targetRepo = args[0] as RepoConfig;
       await writeFile(join(targetRepo.cwd, SPEC), "broken combined spec\n", "utf8");
-      return { written: [SPEC], skipped: [], hashes: {} };
+      return { written: [SPEC], skipped: [], contents: {} };
     });
     h.runnerRun.mockImplementation(async (...args: unknown[]) => {
       const opts = args[1] as { coverage: boolean };
@@ -1086,7 +1112,7 @@ describe("runPipeline", () => {
       h.evaluate.mockResolvedValue(accepted);
       h.applyAccepted.mockImplementation(async () => {
         await writeFile(spec, "accepted test\n");
-        return { written: [SPEC], skipped: [], hashes: {} };
+        return { written: [SPEC], skipped: [], contents: {} };
       });
       const watch = fakeWatch();
       const atSignal: Buffer[] = [];

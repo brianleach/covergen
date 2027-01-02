@@ -320,6 +320,22 @@ describe("evaluate", () => {
     expect(readFileSync(join(tmp, SPEC), "utf8")).toBe(original);
   });
 
+  it("keeps an edit saved meanwhile only for a caller that asks for it", async () => {
+    const original = "RSpec.describe Charger do\n  it 'a' do\n    expect(1).to eq(1)\n  end\nend\n";
+    for (const keepEdits of [true, false]) {
+      writeRel(SPEC, original);
+      const runner = fakeRunner([{ ok: true, coverage: { 2: 1 } }]);
+      const run = runner.run;
+      runner.run = async (...args) => {
+        const done = await run(...args);
+        writeRel(SPEC, `# note\n${readFileSync(join(tmp, SPEC), "utf8")}`);
+        return done;
+      };
+      await evaluate({ repo: repoFor(), runner, candidate: candidateFor(), baseline: baselineOf({ 2: 0 }), sourceRel: SOURCE, opts: { k: 1, timeoutMs: 1000 }, ...(keepEdits ? { keepEdits } : {}) });
+      expect(readFileSync(join(tmp, SPEC), "utf8")).toBe(keepEdits ? `# note\n${original}` : original);
+    }
+  });
+
   it("writes a whole new file and deletes it afterwards", async () => {
     const runner = fakeRunner([{ ok: true, coverage: { 2: 1 } }]);
     const code = "RSpec.describe Charger do\n  it 'charges' do\n    expect(1).to eq(1)\n  end\nend";

@@ -170,6 +170,8 @@ export interface EvaluateArgs {
    */
   wanted?: readonly number[];
   opts: GateOptions;
+  /** Leave an edit a person saves in the spec meanwhile, and take only the candidate out. For a caller that then looks at the spec before it writes. */
+  keepEdits?: boolean;
   /** Puts the spec and the source back on a signal, and ends the gate with `Stopped`. */
   abort: AbortWatch;
   /** Injected in tests. Runs repo.validate commands. */
@@ -229,7 +231,7 @@ export async function evaluate(args: EvaluateArgs): Promise<GateResult> {
     : spliceBlock(spec.original?.toString("utf8") ?? "", candidate.code, repo.runner);
   // A brand new spec may land in a directory the repo does not have yet.
   if (!existed) await mkdir(dirname(absSpec), { recursive: true });
-  const spliced = plant(abort, spec, next);
+  const spliced = plant(abort, args.keepEdits ? { ...spec, spliced: next } : spec, next);
   try {
     // A per-runner check on the written file, before anything is run. gofmt is
     // the case: a Go project treats unformatted code as a failure, and finding

@@ -14,6 +14,8 @@
  *  - a PR that does not open, on a failure or a signal, leaves the checkout as it
  *    was found: same branch, same index, same files. `pr --from` can then open it
  *    later. The local branch is never deleted: the message names it and how to remove it.
+ *  - the commit holds the named files and no other, or it is not pushed: a commit
+ *    hook can stage whatever it likes.
  *  - whatever a person edits or stages meanwhile stays theirs. A file goes back only
  *    when it still holds what the commit left there.
  *  - the branch is cut from `baseSha`, the commit the sweep ran against, so the
@@ -22,7 +24,7 @@
  *  - the PR goes into the default branch, unless the caller names another.
  */
 
-import { existsSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, realpathSync, rmSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, normalize, resolve } from "node:path";
@@ -488,8 +490,8 @@ export async function openDraftPr(args: OpenDraftPrArgs): Promise<string> {
     before = await look();
     announced = (await inRepo("diff", "--name-only", "--relative", "--diff-filter=A", "-z", ...paths)).stdout.split("\0").filter(Boolean);
     try {
-      const moved = args.proven ? args.files.filter((f) => rawHashNow(repo.cwd, f) !== args.proven?.[f]) : [];
-      if (moved.length > 0) throw new Error(`${moved.join(", ")} changed since the run wrote it, so it was not committed`);
+      const moved = args.proven ? args.files.filter((f) => rawHashNow(repo.cwd, f) !== args.proven?.[f] || lstatSync(resolve(repo.cwd, f)).isSymbolicLink()) : [];
+      if (moved.length > 0) throw new Error(`${moved.join(", ")} no longer ${moved.length === 1 ? "holds" : "hold"} what the run left there, so nothing was committed`);
       await must(exec, "git", ["add", ...paths], repo.cwd);
       added = (await look()).index;
       // Named again: a plain commit takes what the person had staged along, and the checkout back then fails.
@@ -505,6 +507,14 @@ export async function openDraftPr(args: OpenDraftPrArgs): Promise<string> {
     // A person can commit on the branch too, before covergen does or after. Neither is covergen's to publish.
     if ((await ask("rev-parse", `${own}^`)) !== from) throw new Error(`${branch} also holds a commit that is not covergen's, so it was not pushed`);
     push = "tried";
+    // A commit hook can add files of its own accord, and one that stages everything adds a person's.
+    const top = (await inRepo("rev-parse", "--show-prefix")).stdout.trim();
+    const named = files.map((f) => `${top}${f}`);
+    const held = (await must(exec, "git", ["diff-tree", "-r", "--no-commit-id", "--no-renames", "--name-only", "-z", String(own)], root)).split("\0").filter(Boolean);
+    const extra = held.filter((f) => !named.includes(f));
+    if (extra.length > 0) throw new Error(`the commit also holds ${extra.join(", ")}, which the run did not write. A commit hook added ${extra.length === 1 ? "it" : "them"}, so it was not pushed`);
+    const missing = args.proven ? named.filter((f) => !held.includes(f)) : [];
+    if (missing.length > 0) throw new Error(`the commit does not hold ${missing.join(", ")}, so it was not pushed`);
     // Flags over config: either setting would publish more than this one commit.
     await must(exec, "git", ["push", "--no-follow-tags", "--recurse-submodules=no", "origin", `${own}:refs/heads/${branch}`], root, cut);
     push = "done";

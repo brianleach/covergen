@@ -13,7 +13,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { formatUsd } from "./cost.js";
-import { rawHash } from "./journal.js";
 import { limitNote } from "./limits.js";
 import { assertionKinds } from "./rules.js";
 import { movementLine } from "./scope.js";
@@ -28,8 +27,8 @@ export interface EmitResult {
   /** Spec paths (relative to repo.cwd) that were created or appended to. */
   written: string[];
   skipped: EmitSkip[];
-  /** The raw hash of each of them as written. */
-  hashes: Record<string, string>;
+  /** The whole text of each of them as written. */
+  contents: Record<string, string>;
 }
 
 function normalizeBlock(code: string): string {
@@ -87,7 +86,7 @@ export function spliceForRunner(runner: RunnerName, existing: string, block: str
 export async function applyAccepted(repo: RepoConfig, candidates: Candidate[]): Promise<EmitResult> {
   const written: string[] = [];
   const skipped: EmitSkip[] = [];
-  const hashes: Record<string, string> = {};
+  const contents: Record<string, string> = {};
   /** spec path (cwd-relative) -> pending content */
   const pending = new Map<string, string>();
   /** spec paths this run created from scratch */
@@ -134,11 +133,11 @@ export async function applyAccepted(repo: RepoConfig, candidates: Candidate[]): 
     const abs = resolve(repo.cwd, spec);
     mkdirSync(dirname(abs), { recursive: true });
     writeFileSync(abs, content);
-    hashes[spec] = rawHash(content);
+    contents[spec] = content;
     written.push(spec);
   }
 
-  return { written, skipped, hashes };
+  return { written, skipped, contents };
 }
 
 /** Mutants killed over mutants tried, across a set of candidates. */

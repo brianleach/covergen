@@ -1,5 +1,5 @@
 import { chmodSync, existsSync, statSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -157,6 +157,59 @@ describe("watchForAbort", () => {
     }
     expect(seen).toEqual(["again", "killed"]);
   });
+
+describe("putting back a spec a person edited while a test was in it", () => {
+  const WAS = "one();\ntwo();\n";
+  const TEST = 'it("new", () => {\n  expect(1).toBe(1);\n});\n';
+  const TRIED = `${WAS}\n${TEST}`;
+  /** What the file holds once the test is taken out of `saved`. */
+  async function after(saved: string | undefined, by: "undo" | "signal" = "undo", was: string | null = WAS, tried = TRIED): Promise<string | undefined> {
+    const path = join(await mkdtemp(join(tmpdir(), "covergen-splice-")), "a.test.ts");
+    if (was !== null) await writeFile(path, was);
+    const signals = fakeSource();
+    const watch = watchForAbort(signals);
+    const planted = plant(watch, { ...snapshot(path), spliced: tried }, tried);
+    if (saved === undefined) await rm(path);
+    else await writeFile(path, saved);
+    if (by === "signal") signals.raise("SIGTERM");
+    planted.undo();
+    watch.release();
+    return existsSync(path) ? readFile(path, "utf8") : undefined;
+  }
+
+  it("takes out only the test, by an undo and by a signal", async () => {
+    for (const by of ["undo", "signal"] as const) {
+      expect(await after(TRIED, by)).toBe(WAS);
+      expect(await after(`// note\n${TRIED}// end\n`, by)).toBe(`// note\n${WAS}// end\n`);
+      // An editor that still had the file without the test in it saved over it.
+      expect(await after(`${WAS}// end\n`, by)).toBe(`${WAS}// end\n`);
+    }
+  });
+
+  it("keeps an edit when the test went in before the end of a block, and bytes that are not UTF-8", async () => {
+    const was = "describe Foo do\n  it 'a' do\n  end\nend\n";
+    const tried = "describe Foo do\n  it 'a' do\n  end\n\n  it 'b' do\n  end\nend\n";
+    expect(await after(`# note\n${tried}`, "undo", was, tried)).toBe(`# note\n${was}`);
+    const path = join(await mkdtemp(join(tmpdir(), "covergen-splice-")), "a.rb");
+    const bytes = Buffer.from("# caf\xe9\n", "latin1");
+    await writeFile(path, bytes);
+    const planted = plant(watchForAbort(fakeSource()), { ...snapshot(path), spliced: "# caf\n\nit 'b'\n" }, "# caf\n\nit 'b'\n");
+    await writeFile(path, Buffer.concat([bytes, Buffer.from("# more\n")]));
+    planted.undo();
+    expect(await readFile(path)).toEqual(Buffer.concat([bytes, Buffer.from("# more\n")]));
+  });
+
+  it("puts the file back as it was when the test itself changed, or the file is gone", async () => {
+    expect(await after(TRIED.replace("toBe(1)", "toMatchInlineSnapshot(`1`)"))).toBe(WAS);
+    expect(await after(undefined)).toBe(WAS);
+  });
+
+  it("removes a file that was not there, unless a person wrote in it", async () => {
+    expect(await after(TEST, "undo", null, TEST)).toBeUndefined();
+    expect(await after(`${TEST}// note\n`, "undo", null, TEST)).toBe("// note\n");
+    expect(await after("// mine\n", "undo", null, TEST)).toBe("// mine\n");
+  });
+});
 
 describe("plant", () => {
   async function planted() {

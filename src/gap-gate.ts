@@ -37,7 +37,7 @@
  */
 
 import { join } from "node:path";
-import { plant, snapshot, type AbortWatch } from "./abort.js";
+import { holds, plant, snapshot, type AbortWatch } from "./abort.js";
 import { sortedKeys, sourceLines } from "./audit.js";
 import { classifyFailure, mutantCompiled, spliceBlock, tailOf } from "./gate.js";
 import { discardCoverageDir, readLcov } from "./lcov.js";
@@ -207,11 +207,16 @@ export async function evaluateAddedCase(args: GapGateArgs): Promise<GapGateResul
   if (verdict) return { status: verdict, runs, error: violations.map((v) => `${v.id}: ${v.message}`).join("; ") };
 
   if (!runner.listCases) throw new Error(`the ${runner.name} runner cannot name a single case, so no case can be added and judged alone`);
-  const file = snapshot(join(repo.cwd, spec));
-  if (file.original === undefined) throw new Error(`${spec} does not exist, so no case can be added to it`);
+  const found = snapshot(join(repo.cwd, spec));
+  if (found.original === undefined) throw new Error(`${spec} does not exist, so no case can be added to it`);
 
   const before = await runner.listCases(repo, spec);
-  const withCase = spliceBlock(file.original.toString("utf8"), code, repo.runner);
+  const original = found.original;
+  const withCase = spliceBlock(original.toString("utf8"), code, repo.runner);
+  const file = { ...found, spliced: withCase };
+  /** A person saved an edit while the case was out of the file. Putting the case back in would write over it. */
+  const edited = (): boolean => !holds(file.path, original);
+  const stop = (): GapGateResult => ({ status: "not_judged", runs, error: `${spec} was edited while the case was being judged` });
   /** What each case the file already had covers and whether it passes, run alone by name. */
   const existing = [...new Set(before.map((c) => c.name))];
   const measureExisting = async (): Promise<Map<string, { ok: boolean; timedOut: boolean; lines: Set<string>; tail?: string }>> => {
@@ -228,6 +233,7 @@ export async function evaluateAddedCase(args: GapGateArgs): Promise<GapGateResul
     }
     return out;
   };
+  if (edited()) return stop();
   let spliced = plant(abort, file, withCase);
   try {
     // 2. Shape: one more case, the others as they were.
@@ -241,7 +247,7 @@ export async function evaluateAddedCase(args: GapGateArgs): Promise<GapGateResul
     const spelling = focusOrSkip(code, repo.runner);
     if (spelling !== undefined) return { status: "focused_or_skipped", runs, caseName, error: `the reply has \`${spelling}\`, and a reply must not focus or skip any test` };
     const opened = after.find((c) => c.name === caseName)?.line ?? 0;
-    const outside = outsideCase(spec, file.original.toString("utf8"), withCase, opened);
+    const outside = outsideCase(spec, original.toString("utf8"), withCase, opened);
     if (outside !== undefined) return { status: "outside_case", runs, caseName, error: outside };
 
     // 3. The runner's own check on the written file, then the repo's.
@@ -317,6 +323,7 @@ export async function evaluateAddedCase(args: GapGateArgs): Promise<GapGateResul
     // first measurement and the case is planted again for the second.
     spliced.undo();
     const was = await measureExisting();
+    if (edited()) return stop();
     spliced = plant(abort, file, withCase);
     const now = await measureExisting();
     for (const [name, then] of was) {

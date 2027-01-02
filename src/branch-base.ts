@@ -10,8 +10,10 @@
  * what the run left is checked where they are written and committed, not here.
  */
 
+import { lstatSync } from "node:fs";
+import { join } from "node:path";
 import { shellWord } from "./git.js";
-import { runCmd, type CmdExec, type PrBase } from "./pr.js";
+import { runCmd, uncommittedOf, type CmdExec, type PrBase } from "./pr.js";
 
 /** The branch and commit a run was proven on. No branch on a detached checkout. */
 export interface ProvenOn {
@@ -58,6 +60,23 @@ export async function branchBase(root: string, { branch, baseSha }: ProvenOn, ex
     }
   }
   return { name: branch, ref };
+}
+
+/**
+ * Refuses a spec that is a symbolic link, since git would publish the path it
+ * points to, and one that is committed already, since covergen's branch starts
+ * before that commit and would not hold it.
+ */
+export async function requireLooseSpecs(cwd: string, specs: string[]): Promise<void> {
+  const links = specs.filter((spec) => lstatSync(join(cwd, spec), { throwIfNoEntry: false })?.isSymbolicLink());
+  if (links.length > 0) throw new Error(`${links.join(", ")} ${links.length === 1 ? "is a symbolic link" : "are symbolic links"}, so no pull request can be opened with what the run wrote there`);
+  const loose = await uncommittedOf(cwd, specs);
+  const committed = specs.filter((spec) => !loose.has(spec));
+  if (committed.length > 0) {
+    throw new Error(
+      `${committed.join(", ")} ${committed.length === 1 ? "is" : "are"} committed already, so a pull request from this run would not hold ${committed.length === 1 ? "it" : "them"}. Push that commit, or take it back to open the pull request.`,
+    );
+  }
 }
 
 /** Refuses when one of these files, relative to `cwd`, is not in that commit as it is in the checkout. */

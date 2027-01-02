@@ -6,7 +6,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -19,7 +19,7 @@ import type { Gap, GapsReport, UncoveredLine } from "./gaps.js";
 import { GapsFixRefused, type GapsFixArgs, type GapsFixSummary } from "./gaps-fix.js";
 import { changedFixBody, journalPath, journalTitle, newJournal, readJournal, sourceFileHash, writeJournal, type RunJournal } from "./journal.js";
 import { createLogger } from "./logger.js";
-import { runCmd, type CmdExec } from "./pr.js";
+import { openDraftPrs, runCmd, type CmdExec } from "./pr.js";
 import { openPrFromJournal } from "./sweep.js";
 import type { RepoConfig } from "./types.js";
 import type { UncoveredFixSummary } from "./uncovered-fix.js";
@@ -235,6 +235,54 @@ describe("pr --from a --changed-since journal", () => {
     expect(await openFrom(at, path)).toEqual([URL]);
   });
 
+  /** A pre-commit hook of the repo's own. */
+  const hook = async (at: Checkout, script: string): Promise<void> => {
+    at.git("config", "core.hooksPath", join(at.repo.root, ".git", "hooks"));
+    mkdirSync(join(at.repo.root, ".git", "hooks"), { recursive: true });
+    await writeFile(join(at.repo.root, ".git", "hooks", "pre-commit"), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+  };
+
+  it("pushes no commit that a hook added a file to, for this run or any other that opens a PR", async () => {
+    const at = await checkout();
+    const { path } = await wholeRun(at);
+    await writeFile(join(at.repo.cwd, "src/other.ts"), "my secret\n");
+    await hook(at, "git add -A");
+    await expect(openFrom(at, path)).rejects.toThrow("the commit also holds src/other.ts, which the run did not write. A commit hook added it, so it was not pushed");
+    await expect(openDraftPrs({ repo: at.repo, files: [SPEC, NEW_SPEC], title: "t", body: "b", maxLines: 0, exec: at.exec })).rejects.toThrow("the commit also holds src/other.ts");
+    untouched(at);
+    expect(at.git("status", "--porcelain").trim().split("\n").sort()).toEqual([`?? ${NEW_SPEC}`, "?? src/other.ts", `M ${SPEC}`].sort());
+    await hook(at, "true");
+    expect(await openFrom(at, path)).toEqual([URL]);
+  });
+
+  it("pushes no commit that a hook took a spec out of", async () => {
+    const at = await checkout();
+    const { path } = await wholeRun(at);
+    await hook(at, `git rm -q --cached ${NEW_SPEC}`);
+    await expect(openFrom(at, path)).rejects.toThrow(`the commit does not hold ${NEW_SPEC}, so it was not pushed`);
+    untouched(at);
+  });
+
+  it("says a spec is committed already, not that it changed, and pushes nothing", async () => {
+    const at = await checkout();
+    const { path } = await wholeRun(at);
+    at.git("add", SPEC);
+    at.git("commit", "--quiet", "-m", "by hand");
+    await expect(openFrom(at, path)).rejects.toThrow(`${SPEC} is committed already, so a pull request from this run would not hold it.`);
+    untouched(at);
+  });
+
+  it("refuses a spec that is a symbolic link", async () => {
+    const at = await checkout();
+    const { path } = await wholeRun(at);
+    const elsewhere = join(at.repo.root, "..", "elsewhere.ts");
+    await writeFile(elsewhere, await readFile(join(at.repo.cwd, NEW_SPEC)));
+    await rm(join(at.repo.cwd, NEW_SPEC));
+    await symlink(elsewhere, join(at.repo.cwd, NEW_SPEC));
+    await expect(openFrom(at, path)).rejects.toThrow(`${NEW_SPEC} is a symbolic link`);
+    untouched(at);
+  });
+
   it("prints a branch name so that pasting the line runs nothing in it", async () => {
     const at = await checkout();
     const branch = "fee;touch$IFS'x";
@@ -252,10 +300,23 @@ describe("pr --from a --changed-since journal", () => {
       if (args[0] === "checkout" && args[1] === "-b") await append(at.repo, NEW_SPEC, "// my uncommitted note");
       return res;
     };
-    await expect(openFrom(at, path, { exec: edits })).rejects.toThrow(`${NEW_SPEC} changed since the run wrote it, so it was not committed`);
+    await expect(openFrom(at, path, { exec: edits })).rejects.toThrow(`${NEW_SPEC} no longer holds what the run left there, so nothing was committed`);
     untouched(at);
     expect(at.git("rev-parse", "--abbrev-ref", "HEAD").trim()).toBe(BRANCH);
     expect(await readFile(join(at.repo.cwd, NEW_SPEC), "utf8")).toContain("my uncommitted note");
+  });
+
+  it("looks again before each part of a split pull request", async () => {
+    const at = await checkout();
+    const { path } = await wholeRun(at);
+    let cuts = 0;
+    const edits: CmdExec = async (command, args, ...rest) => {
+      const res = await at.exec(command, args, ...rest);
+      if (args[0] === "checkout" && args[1] === "-b" && (cuts += 1) === 2) await append(at.repo, NEW_SPEC, "// my uncommitted note");
+      return res;
+    };
+    await expect(openFrom(at, path, { prMaxLines: 12, exec: edits })).rejects.toThrow(`${NEW_SPEC} no longer holds what the run left there`);
+    expect([at.asked.length, at.remote("log", "--all", "-p").includes("my uncommitted note")]).toEqual([1, false]);
   });
 
   it("says so when the branch on the remote has moved on, counted against that branch", async () => {

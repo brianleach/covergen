@@ -289,10 +289,10 @@ function writeCreatedSpec(cwd: string, specPath: string, content: string): strin
 }
 
 /** Restore touched specs to their pre-run contents. Best effort: a non-empty created dir is left alone. */
-async function restoreSpecs(originals: Map<string, Guarded>, touched: Iterable<string>, dirs: string[], log: Logger): Promise<void> {
+async function restoreSpecs(originals: Map<string, Guarded>, touched: Iterable<string>, dirs: string[], log: Logger, written: ReadonlyMap<string, string>): Promise<void> {
   for (const spec of touched) {
     const original = originals.get(spec);
-    if (original) putBack(original);
+    if (original) putBack({ ...original, spliced: written.get(spec) });
     log.info({ spec }, "restored spec file after run rollback");
   }
   for (const dir of [...new Set(dirs)].reverse()) await rmdir(dir).catch(() => {});
@@ -730,8 +730,12 @@ async function runTargets(args: PipelineArgs, watch: AbortWatch): Promise<RunSum
   /** Each spec as it was when it was found clean, or as this run last wrote it. Kept only on a run about some lines. */
   const ours = args.changed ? new Map(args.changed.specs) : undefined;
   const edited = (spec: string): boolean => ours !== undefined && (!ours.has(spec) || rawHashNow(repo.cwd, spec) !== ours.get(spec));
-  const wrote = (spec: string, hash: string): void => {
+  /** The whole text this run last wrote to each, so taking its tests out again leaves what a person added. Kept like `ours`. */
+  const written = new Map<string, string>();
+  const wrote = (spec: string, content: string): void => {
+    const hash = rawHash(content);
     ours?.set(spec, hash);
+    written.set(spec, content);
     journal.specHashes = { ...journal.specHashes, [spec]: hash };
   };
   const editedReason = (spec: string): string => `${spec} was edited while the run was going, so no further test was added to it`;
@@ -758,7 +762,7 @@ async function runTargets(args: PipelineArgs, watch: AbortWatch): Promise<RunSum
   /** Take back every spec that never became an accepted test on disk, then stop guarding it. */
   const revertSpecs = async (): Promise<void> => {
     const revert = [...touchedSpecs].filter((spec) => !persistedSpecs.has(spec));
-    if (revert.length > 0) await restoreSpecs(originalSpecs, revert, createdDirs, log);
+    if (revert.length > 0) await restoreSpecs(originalSpecs, revert, createdDirs, log, written);
     for (const lift of dryRunGuards.splice(0)) lift();
   };
 
@@ -929,7 +933,7 @@ async function runTargets(args: PipelineArgs, watch: AbortWatch): Promise<RunSum
             baseline,
             specBaseline,
             sourceRel: target,
-            ...(wanted ? { wanted } : {}),
+            ...(wanted ? { wanted, keepEdits: true } : {}),
             opts: { k: config.gate.k, timeoutMs: config.gate.timeout_ms },
             abort: watch,
             mutation: {
@@ -947,7 +951,7 @@ async function runTargets(args: PipelineArgs, watch: AbortWatch): Promise<RunSum
         let finalCandidate = candidate;
 
         // After a signal the candidate is dropped below, so a repair would be paid for and thrown away.
-        if (!watch.aborted() && result.status !== "accepted" && result.status !== "rule_violation" && config.gate.max_repair_rounds > 0) {
+        if (!watch.aborted() && !edited(candidate.specPath) && result.status !== "accepted" && result.status !== "rule_violation" && config.gate.max_repair_rounds > 0) {
           const repaired = await repairLoop({
             candidate,
             gateResult: result,
@@ -970,7 +974,7 @@ async function runTargets(args: PipelineArgs, watch: AbortWatch): Promise<RunSum
 
         // Looked at with nothing between this and the write: a test spliced into a
         // person's own edit would carry that edit into a pull request.
-        if (result.status === "accepted" && edited(finalCandidate.specPath)) {
+        if (edited(finalCandidate.specPath)) {
           log.warn({ target, spec: finalCandidate.specPath }, "the spec was edited while the run was going, so its test is dropped");
           leave(target, queue.slice(i).flatMap((c) => c.segment.uncoveredLines), editedReason(finalCandidate.specPath));
           break;
@@ -998,7 +1002,7 @@ async function runTargets(args: PipelineArgs, watch: AbortWatch): Promise<RunSum
             if (!createdByRun.has(spec)) {
               const content = `${finalCandidate.code.replace(/\s+$/, "")}\n`;
               const dirs = writeCreatedSpec(repo.cwd, spec, content);
-              if (ours) wrote(spec, rawHash(content));
+              if (ours) wrote(spec, content);
               createdByRun.add(spec);
               createdDirs.push(...dirs);
               log.info({ spec }, "spec file created on disk for the remaining segments");
@@ -1022,7 +1026,7 @@ async function runTargets(args: PipelineArgs, watch: AbortWatch): Promise<RunSum
             if (emitted.skipped.length > 0) {
               throw new Error(`could not emit ${spec}: ${emitted.skipped.map((s) => s.reason).join("; ")}`);
             }
-            if (ours) wrote(spec, emitted.hashes[spec] ?? "");
+            if (ours) wrote(spec, emitted.contents[spec] ?? "");
             log.info({ spec }, "accepted test written");
           }
           if (!dryRun) persistedSpecs.add(spec);

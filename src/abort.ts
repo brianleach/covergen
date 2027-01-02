@@ -49,6 +49,11 @@ export interface Guarded {
   mode?: number;
   /** What the run wrote there. When set, a file that holds anything else was edited by someone and is left alone. */
   planted?: Buffer;
+  /**
+   * The whole file with a test put into it, for a spec a person may save an edit
+   * to while the test is being tried. Their edit then stays and only the test goes.
+   */
+  spliced?: string;
 }
 
 /** Where the handlers are installed. `process` in production, a fake in tests. */
@@ -99,8 +104,40 @@ export function snapshot(path: string): Guarded & { original: Buffer | undefined
   return { path, original: readFileSync(path), mode: statSync(path).mode & 0o7777 };
 }
 
+/**
+ * What a person made of a file while a test was in it, without that test.
+ * Undefined when the file goes back as it was: nothing else changed, or the test
+ * itself did, which is what a runner does that fills in a snapshot.
+ */
+function editBeside(file: Guarded): Buffer | undefined {
+  if (file.spliced === undefined || holds(file.path, file.spliced) || !existsSync(file.path)) return undefined;
+  // One character per byte, so what is not UTF-8 comes through.
+  const text = (content: string | Buffer): string => Buffer.from(content).toString("latin1");
+  const was = text(file.original ?? "");
+  const tried = text(file.spliced);
+  const now = text(readFileSync(file.path));
+  const shorter = Math.min(was.length, tried.length);
+  let head = 0;
+  while (head < shorter && was[head] === tried[head]) head += 1;
+  let tail = 0;
+  while (tail < shorter - head && was.at(-1 - tail) === tried.at(-1 - tail)) tail += 1;
+  const test = tried.slice(head, tried.length - tail);
+  const at = now.indexOf(test);
+  if (at >= 0) {
+    const rest = now.slice(0, at) + was.slice(head, was.length - tail) + now.slice(at + test.length);
+    return rest.trim() === "" ? undefined : Buffer.from(rest, "latin1");
+  }
+  const opening = test.split("\n").find((line) => line.trim() !== "")?.trim();
+  return opening !== undefined && now.includes(opening) ? undefined : Buffer.from(now, "latin1");
+}
+
 /** Synchronous, so a second signal cannot end the process halfway through the write. */
 export function putBack(file: Guarded): void {
+  const edit = editBeside(file);
+  if (edit !== undefined) {
+    writeFileSync(file.path, edit);
+    return;
+  }
   if (file.planted !== undefined && !holds(file.path, file.planted)) return;
   if (file.original === undefined) {
     rmSync(file.path, { force: true });

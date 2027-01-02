@@ -326,9 +326,7 @@ async function fixGaps(args: GapsFixArgs, watch: AbortWatch): Promise<GapsFixSum
     // earlier specs are among them: a resume that finds one gone or edited would
     // read its failing run as a bug caught.
     for (const [spec, found] of clean) {
-      // What the first half wrote is known from its journal, whatever the file holds by now.
-      const hash = first?.specHashes?.[spec] ?? found;
-      if (hash !== undefined) (journal.specHashes as Record<string, string | null>)[spec] = hash;
+      if (found !== undefined) (journal.specHashes as Record<string, string | null>)[spec] = found;
     }
     for (const source of [...new Set(report.gaps.map((g) => g.path))].sort()) {
       const hash = await sourceFileHash(repo.cwd, source);
@@ -485,8 +483,10 @@ async function fixGaps(args: GapsFixArgs, watch: AbortWatch): Promise<GapsFixSum
       spec,
       bug: { path: gap.path, line: gap.line, description: gap.description, text: gap.text, edited: editedLine },
     };
+    /** The gate leaves a person's edit in the spec, and a case spliced into one is not this run's to write. */
+    const moved = (): boolean => rawHashNow(repo.cwd, spec) !== specHashes[spec];
     let result = await evaluate(candidate);
-    if (result.status !== "accepted" && !GAP_UNREPAIRED.includes(result.status)) {
+    if (!moved() && result.status !== "accepted" && !GAP_UNREPAIRED.includes(result.status)) {
       const counted = {
         continueChat: async (...chat: Parameters<typeof repairer.continueChat>): Promise<string> => {
           const answer = await repairer.continueChat(...chat);
@@ -512,11 +512,10 @@ async function fixGaps(args: GapsFixArgs, watch: AbortWatch): Promise<GapsFixSum
       watch.check();
     }
 
+    if (moved()) return entry({ ...edited, attempts: candidate.attempts });
     if (result.status !== "accepted" || result.caseName === undefined) {
       return entry({ status: "refused", attempts: candidate.attempts, verdict: result.status, reason: firstLine(result.error ?? candidate.lastError ?? result.status) });
     }
-    // The gate put the spec back as it found it, which may be with an edit made since it was read.
-    if (rawHashNow(repo.cwd, spec) !== specHashes[spec]) return entry({ ...edited, attempts: candidate.attempts });
     // Nothing ran since, so the same splice gives the file the gate judged.
     const withCase = spliceBlock(specText, candidate.code, repo.runner);
     writeFileSync(join(repo.cwd, spec), withCase);

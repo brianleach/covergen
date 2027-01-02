@@ -13,7 +13,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { Stopped, watched, type AbortWatch } from "./abort.js";
 import { coveredTargets, openPrCover, type OpenPrCover } from "./backlog.js";
 import { refreshBase } from "./base.js";
-import { branchBase, requireCommitted } from "./branch-base.js";
+import { branchBase, requireCommitted, requireLooseSpecs } from "./branch-base.js";
 import { stateDirFor, type Config } from "./config.js";
 import { mutationScore, prBody, prTitle, specQuality, type MutationScore, type SpecQuality } from "./emit.js";
 import { changedFiles, listSources, matchesSources, toCwdRelative } from "./git.js";
@@ -651,8 +651,9 @@ async function openChangedPrFromJournal(args: PrFromJournalArgs, whole: RunJourn
         "These tests were proven as the run left them, so put the files back or run the audit again.",
     );
   }
-  const base = await requireOpenable(repo, whole, exec);
   const files = [...new Set(entries.map((e) => e.spec))];
+  await requireLooseSpecs(repo.cwd, files);
+  const base = await requireOpenable(repo, whole, exec);
   const sizes = files.map((path) => ({ path, lines: entries.filter((e) => e.spec === path).reduce((sum, e) => sum + (e.lines ?? 0), 0) }));
   const urls = await openPr({
     repo,

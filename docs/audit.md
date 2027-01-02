@@ -354,13 +354,19 @@ code it tests. So it refuses, and pushes nothing, when:
 - a source the tests are for is not in that commit as it is in the checkout:
   commit and push it first. Only those sources are looked at, so a test that leans
   on another file you have not committed still fails in the PR;
-- a spec is no longer as the run left it: put it back, or run the audit again.
+- a spec is no longer as the run left it: put it back, or run the audit again;
+- a spec is a symbolic link, or you have committed it already;
+- a commit hook put another file into covergen's commit, or took a spec out of it.
 
-An edit you save in a spec while the run is going stays yours. covergen looks at the
-spec right before each test goes in, and when it holds anything but what was there at
-the start or what covergen wrote, no further test is added to it. It looks once more
-right before the commit. What it cannot tell apart is a change made while
-`git commit` itself runs, by a commit hook or by you: that one goes into the PR.
+An edit you save in a spec while the run is going stays in the checkout, and no
+further test is added to that spec. covergen looks at it right before each test goes
+in. When a test is being tried in the spec as you save, only that test is taken out
+again, and so are tests that failed together. The exception is an edit that changes the very test being tried: a test runner
+makes such changes too, so the spec then goes back to what it held before the test,
+and the other edits of that save are lost with it.
+
+It looks once more right before the commit. A change to a spec made between that last
+look and the end of `git commit`, by a commit hook or by you, goes into the PR.
 
 With `--pr` the first two are asked before the listing and the third before the
 first model call. All of it is asked again when the PR is opened. covergen does not
