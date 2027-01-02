@@ -19,6 +19,7 @@
  *  - the branch is cut from `baseSha`, the commit the sweep ran against, so the
  *    PR holds tests that were proven on the commit they are based on. A branch
  *    that cannot be cut there is cut from HEAD rather than dropped.
+ *  - the PR goes into the default branch, unless the caller names another.
  */
 
 import { existsSync, realpathSync, rmSync } from "node:fs";
@@ -32,6 +33,12 @@ import { keepHint, NotBack, STASH_HINT, reverifyNote, reverifyOnBase, type Outco
 import type { RepoConfig } from "./types.js";
 
 export const BRANCH_PREFIX = "covergen/";
+
+/** The branch a PR goes into, and the ref git reads it by. */
+export interface PrBase {
+  name: string;
+  ref: string;
+}
 
 /** One command with an argv array, never a shell string. `cut` ends it early. Injected in tests. */
 export type CmdExec = (command: string, args: string[], cwd: string, cut?: AbortSignal) => Promise<GitExecResult>;
@@ -81,7 +88,7 @@ export function assertBranch(branch: string): void {
  * is cut from, preferring the remote-tracking ref so the branch is not built on
  * a stale local copy.
  */
-export async function defaultBranch(root: string, exec: CmdExec = runCmd): Promise<{ name: string; ref: string }> {
+export async function defaultBranch(root: string, exec: CmdExec = runCmd): Promise<PrBase> {
   const symref = await exec("git", ["symbolic-ref", "refs/remotes/origin/HEAD"], root);
   const name = symref.exitCode === 0 ? (symref.stdout.trim().split("/").pop() ?? "main") : "main";
   const remote = `origin/${name}`;
@@ -159,6 +166,8 @@ export interface OpenDraftPrArgs {
    * to it. Absent, the default branch is used, which is the older behavior.
    */
   baseSha?: string;
+  /** The branch the PR goes into. The default branch when absent. */
+  base?: PrBase;
   /**
    * Collected here as well as appended to the body: a caller that rewrites the
    * body afterwards has to be able to put them back.
@@ -245,7 +254,7 @@ export async function openDraftPr(args: OpenDraftPrArgs): Promise<string> {
   // A detached checkout goes back to its commit.
   const commit = await ask("rev-parse", "HEAD");
   const startedOn = head === "HEAD" ? ["--detach", commit] : [head];
-  const base = await defaultBranch(root, exec);
+  const base = args.base ?? (await defaultBranch(root, exec));
   const scratch = await mkdtemp(join(tmpdir(), "covergen-pr-"));
   const messageFile = join(scratch, "message.txt");
   const bodyFile = join(scratch, "body.md");
@@ -453,6 +462,8 @@ export async function openDraftPr(args: OpenDraftPrArgs): Promise<string> {
     let from = await ask("rev-parse", "--verify", "--quiet", `${start}^{commit}`);
     const cutBranch = await exec("git", ["checkout", "-b", branch, start], root);
     if (!(await isOn(branch))) {
+      // Into a person's own branch, HEAD may hold commits they have not pushed, and the push would publish them.
+      if (args.base) throw failure("git", ["checkout", "-b", branch, start], root, cutBranch);
       // Never lose proven work to a checkout. Branching from HEAD keeps the
       // working tree as it is, so the accepted specs reach a PR either way.
       notes.push(
@@ -625,6 +636,7 @@ async function openParts(args: OpenDraftPrsArgs, opening?: Opening): Promise<str
         now: args.now,
         suffix: args.suffixes?.[0],
         baseSha: args.baseSha,
+        base: args.base,
         reverify: args.reverify,
         opening,
       }),
@@ -640,6 +652,7 @@ async function openParts(args: OpenDraftPrsArgs, opening?: Opening): Promise<str
     total: parts.length,
     files: parts[index] ?? [],
     siblings: urls,
+    ...(args.base ? { into: args.base.name } : {}),
   });
   for (let i = 0; i < parts.length; i += 1) {
     urls[i] = await openDraftPr({
@@ -651,6 +664,7 @@ async function openParts(args: OpenDraftPrsArgs, opening?: Opening): Promise<str
       now: args.now,
       suffix: args.suffixes?.[i],
       baseSha: args.baseSha,
+      base: args.base,
       notes: notes[i],
       reverify: args.reverify,
       opening,

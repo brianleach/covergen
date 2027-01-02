@@ -1,0 +1,68 @@
+/**
+ * Where the pull request of a `--changed-since` run goes, and when it must not
+ * be opened.
+ *
+ * Its tests were proven on a person's own branch, so they go into that branch.
+ * covergen's branch is cut from the commit they were proven on, and a push
+ * publishes every commit under it. So the remote has to hold that commit
+ * already, and the sources the tests are for have to be in it: nothing a person
+ * has not pushed is ever published, and no test lands without the code it tests.
+ */
+
+import { runCmd, type CmdExec, type PrBase } from "./pr.js";
+
+/** The branch and commit a run was proven on. No branch on a detached checkout. */
+export interface ProvenOn {
+  branch?: string;
+  baseSha?: string;
+}
+
+/** Where the checkout is now. */
+export async function provenOn(root: string, exec: CmdExec = runCmd): Promise<ProvenOn> {
+  const ask = async (...args: string[]): Promise<string> => {
+    const res = await exec("git", args, root);
+    return res.exitCode === 0 ? res.stdout.trim() : "";
+  };
+  const ref = await ask("symbolic-ref", "--quiet", "HEAD");
+  const baseSha = await ask("rev-parse", "HEAD");
+  return { ...(ref.startsWith("refs/heads/") ? { branch: ref.slice("refs/heads/".length) } : {}), ...(baseSha ? { baseSha } : {}) };
+}
+
+/** The branch the pull request goes into, or an error that says what to do first. Pushes nothing and leaves the checkout alone. */
+export async function branchBase(root: string, { branch, baseSha }: ProvenOn, exec: CmdExec = runCmd): Promise<PrBase> {
+  if (!branch || !baseSha) {
+    throw new Error("the checkout was on no branch, so there is none for the pull request to go into. Check out your branch and run the audit again.");
+  }
+  const ref = `refs/remotes/origin/${branch}`;
+  const fetched = await exec("git", ["fetch", "--quiet", "origin", `+refs/heads/${branch}:${ref}`], root);
+  if (fetched.exitCode !== 0) {
+    const why = (fetched.stderr || fetched.stdout).trim().split("\n")[0] || `exit ${fetched.exitCode}`;
+    throw new Error(`the pull request goes into ${branch}, and that branch could not be read from origin: ${why}. Push it first: git push -u origin ${branch}`);
+  }
+  if ((await exec("git", ["merge-base", "--is-ancestor", baseSha, ref], root)).exitCode !== 0) {
+    throw new Error(
+      `the pull request goes into ${branch}, and origin/${branch} does not hold ${baseSha.slice(0, 7)}, the commit the tests are proven on. Push it first: git push origin ${branch}`,
+    );
+  }
+  return { name: branch, ref };
+}
+
+/** Refuses when one of these files, relative to `cwd`, is not in that commit as it is in the checkout. */
+export async function requireCommitted(cwd: string, baseSha: string | undefined, paths: readonly string[], exec: CmdExec = runCmd): Promise<void> {
+  if (paths.length === 0) return;
+  const names = [...new Set(paths)];
+  const list = async (...args: string[]): Promise<Set<string>> => {
+    const res = await exec("git", ["--literal-pathspecs", ...args, "--", ...names], cwd);
+    if (res.exitCode !== 0) throw new Error(`git ${args[0]} failed in ${cwd}: ${(res.stderr || res.stdout).trim() || `exit ${res.exitCode}`}`);
+    return new Set(res.stdout.split("\0"));
+  };
+  const sha = baseSha ?? "HEAD";
+  const held = await list("ls-tree", "-z", "--name-only", sha);
+  const changed = await list("diff", "--name-only", "--relative", "-z", sha);
+  const loose = names.filter((p) => !held.has(p) || changed.has(p));
+  if (loose.length > 0) {
+    throw new Error(
+      `${loose.join(", ")} ${loose.length === 1 ? "is" : "are"} not in commit ${sha.slice(0, 7)} as in the checkout, so a pull request would hold tests without the code they test. Commit and push that code before running the audit with --pr.`,
+    );
+  }
+}

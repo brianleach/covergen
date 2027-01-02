@@ -11,10 +11,12 @@
 
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
+import { provenOn } from "./branch-base.js";
 import { stoppable, Stopped, watched, type AbortWatch } from "./abort.js";
 import type { Config } from "./config.js";
 import type { GapsReport, UncoveredLine } from "./gaps.js";
 import { GapsFixRefused } from "./gaps-fix.js";
+import { readJournal, sourceFileHash, specFileHash, writeJournal } from "./journal.js";
 import type { RunLimits } from "./limits.js";
 import type { Logger } from "./logger.js";
 import { RunFailed, runPipeline, specForTarget, type PipelineArgs } from "./pipeline.js";
@@ -65,7 +67,7 @@ export interface UncoveredFixSummary {
   tests: number;
   /** Set when the kept tests passed alone and failed together, so every one was taken out again. */
   reverted?: string;
-  /** The run journal. Absent when no line was listed, and nothing ran. */
+  /** The run journal. Absent when no line was listed, and nothing ran, or when it could not be written. */
   journal?: string;
 }
 
@@ -92,6 +94,29 @@ function outcomeOf(line: UncoveredLine, summary: RunSummary, reverted: boolean):
   return { line, status: "not_tried", reason: left?.reason ?? stopped };
 }
 
+/**
+ * What only this half knows, written into the pipeline's journal, so that a pull
+ * request can be built from a journal alone: what became of every line, the
+ * branch, and how many missed bugs come next. The specs are hashed over raw
+ * bytes, as the second half does, and one edited since its test was kept gets no hash.
+ */
+async function complete(repo: RepoConfig, path: string, branch: string | undefined, outcomes: UncoveredOutcome[], gapsListed: number): Promise<void> {
+  const journal = await readJournal(path);
+  const specHashes: Record<string, string | null> = {};
+  for (const { spec, specHash } of journal.accepted) {
+    const kept = specHash === (await specFileHash(repo.cwd, spec));
+    specHashes[spec] = kept ? ((await sourceFileHash(repo.cwd, spec)) ?? null) : null;
+  }
+  await writeJournal(path, {
+    ...journal,
+    ...(branch === undefined ? {} : { branch }),
+    lineOutcomes: outcomes.map(({ line, status, reason }) => ({ path: line.path, line: line.line, status, ...(reason === undefined ? {} : { reason }) })),
+    gapsListed,
+    specHashes,
+    specHashKind: "raw",
+  });
+}
+
 export async function runUncoveredFix(args: UncoveredFixArgs): Promise<UncoveredFixSummary> {
   return watched(args.abort, async (watch) => {
     const { config, repo, log, report, limits } = args;
@@ -109,7 +134,7 @@ export async function runUncoveredFix(args: UncoveredFixArgs): Promise<Uncovered
     if (dirty.length > 0) throw new GapsFixRefused(`uncommitted changes on ${dirty.join(", ")}: commit or stash them and run the audit again`);
     if (listed.length === 0) return { outcomes: [], written: [], tests: 0 };
 
-    const head = await exec("git", ["rev-parse", "HEAD"], repo.root);
+    const { branch, baseSha } = await provenOn(repo.root, exec);
     let summary: RunSummary;
     let reverted: string | undefined;
     try {
@@ -120,7 +145,7 @@ export async function runUncoveredFix(args: UncoveredFixArgs): Promise<Uncovered
         dryRun: false,
         log,
         apiKey: args.apiKey,
-        ...(head.exitCode === 0 ? { baseSha: head.stdout.trim() } : {}),
+        ...(baseSha === undefined ? {} : { baseSha }),
         limits,
         abort: watch,
         ...(args.backend ? { backend: args.backend } : {}),
@@ -140,12 +165,23 @@ export async function runUncoveredFix(args: UncoveredFixArgs): Promise<Uncovered
       reverted = err.message;
     }
     const kept = reverted === undefined ? summary.accepted : [];
+    const outcomes = listed.map((line) => outcomeOf(line, summary, reverted !== undefined));
+    let journal = summary.journal;
+    if (journal !== undefined) {
+      try {
+        await complete(repo, journal, branch, outcomes, report.gaps.length);
+      } catch (err) {
+        // The tests are in the checkout all the same. Only a pull request needs the journal.
+        log.warn({ journal, err: String(err) }, "could not write the line outcomes into the run journal, so no pull request can be opened from it");
+        journal = undefined;
+      }
+    }
     return {
-      outcomes: listed.map((line) => outcomeOf(line, summary, reverted !== undefined)),
+      outcomes,
       written: [...new Set(kept.map((c) => c.specPath))],
       tests: kept.length,
       ...(reverted === undefined ? {} : { reverted }),
-      ...(summary.journal === undefined ? {} : { journal: summary.journal }),
+      ...(journal === undefined ? {} : { journal }),
     };
   });
 }

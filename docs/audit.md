@@ -19,8 +19,8 @@ pushed, so a push that fails leaves a journal `pr --from` can finish.
 | `--report <path>` | Write the JSON report to this path. The markdown always goes to `<repo>/.covergen/audit.md`, or `gaps.md` there with `--gaps` |
 | `--deep` | Plant bugs against every case, not only the ones the static pass flagged |
 | `--gaps` | List the planted bugs on covered lines that no test in the suite catches, instead of judging cases (see below). Alone it only reports. With `--fix` it adds a test for each bug it lists, and with `--fix --pr` it opens a draft PR for those tests. Refused with `--resume` or `--deep`, and with `--pr` unless `--fix` is there too: a stopped `--gaps --fix` run is finished with `--resume <journal>` alone |
-| `--changed-since <ref>` | With `--gaps` only: look at the source lines changed since this git ref, list the ones no test runs, and plant bugs only on the ones some test runs (see below). With `--fix` it adds tests for both. Refused without `--gaps`, and with `--pr` |
-| `--pr` | The go-ahead to open a draft PR. Alone: cut the cases that catch nothing and cover nothing unique, and open a PR proposing it. With `--fix`: open the PR for the rewrites and removals the run made. With `--gaps --fix`, or with `--resume` on its journal: open the PR for the tests the run added |
+| `--changed-since <ref>` | With `--gaps` only: look at the source lines changed since this git ref, list the ones no test runs, and plant bugs only on the ones some test runs (see below). With `--fix` it adds tests for both, and with `--fix --pr` it opens one draft PR for them into the branch you are on. Refused without `--gaps` |
+| `--pr` | The go-ahead to open a draft PR. Alone: cut the cases that catch nothing and cover nothing unique, and open a PR proposing it. With `--fix`: open the PR for the rewrites and removals the run made. With `--gaps --fix`, or with `--resume` on its journal: open the PR for the tests the run added, and with `--changed-since` into your branch, which has to be pushed |
 | `--min-savings-ms <n>` | Leave a case alone unless cutting it gives back at least this many ms per run |
 | `--fix` | Rewrite the weak cases and remove the redundant ones in the checkout. Calls the generator backend. Opens no PR unless `--pr` is given too |
 | `--max-fixes <n>` | With `--fix`, rewrite at most this many cases per run (default 10), counted across a resume. With `--gaps --fix`, ask about at most this many bugs, counted the same way, and with `--changed-since` about at most this many places no test runs as well |
@@ -279,15 +279,16 @@ the last two with the reason, and then the usual line per bug.
 
 Things to know about it:
 
-- The tests are left in the checkout. It opens no pull request yet: `--pr` is
-  refused, and so is `pr --from` on a journal it wrote.
+- The tests are left in the checkout unless `--pr` is given too (see "The pull
+  request for a change" below).
 - It refuses to start when a spec either step would write has uncommitted
   changes. The changed sources themselves may be uncommitted.
 - `--max-fixes` caps the places asked about in step 1 and the bugs asked about in
   step 2, each on its own. The token and time ceilings cover both steps together.
 - Stopped in step 1, it keeps the tests added so far and never starts step 2:
-  commit them and run the same command again. Stopped in step 2, it prints the
-  `--resume` line like any `--gaps --fix` run.
+  commit them and run the same command again, or with `--pr` use the `pr --from`
+  line it prints. Stopped in step 2, it prints the `--resume` line like any
+  `--gaps --fix` run.
 - When the tests from step 1 pass alone and fail together, all of them are taken
   out again, step 2 is not started and the exit code is `1`.
 - The bugs were listed before step 1, so a line it has just brought under test was
@@ -299,7 +300,9 @@ and no model: a temporary git repo whose branch adds a function no test runs, a
 file with no spec and a limit no test pins down, beside an old hole and an old
 missed bug on main. One reply runs only the old hole and is sent back; three tests
 are kept; the audit then finds nothing left in the change, and main's own missed
-bug is still there, never asked about.
+bug is still there, never asked about. Last it opens the PR against a bare
+repository in the same temporary folder, with a stand-in for `gh`, and prints what
+it asked for. Nothing leaves that folder.
 
 The pull request. `--gaps --fix --pr` opens a draft PR for the tests the run
 added, and `covergen pr --from <journal>` opens the same one later: both build
@@ -331,6 +334,36 @@ Things to know about it:
   stopped does open one, for the tests it added. Opening a PR moves those tests
   onto its branch, so that journal cannot be resumed afterwards: list the bugs
   that are left with `--gaps --fix` again once the PR is merged.
+
+The pull request for a change. `--gaps --changed-since <ref> --fix --pr` opens one
+draft PR with the tests of both steps, and `covergen pr --from <journal>` opens the
+same one later. It goes **into the branch you are on**, not into the default branch,
+so the tests land with the change they are for: merge it, and pull. It holds one
+commit past your branch, with the specs a test was added to and nothing else. The
+title is `covergen audit: N tests added for changed lines in <repo>`, and the body
+says how many of the lines and bugs are covered now, which test is for which, how
+many lines the tests brought in, and what is still open and why.
+
+covergen publishes nothing of yours that you have not pushed, and no test without
+the code it tests. So it refuses, and pushes nothing, when:
+
+- the checkout is on no branch;
+- `origin` does not have your branch, or not the commit the tests are proven on:
+  push it first;
+- a source the tests are for is not in that commit as it is in the checkout:
+  commit and push it first. Only those sources are looked at, so a test that leans
+  on another file you have not committed still fails in the PR.
+
+With `--pr` the first two are asked before the listing and the third before the
+first model call. All of it is asked again when the PR is opened. covergen does not
+push your branch for you, and a branch that is only on a fork other than `origin`
+is not found.
+
+Step 2's journal takes over the tests and outcomes of step 1, so that one journal
+is enough: `pr --from` on the journal of step 1 names it. When step 2 never ran,
+the journal of step 1 opens what it holds, and the PR says the missed bugs were not
+asked about. `sweep.pr_max_lines` applies as above, and every part goes into your
+branch. `sweep --pr` never offers these journals: the branch is yours.
 
 Finishing a stopped run. Every decision is written to a journal as it is made,
 `<repo>/.covergen/runs/<id>.json`, with the gaps report beside it as

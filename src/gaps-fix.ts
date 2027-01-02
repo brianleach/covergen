@@ -29,6 +29,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { plant, snapshot, stoppable, stoppableGenerators, Stopped, watched, type AbortWatch } from "./abort.js";
 import { sourceLines } from "./audit.js";
+import { provenOn } from "./branch-base.js";
 import { countLines } from "./chunk.js";
 import { stateDirFor, type Config } from "./config.js";
 import { evaluateAddedCase, type GapGateResult, type GapGateStatus } from "./gap-gate.js";
@@ -36,7 +37,7 @@ import type { Gap, GapsReport } from "./gaps.js";
 import { classifyFailure, mutantCompiled, spliceBlock, tailOf } from "./gate.js";
 import { extractCode, hashCode } from "./generate.js";
 import { matchesSources } from "./git.js";
-import { driftedGapsFiles, journalId, journalPath, newJournal, readJournal, sourceFileHash, writeJournal, type AddedEntry, type JournalStatus, type RunJournal } from "./journal.js";
+import { driftedGapsFiles, driftedGapsSpecs, journalId, journalPath, newJournal, readJournal, sourceFileHash, writeJournal, type AddedEntry, type JournalStatus, type RunJournal } from "./journal.js";
 import { discardCoverageDir, readLcov } from "./lcov.js";
 import { ceilingHit, totalTokens, type LimitKind, type RunLimits } from "./limits.js";
 import { warnAlways, type Logger } from "./logger.js";
@@ -100,6 +101,11 @@ export interface GapsFixArgs {
    * committed, and one of those tests may catch a listed bug already.
    */
   earlierSpecs?: string[];
+  /**
+   * The journal of the run that added them. Its tests, outcomes and tokens are
+   * taken over, so this run's journal is enough for the whole pull request.
+   */
+  linesJournal?: string;
   apiKey?: string;
   limits: RunLimits;
   /** Bugs asked about at most, counted across a resume. */
@@ -265,6 +271,7 @@ async function fixGaps(args: GapsFixArgs, watch: AbortWatch): Promise<GapsFixSum
   let journal: RunJournal;
   let path: string;
   let report: GapsReport;
+  let first: RunJournal | undefined;
   if (args.resume) {
     path = resolve(args.resume);
     try {
@@ -287,12 +294,24 @@ async function fixGaps(args: GapsFixArgs, watch: AbortWatch): Promise<GapsFixSum
     const earlierSpecs = args.earlierSpecs ?? [];
     const dirty = await dirtySpecs(repo, specs.filter((spec) => !earlierSpecs.includes(spec)), exec);
     if (dirty.length > 0) throw new GapsFixRefused(`uncommitted changes on ${dirty.join(", ")}: commit or stash them and run the audit again`);
+    first = args.linesJournal === undefined ? undefined : await readJournal(args.linesJournal);
+    const moved = first ? await driftedGapsSpecs(repo.cwd, first) : [];
+    if (moved.length > 0) throw new GapsFixRefused(`${moved.join(", ")}, so the missed bugs were not asked about: put the files back or run the audit again`);
     journal = { ...newJournal(repo.name, journalId(args.now), args.now), kind: "gaps", added: [], gapsListed: report.gaps.length, specHashes: {}, specHashKind: "raw", sourceHashes: {}, sourceHashKind: "raw" };
-    if (report.changedSince !== undefined) journal.changedSince = report.changedSince;
+    if (report.changedSince !== undefined) {
+      journal.changedSince = report.changedSince;
+      if (report.uncovered?.length === 0) journal.lineOutcomes = [];
+    }
     if (earlierSpecs.length > 0) journal.earlierSpecs = earlierSpecs;
     path = journalPath(stateDir, journal.id);
-    const head = await exec("git", ["rev-parse", "HEAD"], repo.root);
-    if (head.exitCode === 0) journal.baseSha = head.stdout.trim();
+    const { branch, baseSha } = await provenOn(repo.root, exec);
+    if (baseSha !== undefined) journal.baseSha = baseSha;
+    if (branch !== undefined && report.changedSince !== undefined) journal.branch = branch;
+    if (first) {
+      // Where the first half's tests were proven stands for the whole run.
+      const { accepted, lineOutcomes, tokens } = first;
+      Object.assign(journal, { accepted, lineOutcomes, tokens, baseSha: first.baseSha, branch: first.branch });
+    }
     // Every file the run reads to decide a gap, hashed before it reads one. The
     // earlier specs are among them: a resume that finds one gone or edited would
     // read its failing run as a bug caught.
@@ -519,6 +538,8 @@ async function fixGaps(args: GapsFixArgs, watch: AbortWatch): Promise<GapsFixSum
 
   try {
     await note();
+    // Said only once there is a journal that took it over.
+    if (first && args.linesJournal !== undefined) await writeJournal(args.linesJournal, { ...first, continuedBy: path });
     try {
       // What the suite covers before anything is added, which every accepted case has to keep.
       let suiteBefore: { lines: Set<string> } | undefined;

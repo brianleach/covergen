@@ -21,6 +21,7 @@ describe("the changed lines demo", () => {
       status: "",
       after: run.report,
       whole: run.after,
+      pr: { refused: "", remoteThen: "", base: "main", title: "", body: "", files: [], commits: 2, on: "main", status: " M a" },
     };
     expect(missingOutcomes(broken)).toEqual([
       "lines no test runs listed in both changed files",
@@ -36,6 +37,14 @@ describe("the changed lines demo", () => {
       "exit code 0",
       "both lists empty when the audit runs again",
       `main's own missed bug still there and never asked about: ${OLD_MISSED}`,
+      "the PR refused, and nothing pushed, while the branch is not on the remote",
+      "the PR opened into weekend-fee",
+      "one commit past the branch, holding the two specs and no other file",
+      "the title counting the tests of both halves",
+      "the body counting every line, in both changed files",
+      "the body naming the bug",
+      "main's own hole and bug left out of the body",
+      "the checkout back on the branch and clean",
     ]);
   }, 1_800_000);
 });

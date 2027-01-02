@@ -110,7 +110,7 @@ step, working from a checkout, and trying covergen on its own source.
 | `covergen sweep` | Picks the most valuable files in a repo, or in every repo with `--all`. `--pr` opens draft PRs |
 | `covergen preflight` | Checks that a repo's test runner and coverage work |
 | `covergen baseline` | Prints coverage and the highest-value targets |
-| `covergen audit` | Judges the tests a repo already has. `--fix` rewrites the weak ones, `--gaps` lists bugs the whole suite misses (with `--changed-since <ref>`, only in what a branch changed), `--gaps --fix` adds a test for each (with `--changed-since <ref>`, for the changed lines no test runs too), and `--gaps --fix --pr` opens a draft PR for them |
+| `covergen audit` | Judges the tests a repo already has. `--fix` rewrites the weak ones, `--gaps` lists bugs the whole suite misses (with `--changed-since <ref>`, only in what a branch changed), `--gaps --fix` adds a test for each (with `--changed-since <ref>`, for the changed lines no test runs too), and `--gaps --fix --pr` opens a draft PR for them (with `--changed-since <ref>`, into your branch) |
 | `covergen explore` | Crawls a live web app and writes Playwright specs for flows no spec covers |
 | `covergen compare` | Runs the same files through two or more generators and compares the results |
 | `covergen pr` | Opens the draft PR for a run that ended without one |

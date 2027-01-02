@@ -1017,6 +1017,8 @@ async function runTargets(args: PipelineArgs, watch: AbortWatch): Promise<RunSum
             source: target,
             symbol: finalCandidate.segment.symbol,
             newlyCovered: result.delta?.newlyCovered.length ?? 0,
+            lines: countLines(finalCandidate.code),
+            ...(wanted ? { changedLines: wanted.filter((line) => result.delta?.newlyCovered.includes(line)) } : {}),
           });
         }
 

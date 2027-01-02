@@ -15,13 +15,18 @@
  * Then the command itself runs with the real vitest. The first reply for the
  * new function runs only main's old hole, so it goes back with the reason and
  * the second reply is kept. At the end the same listing is run again, and both
- * of its lists are empty. Nothing is committed and no pull request is opened.
+ * of its lists are empty.
+ *
+ * Last, `pr --from` on the run's journal. The remote is a bare repository beside
+ * the copy, and a stand-in takes the place of gh, so git is real and nothing
+ * leaves the temp directory. It refuses while the branch is not on the remote,
+ * and then opens into that branch with the two specs as its one commit.
  * Exits 1 when any expected outcome is missing.
  */
 
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { cp, mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -31,8 +36,11 @@ import { findRepo, loadConfig } from "../src/config.js";
 import { runGaps, type GapsReport } from "../src/gaps.js";
 import { runGapsFix, type GapsFixArgs } from "../src/gaps-fix.js";
 import { extractCode, hashCode, type Generator } from "../src/generate.js";
+import { readJournal } from "../src/journal.js";
 import { createLimits } from "../src/limits.js";
 import { createLogger } from "../src/logger.js";
+import { runCmd, type CmdExec } from "../src/pr.js";
+import { openPrFromJournal } from "../src/sweep.js";
 import type { RepoConfig } from "../src/types.js";
 import { runUncoveredFix, type UncoveredFixSummary } from "../src/uncovered-fix.js";
 
@@ -45,6 +53,8 @@ export const NEW_SPEC = "src/voucher.test.ts";
 export const MISSED = "src/rental.ts:4 numeric: 20 to 21";
 /** Main's own missed bug, in a file the branch never touches. */
 export const OLD_MISSED = "src/deposit.ts:3 numeric: 30 to 31";
+
+const BRANCH = "weekend-fee";
 
 const silent = createLogger({ level: "silent" });
 const loaded = loadConfig(join(CHECKOUT, "fixtures", "covergen.fixtures.yaml"));
@@ -79,7 +89,7 @@ async function prepareBranch(dir: string): Promise<RepoConfig> {
   };
   git(dir, "init", "--quiet", "--initial-branch=main");
   commit("main");
-  git(dir, "checkout", "--quiet", "-b", "weekend-fee");
+  git(dir, "checkout", "--quiet", "-b", BRANCH);
   await cp(join(FIXTURE, "branch", "src"), join(dir, "src"), { recursive: true });
   commit("branch");
   return { ...findRepo(config, "changed-lines"), root: dir, cwd: dir };
@@ -113,6 +123,50 @@ function replayPlaces(calls: string[]): Generator {
   };
 }
 
+/** What the last step asked of the remote, and what it left behind. */
+interface PullRequest {
+  /** Why it was refused while the branch was not on the remote, and the branches there then. */
+  refused: string;
+  remoteThen: string;
+  base: string;
+  title: string;
+  body: string;
+  /** The files that differ between the person's branch and the pushed one, and the commits between them. */
+  files: string[];
+  commits: number;
+  /** The branch the checkout is on afterwards, and its `git status --porcelain`. */
+  on: string;
+  status: string;
+}
+
+/** `covergen pr --from <journal>` before and after the branch is pushed, with a bare repository as the remote and a stand-in for gh. */
+async function openPullRequest(repo: RepoConfig, path: string, origin: string): Promise<PullRequest> {
+  const dir = repo.root;
+  git(dir, "init", "--quiet", "--bare", "--initial-branch=main", origin);
+  git(dir, "remote", "add", "origin", origin);
+  for (const [key, value] of [["user.name", GIT_ENV.GIT_AUTHOR_NAME], ["user.email", GIT_ENV.GIT_AUTHOR_EMAIL], ["commit.gpgsign", "false"]] as const) git(dir, "config", key, value);
+  git(dir, "push", "--quiet", "origin", "main");
+  const pr: PullRequest = { refused: "", remoteThen: "", base: "", title: "", body: "", files: [], commits: 0, on: "", status: "" };
+  const exec: CmdExec = async (command, args, cwd, cut) => {
+    if (command !== "gh") return runCmd(command, args, cwd, cut);
+    const of = (flag: string): string => args[args.indexOf(flag) + 1] ?? "";
+    Object.assign(pr, { base: of("--base"), title: of("--title"), body: await readFile(of("--body-file"), "utf8") });
+    return { stdout: "https://example.invalid/not-opened\n", stderr: "", exitCode: 0 };
+  };
+  const open = async (): Promise<unknown> => openPrFromJournal({ config, repo, journal: await readJournal(path), path, log: silent, exec });
+  const branches = (): string[] => git(origin, "for-each-ref", "--format=%(refname:short)").trim().split("\n");
+  pr.refused = await open().then(() => "", (e: unknown) => (e instanceof Error ? e.message : String(e)));
+  pr.remoteThen = branches().join();
+  git(dir, "push", "--quiet", "origin", BRANCH);
+  await open();
+  const pushed = branches().find((name) => name.startsWith("covergen/")) ?? BRANCH;
+  pr.files = git(origin, "diff", "--name-only", BRANCH, pushed).trim().split("\n");
+  pr.commits = Number(git(origin, "rev-list", "--count", `${BRANCH}..${pushed}`).trim());
+  pr.on = git(dir, "rev-parse", "--abbrev-ref", "HEAD").trim();
+  pr.status = git(dir, "status", "--porcelain", "--", "src");
+  return pr;
+}
+
 export interface DemoRun {
   /** What the command printed, with the temp directory taken out. */
   out: string;
@@ -131,6 +185,7 @@ export interface DemoRun {
   /** The same listing again, and the whole repo's, with the added tests in place. */
   after: GapsReport;
   whole: GapsReport;
+  pr: PullRequest;
 }
 
 export async function runDemo(): Promise<DemoRun> {
@@ -144,6 +199,7 @@ export async function runDemo(): Promise<DemoRun> {
     const bugs = replayGenerator(REPLIES);
     let report: GapsReport | undefined;
     let lines: UncoveredFixSummary | undefined;
+    let journal: string | undefined;
     let out = "";
     const opts: AuditOpts = { repo: repo.name, limit: "0", deep: false, pr: false, minSavingsMs: "0", gaps: true, changedSince: "main", fix: true };
     const code = await auditCommand({
@@ -153,15 +209,22 @@ export async function runDemo(): Promise<DemoRun> {
       opts,
       gaps: async (args) => (report = await runGaps(args)),
       linesFix: async (args) => (lines = await runUncoveredFix({ ...args, backend: "api", apiKey: "not-a-key", wrapGenerator: () => replayPlaces(calls) })),
-      gapsFix: (args) => runGapsFix({ ...args, generators: { generator: bugs, repairer: bugs } as unknown as GapsFixArgs["generators"] }),
+      gapsFix: async (args) => {
+        const fixed = await runGapsFix({ ...args, generators: { generator: bugs, repairer: bugs } as unknown as GapsFixArgs["generators"] });
+        journal = fixed.journal;
+        return fixed;
+      },
       out: (text) => (out += text),
       err: (text) => (out += text),
     });
-    if (!report || !lines) throw new Error(`the command stopped before its fix half:\n${out}`);
+    if (!report || !lines || !journal) throw new Error(`the command stopped before its fix half:\n${out}`);
     const specs = Object.fromEntries([SPEC, NEW_SPEC].map((path) => [path, existsSync(join(dir, path)) ? readFileSync(join(dir, path), "utf8") : ""]));
     const status = git(dir, "status", "--porcelain", "--", "src");
     const commits = git(dir, "rev-list", "HEAD").trim().split("\n").length;
-    return { out: out.replaceAll(`${dir}/`, ""), code, report, lines, calls: [...calls, ...bugs.calls], specs, status, commits, after: await list("main"), whole: await list() };
+    const after = await list("main");
+    const whole = await list();
+    const pr = await openPullRequest(repo, journal, join(root, "origin.git"));
+    return { out: out.replaceAll(`${dir}/`, ""), code, report, lines, calls: [...calls, ...bugs.calls], specs, status, commits, after, whole, pr };
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -189,6 +252,16 @@ export function missingOutcomes(run: DemoRun): string[] {
   want(run.code === 0, "exit code 0");
   want(run.after.uncovered?.length === 0 && run.after.gaps.length === 0 && run.after.planted > run.report.planted, "both lists empty when the audit runs again");
   want(at(run.whole).split(",").includes(OLD_MISSED), `main's own missed bug still there and never asked about: ${OLD_MISSED}`);
+  const { pr } = run;
+  want(pr.refused.includes(`git push -u origin ${BRANCH}`) && pr.remoteThen === "main", "the PR refused, and nothing pushed, while the branch is not on the remote");
+  want(pr.base === BRANCH, `the PR opened into ${BRANCH}`);
+  want(pr.commits === 1 && pr.files.join() === `${SPEC},${NEW_SPEC}`, "one commit past the branch, holding the two specs and no other file");
+  want(pr.title === "covergen audit: 3 tests added for changed lines in changed-lines", "the title counting the tests of both halves");
+  const lines = run.report.uncovered?.length ?? 0;
+  want(pr.body.includes(`No test ran ${lines} changed lines. With the tests here, ${lines} of them now run.`) && [...files].every((path) => pr.body.includes(`\`${path}\``)), "the body counting every line, in both changed files");
+  want(pr.body.includes("| `src/rental.ts:4` | `numeric: 20 to 21` |"), "the body naming the bug");
+  want(pr.body !== "" && !pr.body.includes("deposit") && !pr.body.includes("1 hour"), "main's own hole and bug left out of the body");
+  want(pr.on === BRANCH && pr.status === "", "the checkout back on the branch and clean");
   return missing;
 }
 
@@ -200,6 +273,9 @@ async function main(): Promise<void> {
   console.log(`git status afterwards:\n${run.status}`);
   const { uncovered = [], gaps, planted } = run.after;
   console.log(`The same listing again: ${uncovered.length} changed lines no test runs, ${gaps.length} of ${planted} planted bugs missed.`);
+  const { pr } = run;
+  console.log(`\ncovergen pr --from the journal, before the branch is pushed:\n  ${pr.refused}`);
+  console.log(`\nAnd after it, with a local bare repository as the remote and a stand-in for gh:\n  into: ${pr.base}\n  commits past it: ${pr.commits}\n  files: ${pr.files.join(", ")}\n  title: ${pr.title}\n\n${pr.body}\n`);
   const missing = missingOutcomes(run);
   if (missing.length > 0) {
     console.error(`changes demo: missing expected outcomes: ${missing.join("; ")}`);

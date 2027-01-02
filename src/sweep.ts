@@ -13,6 +13,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { Stopped, watched, type AbortWatch } from "./abort.js";
 import { coveredTargets, openPrCover, type OpenPrCover } from "./backlog.js";
 import { refreshBase } from "./base.js";
+import { branchBase, requireCommitted } from "./branch-base.js";
 import { stateDirFor, type Config } from "./config.js";
 import { mutationScore, prBody, prTitle, specQuality, type MutationScore, type SpecQuality } from "./emit.js";
 import { changedFiles, listSources, matchesSources, toCwdRelative } from "./git.js";
@@ -20,6 +21,7 @@ import {
   acceptedRewrites,
   addedTests,
   auditFixBody,
+  changedFixBody,
   driftedAuditSpecs,
   driftedGapsSpecs,
   driftedSpecs,
@@ -38,7 +40,7 @@ import {
 import { ceilingHit, limitNote, totalTokens, type RunLimits } from "./limits.js";
 import type { Logger } from "./logger.js";
 import { orderTargetsByGap, orderTargetsByValue, RunFailed, runPipeline } from "./pipeline.js";
-import { dirtyPaths, openDraftPrs, PrNotOpened, specSizes, uncommittedOf } from "./pr.js";
+import { dirtyPaths, openDraftPrs, PrNotOpened, specSizes, uncommittedOf, type CmdExec, type PrBase } from "./pr.js";
 import type { Outcome, Reverify } from "./reverify.js";
 import { getRunner } from "./runners/index.js";
 import { movementLine } from "./scope.js";
@@ -223,7 +225,8 @@ export async function sweepAll(args: SweepAllArgs): Promise<SweepReport> {
 
 /**
  * The newest run whose files are what makes the checkout dirty, still as the run
- * left them, so `pr --from` its journal is what cleans it.
+ * left them, so `pr --from` its journal is what cleans it. Not a --changed-since
+ * run: that one is a person's work on their own branch, not an unattended run's.
  */
 async function waitingJournal(config: Config, repo: RepoConfig, dirty: string[]): Promise<string | undefined> {
   const dir = dirname(journalPath(stateDirFor(config, repo), ""));
@@ -512,6 +515,8 @@ export interface PrFromJournalArgs {
   prMaxLines?: number;
   /** Injected in tests so the path runs against a fixture checkout. */
   openPr?: typeof openDraftPrs;
+  /** Runs git and gh. Injected in tests and by the demo. */
+  exec?: CmdExec;
   now?: Date;
   /** The command's signal watch. A person who stopped the command gets no PR. */
   abort?: AbortWatch;
@@ -619,6 +624,63 @@ async function openGapsPrFromJournal(args: PrFromJournalArgs, whole: RunJournal,
 }
 
 /**
+ * The PR of an `audit --gaps --changed-since --fix` run, from the last journal it
+ * wrote: every spec either half added a test to, into the branch the run was on.
+ * Everything that can refuse it is asked again here, since a journal can wait.
+ */
+async function openChangedPrFromJournal(args: PrFromJournalArgs, whole: RunJournal, openPr: typeof openDraftPrs): Promise<string[]> {
+  const { config, repo, journal, log, exec } = args;
+  if (journal.continuedBy !== undefined) {
+    throw new Error(`journal ${journal.id} is only the first half of its run. The journal that holds all of it is ${journal.continuedBy}: covergen pr --from ${journal.continuedBy}`);
+  }
+  if (journal.lineOutcomes === undefined) {
+    throw new Error(`journal ${journal.id} does not say what became of the changed lines no test ran, so a pull request from it would describe half of the run. Its tests are in the checkout: read them and commit them yourself.`);
+  }
+  const added = addedTests(journal);
+  const entries = [...journal.accepted, ...added];
+  if (entries.length === 0 || journal.status === "reverted") {
+    throw new Error(`journal ${journal.id} added no test, so there is nothing to open a PR with.`);
+  }
+  if (journal.status === "running") {
+    log.warn({ journal: journal.id }, "this journal was never closed, so check that no covergen run is still using this checkout");
+  }
+  const drift = await driftedGapsSpecs(repo.cwd, journal);
+  if (drift.length > 0) {
+    throw new Error(
+      `refusing to open a PR from journal ${journal.id}: ${drift.join(", ")}. ` +
+        "These tests were proven as the run left them, so put the files back or run the audit again.",
+    );
+  }
+  const base = await requireOpenable(repo, whole, exec);
+  const files = [...new Set(entries.map((e) => e.spec))];
+  const sizes = files.map((path) => ({ path, lines: entries.filter((e) => e.spec === path).reduce((sum, e) => sum + (e.lines ?? 0), 0) }));
+  const urls = await openPr({
+    repo,
+    files,
+    title: journalTitle(journal),
+    body: changedFixBody(whole),
+    maxLines: args.prMaxLines ?? config.sweep.pr_max_lines,
+    sizes,
+    baseSha: journal.baseSha,
+    base,
+    now: args.now,
+    abort: args.abort,
+    ...(exec ? { exec } : {}),
+    // Random, since a branch of this journal may be on the remote already without a PR.
+    suffixes: files.map((_, i) => `${Math.random().toString(36).slice(2, 8)}-changed${i === 0 ? "" : `-${i + 1}`}`),
+  });
+  log.info({ repo: repo.name, journal: journal.id, urls, files: files.length, base: base.name }, "draft PR opened from a --changed-since journal");
+  return urls;
+}
+
+/** The branch a --changed-since journal's PR goes into, or an error that says what has to be committed or pushed first. */
+export async function requireOpenable(repo: RepoConfig, journal: RunJournal, exec?: CmdExec): Promise<PrBase> {
+  const sources = [...journal.accepted.map((e) => e.source), ...addedTests(journal).flatMap((e) => e.source ?? [])];
+  await requireCommitted(repo.cwd, journal.baseSha, sources, exec);
+  return branchBase(repo.root, journal, exec);
+}
+
+/**
  * Open the draft PR a run never got to, from the journal it left behind.
  *
  * Nothing is regenerated and no gate is re-run: the accepted specs are already
@@ -645,11 +707,7 @@ async function openRest(args: PrFromJournalArgs, whole: RunJournal, openPr: type
   if (journal.repo !== repo.name) {
     throw new Error(`journal ${journal.id} belongs to repo "${journal.repo}", not "${repo.name}".`);
   }
-  if (journal.changedSince !== undefined) {
-    throw new Error(
-      `journal ${journal.id} is from an audit --gaps --changed-since --fix run, which opens no pull request yet. Its tests are in the checkout: read them and commit them yourself.`,
-    );
-  }
+  if (journal.changedSince !== undefined) return openChangedPrFromJournal(args, whole, openPr);
   if (journal.kind === "gaps") return openGapsPrFromJournal(args, whole, openPr);
   if (journal.kind === "audit") return openAuditPrFromJournal(args, openPr);
   if (journal.accepted.length === 0) {

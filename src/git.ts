@@ -69,9 +69,12 @@ export function runOwnGroup(command: string, args: string[], cwd: string, cut?: 
   });
 }
 
+/** An argument as a person can paste it into a shell. */
+export const shellWord = (arg: string): string => (/^[\w@%+=:,./~^-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", "'\\''")}'`);
+
 /** A git command as a person can paste it in any folder. */
 export function gitLine(cwd: string, ...args: string[]): string {
-  return ["git", "-C", cwd, ...args].map((arg) => (/^[\w@%+=:,./~^-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", "'\\''")}'`)).join(" ");
+  return ["git", "-C", cwd, ...args].map(shellWord).join(" ");
 }
 
 /** Default exec: `git <args>`. */

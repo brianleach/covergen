@@ -43,6 +43,10 @@ export interface JournalEntry {
   symbol?: string;
   /** How many previously uncovered lines this test brought in. Always 0 for an end to end spec. */
   newlyCovered: number;
+  /** Lines of the test itself, which is what a reviewer reads of a spec that was there before. Absent on an older journal. */
+  lines?: number;
+  /** Only on a run about a change: the changed lines nothing ran before this test. */
+  changedLines?: number[];
   /** Set on an explore run's spec: the flow it was written for and what the gate proved. */
   flow?: FlowEntry;
 }
@@ -189,6 +193,15 @@ export interface AddedEntry {
   lines?: number;
 }
 
+/** What became of one changed line no test ran. */
+export interface LineOutcome {
+  /** Source path relative to repo.cwd. */
+  path: string;
+  line: number;
+  status: "covered" | "refused" | "not_tried";
+  reason?: string;
+}
+
 export interface RunJournal {
   version: number;
   id: string;
@@ -213,10 +226,16 @@ export interface RunJournal {
   opened?: string[];
   /**
    * The ref of an `audit --gaps --changed-since --fix` run, on the journals of
-   * both its halves. Neither half alone describes what the run changed, so no PR
-   * is opened from one.
+   * both its halves. The second half's journal takes over the first's accepted
+   * tests, line outcomes and tokens, so the last journal describes the whole run.
    */
   changedSince?: string;
+  /** Changed-since only: the branch the checkout was on, which the PR goes into. Absent on a detached checkout. */
+  branch?: string;
+  /** Changed-since only: what became of every changed line no test ran. Absent on a journal written before it was recorded. */
+  lineOutcomes?: LineOutcome[];
+  /** Changed-since only, on the first half's journal: the second half's, which took it over. */
+  continuedBy?: string;
   /** Absent means unit, which is every journal written before explore had one. */
   kind?: "unit" | "explore" | "audit" | "gaps";
   /** Gaps only: the JSON gaps report the run decides from, beside the journal. */
@@ -225,7 +244,7 @@ export interface RunJournal {
   earlierSpecs?: string[];
   /** Gaps only: every planted bug the run decided, in the order it decided them. */
   added?: AddedEntry[];
-  /** Gaps only: how many bugs the gaps report listed, decided or not. */
+  /** Gaps, and the first half of a changed-since run: how many bugs the gaps report listed, decided or not. */
   gapsListed?: number;
   /**
    * Gaps only: source lines the whole suite covered before the run added
@@ -421,7 +440,7 @@ export async function driftedGapsFiles(cwd: string, journal: RunJournal): Promis
   for (const [spec, hash] of Object.entries(journal.specHashes ?? {})) {
     const now = await sourceFileHash(cwd, spec);
     if (now === undefined) out.push(`${spec} is gone from the checkout`);
-    else if (now !== hash) out.push(`${spec} has changed since the run ${(journal.added ?? []).some((e) => e.status === "added" && e.spec === spec) ? "wrote" : "read"} it`);
+    else if (now !== hash) out.push(`${spec} has changed since the run ${(journal.added ?? []).some((e) => e.status === "added" && e.spec === spec) || journal.accepted.some((e) => e.spec === spec) ? "wrote" : "read"} it`);
   }
   for (const [source, hash] of Object.entries(journal.sourceHashes ?? {})) {
     const now = await sourceFileHash(cwd, source);
@@ -435,13 +454,13 @@ export async function driftedGapsFiles(cwd: string, journal: RunJournal): Promis
 export const addedTests = (journal: RunJournal): AddedEntry[] => (journal.added ?? []).filter((e) => e.status === "added");
 
 /**
- * Why each spec a gaps journal added a case to can no longer be trusted, empty
- * when they all can. Only these go into a PR, so a spec the run read and left
+ * Why each spec a gaps or changed-since journal added a test to can no longer be
+ * trusted, empty when they all can. Only these go into a PR, so a spec the run read and left
  * alone is not checked here.
  */
 export async function driftedGapsSpecs(cwd: string, journal: RunJournal): Promise<string[]> {
   const out: string[] = [];
-  for (const spec of new Set(addedTests(journal).map((e) => e.spec))) {
+  for (const spec of new Set([...journal.accepted, ...addedTests(journal)].map((e) => e.spec))) {
     const now = await sourceFileHash(cwd, spec);
     if (now === undefined) out.push(`${spec} is gone from the checkout`);
     else if (now !== journal.specHashes?.[spec]) out.push(`${spec} has changed since the run wrote it`);
@@ -488,6 +507,7 @@ const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? "" 
 
 export function journalTitle(journal: RunJournal): string {
   const n = journal.accepted.length;
+  if (journal.changedSince !== undefined) return `covergen audit: ${plural(n + addedTests(journal).length, "test")} added for changed lines in ${journal.repo}`;
   if (journal.kind === "audit") {
     const rewrites = acceptedRewrites(journal).length;
     const removals = provenRemovals(journal).length;
@@ -807,6 +827,122 @@ export function gapsFixBody(journal: RunJournal): string {
     "Some planted bugs change nothing a test could see, so a bug still listed above is a place to look, not a failure.",
     "",
     "The tests were written by a model and kept only by that gate. A human reviews them like any code.",
+    "",
+    "Nothing was regenerated for this PR; the files are the ones the run left, checked against the hashes it recorded.",
+  );
+  return out.join("\n");
+}
+
+/** Recorded text as a code span, so nothing in it can mention, link or close the span. */
+const literal = (text: string): string => `\`${firstLine(text).replaceAll("`", "'")}\``;
+
+/** "line 3", "lines 3-5, 9". */
+function lineRanges(lines: readonly number[]): string {
+  const ranges: [number, number][] = [];
+  for (const line of [...new Set(lines)].sort((a, b) => a - b)) {
+    const last = ranges.at(-1);
+    if (last && line === last[1] + 1) last[1] = line;
+    else ranges.push([line, line]);
+  }
+  return ranges.map(([from, to]) => (from === to ? `${from}` : `${from}-${to}`)).join(", ");
+}
+
+/**
+ * The PR body for an `audit --gaps --changed-since --fix` run, from the last
+ * journal it wrote: the tests for the changed lines nothing ran, then the ones
+ * for the missed bugs. Like gapsFixBody it takes the whole journal, so a part
+ * opened earlier stays in the counts and leaves the lists of tests.
+ */
+export function changedFixBody(journal: RunJournal): string {
+  const rest = unopened(journal);
+  const lines = journal.lineOutcomes ?? [];
+  const entries = journal.added ?? [];
+  const added = addedTests(journal);
+  const caught = entries.filter((e) => e.status === "caught").length;
+  const listed = journal.gapsListed ?? entries.length;
+  const tests = journal.accepted.length + added.length;
+  const nowRun = lines.filter((l) => l.status === "covered").length;
+  const earlier = [...new Set([...journal.accepted, ...added].map((e) => e.spec))].filter((spec) => journal.opened?.includes(spec));
+  const withTests = earlier.length > 0 ? "With every test the run added" : tests === 1 ? "With the test here" : "With the tests here";
+  const out = [
+    `# ${journalTitle(rest)}`,
+    "",
+    `This is about the lines changed since ${literal(journal.changedSince ?? "")}. ${plural(tests, "test")} added, for ${journal.tokens.toLocaleString("en-US")} tokens.`,
+    "",
+    lines.length === 0
+      ? "- Some test already ran every changed line."
+      : `- No test ran ${plural(lines.length, "changed line")}. ${withTests}, ${nowRun} of them now ${nowRun === 1 ? "runs" : "run"}.`,
+    listed === 0
+      ? "- No planted bug on the changed lines the tests already ran was missed."
+      : `- The whole suite passed with ${plural(listed, "planted bug")} on changed lines its tests already ran. ${withTests}, it fails on ${added.length + caught} of them.`,
+    "",
+    ...(earlier.length > 0 ? [`Already opened in an earlier part of this run, so not listed here: ${earlier.map(literal).join(", ")}.`, ""] : []),
+    `From the run journal \`${journal.id}\`, a run that ended ${ending(journal)}`,
+  ];
+
+  if (rest.accepted.length > 0) {
+    out.push("", "## Tests for changed lines no test ran", "", "| spec | source | symbol | changed lines it runs | lines nothing ran before |", "| --- | --- | --- | --- | --- |");
+    for (const e of rest.accepted) {
+      out.push(`| ${pageText(e.spec)} | ${pageText(e.source)} | ${e.symbol ? pageText(e.symbol) : ""} | ${lineRanges(e.changedLines ?? [])} | ${e.newlyCovered} |`);
+    }
+  }
+  const addedHere = addedTests(rest);
+  if (addedHere.length > 0) {
+    out.push("", "## Tests for bugs the suite missed", "", "| spec | test | source line | the edit it catches | passes |", "| --- | --- | --- | --- | --- |");
+    for (const e of addedHere) {
+      const bug = bugOf(e);
+      out.push(`| ${pageText(e.spec)} | ${pageText(e.case ?? "")} | ${pageText(bug.at)} | ${pageText(bug.edit)} | ${e.passes ?? 0} of ${e.passes ?? 0} |`);
+    }
+  }
+  const named = (e: AddedEntry): string => literal([bugOf(e).at, bugOf(e).edit].filter(Boolean).join(" "));
+  const caughtHere = (rest.added ?? []).filter((e) => e.status === "caught");
+  if (caughtHere.length > 0) {
+    out.push("", "Bugs one of the new tests already fails on, so nothing was written for them:", "");
+    for (const e of caughtHere) out.push(`- ${named(e)}: caught by ${e.case === undefined ? "a new test" : literal(e.case)} in ${literal(e.spec)}`);
+  }
+
+  const gained = journal.accepted.reduce((sum, e) => sum + e.newlyCovered, 0);
+  const further = Math.max(0, (journal.suiteLines?.after ?? 0) - (journal.suiteLines?.before ?? 0));
+  out.push("", "## Line coverage", "");
+  if (journal.accepted.length > 0) out.push(`The tests for changed lines run ${plural(gained, "source line")} nothing ran before, ${nowRun} of them changed.`);
+  if (added.length > 0) out.push(`The tests for bugs run ${further === 0 ? "no further line" : plural(further, "further line")}: each bug sits on a line some test already ran.`);
+
+  const open: string[] = [];
+  const list = (head: string, items: string[]): void => {
+    if (items.length > 0) open.push(...(open.length > 0 ? [""] : []), head, "", ...items);
+  };
+  const reasonOf = (reason: string | undefined): string => (reason ? literal(reason) : "no reason recorded");
+  const linesLeft = (status: LineOutcome["status"]): string[] =>
+    lines.filter((l) => l.status === status).map((l) => `- ${literal(`${l.path}:${l.line}`)}: ${reasonOf(l.reason)}`);
+  const bugsLeft = (status: AddedEntry["status"]): string[] =>
+    entries.filter((e) => e.status === status).map((e) => `- ${named(e)}: ${reasonOf([e.verdict ?? "", e.reason ?? ""].filter(Boolean).join(": "))}`);
+  list("Changed lines still not run, where no reply was kept:", linesLeft("refused"));
+  list("Changed lines not asked about:", linesLeft("not_tried"));
+  list("Bugs still missed, where no reply was kept:", bugsLeft("refused"));
+  list("Bugs not asked about:", bugsLeft("not_tried"));
+  const undecided = Math.max(0, listed - entries.length);
+  if (undecided > 0) {
+    open.push(...(open.length > 0 ? [""] : []), journal.kind === "gaps" ? `${plural(undecided, "bug")} had no decision when the run ended.` : `The run ended before the ${plural(undecided, "missed bug")} could be asked about.`);
+  }
+  out.push("", "## Still open", "", ...(open.length > 0 ? open : ["Nothing. Every changed line the run was about is run, and every bug it was about is caught."]));
+
+  out.push("", "## How it was checked", "");
+  if (journal.accepted.length > 0) {
+    out.push(
+      "A test for changed lines was kept only when it built, passed k times in a row, ran at least one changed line nothing ran before, lost no covered line and, unless the repo's config turns planted bugs off or none could be planted, failed with a bug planted on the lines it brought in.",
+      "",
+    );
+  }
+  if (added.length > 0) {
+    out.push(
+      "A test for a bug was kept only when it added exactly one case and nothing outside it, passed k times in a row alone on the code as it is, failed with its bug planted, left every case the file already had running as before, and left the whole suite green and covering every line it covered.",
+      "",
+    );
+  }
+  out.push(
+    "A bug is one small edit to one line, planted and then put back. Some planted bugs change nothing a test could see, so a bug still listed above is a place to look, not a failure. The bugs were listed before any test was added, so the lines just brought under test were not on that list.",
+    "",
+    "The tests were written by a model and kept only by those gates. A human reviews them like any code.",
     "",
     "Nothing was regenerated for this PR; the files are the ones the run left, checked against the hashes it recorded.",
   );

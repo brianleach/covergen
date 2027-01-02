@@ -4,10 +4,15 @@ What changed for someone using covergen, newest release first.
 
 ## Unreleased
 
+- `audit --gaps --changed-since <ref> --fix --pr` opens a draft PR into your
+  branch with the tests it added for what the branch changed, and
+  `covergen pr --from <journal>` opens the same one later. The PR says which
+  changed lines and bugs each test is for and what is still open. Your branch has
+  to be pushed first: covergen never publishes a commit you have not.
 - `audit --gaps --changed-since <ref> --fix` adds tests for what a
   branch changed: the changed lines no test runs, then the planted bugs on
-  changed lines the suite misses. It says what became of each, and leaves the
-  tests in the checkout for you to read and commit.
+  changed lines the suite misses. It says what became of each, and without
+  `--pr` leaves the tests in the checkout for you to read and commit.
 - `sweep --changed-since <ref>` now finds the changed files of a repo that is a
   subfolder of a larger checkout, and an empty ref is refused instead of sweeping
   the whole repo.

@@ -374,7 +374,7 @@ test("audit takes --changed-since, and refuses it without --gaps before anything
   const audit = (...flags: string[]): Promise<unknown> =>
     buildProgram().parseAsync(["node", "covergen", "--config", configPath, "--log-level", "silent", "audit", "--repo", "demo", ...flags]);
   await expect(audit("--changed-since", "main")).rejects.toThrow("--changed-since needs --gaps");
-  await expect(audit("--gaps", "--changed-since", "main", "--fix", "--pr")).rejects.toThrow("--gaps --changed-since --fix opens no pull request yet");
+  await expect(audit("--gaps", "--changed-since", "main", "--pr")).rejects.toThrow("--gaps --pr needs --fix");
 });
 
   test("runs main when the module is executed as the entry point", async () => {

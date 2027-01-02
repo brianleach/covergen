@@ -239,6 +239,45 @@ describe("runGapsFix", () => {
     expect(await readJournal(summary.journal)).toMatchObject({ changedSince: "main", earlierSpecs: [SPEC] });
   });
 
+  it("takes over the journal of the run that wrote them, and names itself there", async () => {
+    const repo = await checkout();
+    const { runner } = suite(repo);
+    const EARLIER = "src/extra.test.ts";
+    await writeFile(join(repo.cwd, EARLIER), "// a test for a changed line\n");
+    const linesJournal = join(repo.cwd, "lines.json");
+    const first: RunJournal = {
+      ...newJournal("audit-gaps", "first"),
+      changedSince: "main",
+      branch: "feature",
+      baseSha: "proven",
+      tokens: 700,
+      accepted: [{ spec: EARLIER, hash: "h", source: SOURCE, newlyCovered: 1, lines: 1, changedLines: [2] }],
+      lineOutcomes: [{ path: SOURCE, line: 2, status: "covered" }],
+      specHashes: { [EARLIER]: (await sourceFileHash(repo.cwd, EARLIER)) ?? null },
+    };
+    await writeJournal(linesJournal, first);
+    const report = { ...reportOf([await gapOf(repo, NUMERIC)]), changedSince: "main", uncovered: [{ path: SOURCE, line: 2, text: "x" }] };
+    const summary = await fix(repo, runner, generator(), [], { earlierSpecs: [EARLIER], linesJournal, report });
+    const { accepted, lineOutcomes } = first;
+    expect(await readJournal(summary.journal)).toMatchObject({ kind: "gaps", accepted, lineOutcomes, tokens: summary.tokens, baseSha: "proven", branch: "feature" });
+    expect(summary.tokens).toBeGreaterThanOrEqual(700);
+    expect((await readJournal(linesJournal)).continuedBy).toBe(summary.journal);
+
+    // One of those tests edited in between was not proven as it is now.
+    await writeJournal(linesJournal, first);
+    await writeFile(join(repo.cwd, EARLIER), "// edited\n");
+    await expect(fix(repo, runner, generator(), [], { earlierSpecs: [EARLIER], linesJournal, report })).rejects.toThrow(`${EARLIER} has changed since the run wrote it, so the missed bugs were not asked about`);
+    expect((await readJournal(linesJournal)).continuedBy).toBeUndefined();
+  });
+
+  it("records that no line was listed when it is the only half that ran", async () => {
+    const repo = await checkout();
+    const { runner } = suite(repo);
+    const report = { ...reportOf([await gapOf(repo, NUMERIC)]), changedSince: "main", uncovered: [] };
+    const exec = async (_command: string, args: string[]): Promise<GitExecResult> => ({ stdout: args[0] === "symbolic-ref" ? "refs/heads/feature\n" : args[0] === "rev-parse" ? "abc\n" : "", stderr: "", exitCode: 0 });
+    expect(await readJournal((await fix(repo, runner, generator(), [], { report, exec })).journal)).toMatchObject({ lineOutcomes: [], branch: "feature", baseSha: "abc" });
+  });
+
   it("refuses a resume when a spec the command wrote earlier is gone or edited, instead of reading its failure as a catch", async () => {
     const EARLIER = "src/extra.test.ts";
     for (const change of ["delete", "edit"] as const) {
@@ -1062,14 +1101,6 @@ describe("audit --gaps --fix", () => {
       expect(await resumed.code, String(kind)).toBe(EXIT_NONE_ACCEPTED);
       expect(resumed.ran, String(kind)).toEqual(["audit fix resume"]);
     }
-  });
-
-  it("refuses --pr on the journal of a --changed-since run before anything runs", async () => {
-    const plain = await resumeCommand("gaps", {}, { changedSince: "main" });
-    expect(await plain.code).toBe(EXIT_OK);
-    const withPr = await resumeCommand("gaps", { pr: true }, { changedSince: "main" });
-    await expect(withPr.code).rejects.toThrow("--pr cannot open a pull request for a --changed-since run yet");
-    expect(withPr.ran).toEqual([]);
   });
 
   it("refuses --gaps with --resume", async () => {
