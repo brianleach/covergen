@@ -218,7 +218,7 @@ describe.concurrent("a signal while a bug is planted", () => {
 });
 
 /** The steps that change something, by how their command line starts. */
-const STEPS = { checkout: "git checkout -b", commit: "git commit -F", push: "git push origin", gh: "gh pr create", back: "git checkout main" } as const;
+const STEPS = { checkout: "git checkout -b", commit: "git commit -F", push: "git push --no-follow-tags", gh: "gh pr create", back: "git checkout main" } as const;
 type Step = keyof typeof STEPS;
 
 /**
