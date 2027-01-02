@@ -179,6 +179,15 @@ describe("runUncoveredFix", () => {
     expect("journal" in summary).toBe(false);
   });
 
+  it("prints where a saved version of a spec was put aside, also when the tests failed together", async () => {
+    const asides = [{ spec: SPEC, path: "/state/runs/j.1.parking.test.ts.saved" }];
+    const kept = await fix(reportOf([line(1)]), () => summaryOf([], { asides }));
+    const reverted = await fix(reportOf([line(1)]), () => {
+      throw new RunFailed("boom", summaryOf([], { asides }));
+    });
+    for (const { summary } of [kept, reverted]) expect(uncoveredFixLines(summary)).toContain("the saved version is in /state/runs/j.1.parking.test.ts.saved\n");
+  });
+
   it("names the signal or the ceiling for a line nobody got to", async () => {
     const reason = async (over: Partial<RunSummary>) => (await fix(reportOf([line(1)]), () => summaryOf([], over))).summary.outcomes[0]?.reason;
     expect(await reason({ aborted: "SIGTERM" })).toBe("stopped by SIGTERM");

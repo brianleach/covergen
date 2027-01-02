@@ -29,6 +29,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { plant, snapshot, stoppable, stoppableGenerators, Stopped, watched, type AbortWatch } from "./abort.js";
 import { sourceLines } from "./audit.js";
+import { asideLines, asidesOf, type Aside } from "./aside.js";
 import { provenOn } from "./branch-base.js";
 import { countLines } from "./chunk.js";
 import { stateDirFor, type Config } from "./config.js";
@@ -136,6 +137,8 @@ export interface GapsFixSummary {
   calls: number;
   /** Gaps left without a decision, which a resume takes. */
   undecided: number;
+  /** Specs saved with a case being tried in them, and where that version is now. */
+  asides?: Aside[];
   /** Runner warnings in force for this run, when there were any. */
   warnings?: string[];
   aborted?: NodeJS.Signals;
@@ -338,6 +341,7 @@ async function fixGaps(args: GapsFixArgs, watch: AbortWatch): Promise<GapsFixSum
     journal.gapsReport = reportPath;
   }
   const entries = journal.added as AddedEntry[];
+  const asides = asidesOf(path, log);
   const specHashes = journal.specHashes as Record<string, string | null>;
   const gaps = report.gaps;
 
@@ -425,8 +429,10 @@ async function fixGaps(args: GapsFixArgs, watch: AbortWatch): Promise<GapsFixSum
     const sourceText = await readFile(join(repo.cwd, gap.path), "utf8");
     const specBytes = await readFile(join(repo.cwd, spec));
     // A case spliced into a person's own edit would carry that edit into a pull request.
+    /** The gate leaves a person's edit in the spec or puts it aside, and a case spliced into one is not this run's to write. */
+    const moved = (): boolean => asides.has(spec) || rawHashNow(repo.cwd, spec) !== specHashes[spec];
     const edited = { status: "not_tried", reason: `${spec} was edited while the run was going, so no further test was added to it` } as const;
-    if (rawHash(specBytes) !== specHashes[spec]) return entry(edited);
+    if (asides.has(spec) || rawHash(specBytes) !== specHashes[spec]) return entry(edited);
     const specText = specBytes.toString("utf8");
     const editedLine = bug.mutant.source.split("\n")[gap.line - 1] ?? "";
     const blocks = buildGapBlocks({
@@ -466,6 +472,7 @@ async function fixGaps(args: GapsFixArgs, watch: AbortWatch): Promise<GapsFixSum
         bugTimeoutMs: config.mutation.timeout_ms,
         suiteTimeoutMs: config.gate.baseline_timeout_ms,
         abort: watch,
+        aside: asides.keeperOf(spec),
         exec: args.validateExec,
       });
     };
@@ -483,8 +490,6 @@ async function fixGaps(args: GapsFixArgs, watch: AbortWatch): Promise<GapsFixSum
       spec,
       bug: { path: gap.path, line: gap.line, description: gap.description, text: gap.text, edited: editedLine },
     };
-    /** The gate leaves a person's edit in the spec, and a case spliced into one is not this run's to write. */
-    const moved = (): boolean => rawHashNow(repo.cwd, spec) !== specHashes[spec];
     let result = await evaluate(candidate);
     if (!moved() && result.status !== "accepted" && !GAP_UNREPAIRED.includes(result.status)) {
       const counted = {
@@ -546,6 +551,7 @@ async function fixGaps(args: GapsFixArgs, watch: AbortWatch): Promise<GapsFixSum
       asked,
       calls,
       undecided: gaps.filter((gap) => !byBug.has(gap.id)).length,
+      ...(asides.list.length > 0 ? { asides: asides.list } : {}),
       ...(warnings.length > 0 ? { warnings } : {}),
       ...(aborted ? { aborted } : {}),
       ...(limit ? { limit } : {}),
@@ -640,6 +646,7 @@ export function gapsFixLines(summary: GapsFixSummary): string {
   out.push(
     `${plural(count("added"), "test")} added, ${count("caught")} more caught by an added test, ${count("refused")} refused, ${count("not_tried")} not tried. ${plural(summary.calls, "generator call")}.`,
   );
+  out.push(...asideLines(summary.asides));
   if (summary.written.length > 0) out.push(`Changed in the checkout, nothing committed: ${summary.written.join(", ")}`);
   out.push(`Journal: ${summary.journal}`);
   return `${out.join("\n")}\n`;

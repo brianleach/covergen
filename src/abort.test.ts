@@ -158,56 +158,73 @@ describe("watchForAbort", () => {
     expect(seen).toEqual(["again", "killed"]);
   });
 
-describe("putting back a spec a person edited while a test was in it", () => {
-  const WAS = "one();\ntwo();\n";
-  const TEST = 'it("new", () => {\n  expect(1).toBe(1);\n});\n';
+describe("putting back a spec that was saved while a test was in it", () => {
+  const WAS = 'describe("fee", () => {\n  one();\n});\n';
+  const TEST = 'describe("fee", () => {\n  it("new", () => {\n    expect(1).toBe(1);\n  });\n});\n';
   const TRIED = `${WAS}\n${TEST}`;
-  /** What the file holds once the test is taken out of `saved`. */
-  async function after(saved: string | undefined, by: "undo" | "signal" = "undo", was: string | null = WAS, tried = TRIED): Promise<string | undefined> {
+  /** What the spec holds once the test is out of it, and what was put aside. */
+  async function after(saved: string | Buffer | undefined, { by = "undo" as "undo" | "signal", was = WAS as string | Buffer | null, tried = TRIED } = {}) {
     const path = join(await mkdtemp(join(tmpdir(), "covergen-splice-")), "a.test.ts");
     if (was !== null) await writeFile(path, was);
     const signals = fakeSource();
     const watch = watchForAbort(signals);
-    const planted = plant(watch, { ...snapshot(path), spliced: tried }, tried);
+    const aside: string[] = [];
+    const planted = plant(watch, { ...snapshot(path), spliced: { content: tried, aside: (content) => aside.push(content.toString("latin1")) } }, tried);
     if (saved === undefined) await rm(path);
     else await writeFile(path, saved);
     if (by === "signal") signals.raise("SIGTERM");
     planted.undo();
     watch.release();
-    return existsSync(path) ? readFile(path, "utf8") : undefined;
+    return { now: existsSync(path) ? await readFile(path, "latin1") : undefined, aside };
   }
 
-  it("takes out only the test, by an undo and by a signal", async () => {
+  it("takes out the test and keeps the rest when the test's bytes are as they were, by an undo and by a signal", async () => {
     for (const by of ["undo", "signal"] as const) {
-      expect(await after(TRIED, by)).toBe(WAS);
-      expect(await after(`// note\n${TRIED}// end\n`, by)).toBe(`// note\n${WAS}// end\n`);
-      // An editor that still had the file without the test in it saved over it.
-      expect(await after(`${WAS}// end\n`, by)).toBe(`${WAS}// end\n`);
+      expect(await after(TRIED, { by })).toEqual({ now: WAS, aside: [] });
+      expect(await after(`// note\n${TRIED}// end\n`, { by })).toEqual({ now: `// note\n${WAS}// end\n`, aside: [] });
+      expect(await after(WAS, { by })).toEqual({ now: WAS, aside: [] });
+    }
+    const was = "describe Foo do\n  it 'a' do\n  end\nend\n";
+    const tried = "describe Foo do\n  it 'a' do\n  end\n\n  it 'b' do\n  end\nend\n";
+    expect(await after(`# note\n${tried}`, { was, tried })).toEqual({ now: `# note\n${was}`, aside: [] });
+  });
+
+  it("leaves no test behind and loses nothing when the save changed the test or does not have it", async () => {
+    const reformatted = `// note\n${TRIED.replaceAll('"', "'")}`;
+    // An editor that had the file without the test in it. The test opens with a line the file has as well.
+    const without = `${WAS}// note\n`;
+    const twice = `${TRIED}\n${TEST}`;
+    for (const by of ["undo", "signal"] as const) {
+      for (const saved of [reformatted, without, twice]) expect(await after(saved, { by })).toEqual({ now: WAS, aside: [saved] });
     }
   });
 
-  it("keeps an edit when the test went in before the end of a block, and bytes that are not UTF-8", async () => {
-    const was = "describe Foo do\n  it 'a' do\n  end\nend\n";
-    const tried = "describe Foo do\n  it 'a' do\n  end\n\n  it 'b' do\n  end\nend\n";
-    expect(await after(`# note\n${tried}`, "undo", was, tried)).toBe(`# note\n${was}`);
-    const path = join(await mkdtemp(join(tmpdir(), "covergen-splice-")), "a.rb");
-    const bytes = Buffer.from("# caf\xe9\n", "latin1");
-    await writeFile(path, bytes);
-    const planted = plant(watchForAbort(fakeSource()), { ...snapshot(path), spliced: "# caf\n\nit 'b'\n" }, "# caf\n\nit 'b'\n");
-    await writeFile(path, Buffer.concat([bytes, Buffer.from("# more\n")]));
-    planted.undo();
-    expect(await readFile(path)).toEqual(Buffer.concat([bytes, Buffer.from("# more\n")]));
+  it("puts bytes that are not UTF-8 aside as they are", async () => {
+    const was = Buffer.from("# caf\xe9\n", "latin1");
+    const saved = Buffer.concat([was, Buffer.from("# more\n")]);
+    expect(await after(saved, { was, tried: "# caf\n\nit 'b'\n" })).toEqual({ now: "# caf\xe9\n", aside: ["# caf\xe9\n# more\n"] });
   });
 
-  it("puts the file back as it was when the test itself changed, or the file is gone", async () => {
-    expect(await after(TRIED.replace("toBe(1)", "toMatchInlineSnapshot(`1`)"))).toBe(WAS);
-    expect(await after(undefined)).toBe(WAS);
+  it("removes a file that was not there, and keeps what a person wrote at its place", async () => {
+    const fresh = { was: null, tried: TEST };
+    expect(await after(TEST, fresh)).toEqual({ now: undefined, aside: [] });
+    expect(await after(`\n${TEST}\n`, fresh)).toEqual({ now: undefined, aside: [] });
+    expect(await after(`${TEST}// note\n`, fresh)).toEqual({ now: "// note\n", aside: [] });
+    const own = 'describe("fee", () => {\n  mine();\n});\n';
+    expect(await after(own, fresh)).toEqual({ now: undefined, aside: [own] });
   });
 
-  it("removes a file that was not there, unless a person wrote in it", async () => {
-    expect(await after(TEST, "undo", null, TEST)).toBeUndefined();
-    expect(await after(`${TEST}// note\n`, "undo", null, TEST)).toBe("// note\n");
-    expect(await after("// mine\n", "undo", null, TEST)).toBe("// mine\n");
+  it("puts the file back when it is gone, and leaves the saved one when it cannot be put aside", async () => {
+    expect(await after(undefined)).toEqual({ now: WAS, aside: [] });
+    const path = join(await mkdtemp(join(tmpdir(), "covergen-splice-")), "a.test.ts");
+    await writeFile(path, WAS);
+    const full = (): void => {
+      throw new Error("no space left");
+    };
+    const planted = plant(watchForAbort(fakeSource()), { ...snapshot(path), spliced: { content: TRIED, aside: full } }, TRIED);
+    await writeFile(path, "mine\n");
+    expect(() => planted.undo()).toThrow("no space left");
+    expect(await readFile(path, "utf8")).toBe("mine\n");
   });
 });
 

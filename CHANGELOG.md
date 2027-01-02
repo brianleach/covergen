@@ -8,7 +8,9 @@ What changed for someone using covergen, newest release first.
   branch with the tests it added for what the branch changed, and
   `covergen pr --from <journal>` opens the same one later. The PR says which
   changed lines and bugs each test is for and what is still open. Your branch has
-  to be pushed first. A spec you edit while the run is going gets no further test.
+  to be pushed first. What you save in a spec while the run is going is kept: in
+  the spec, or in a file whose path the run prints when a test being tried cannot
+  be taken out of it cleanly.
 - A pull request is no longer opened when a commit hook added a file to covergen's
   commit. The message names the file, and nothing is pushed.
 - `audit --gaps --changed-since <ref> --fix` adds tests for what a

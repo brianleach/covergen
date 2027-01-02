@@ -479,6 +479,8 @@ export interface RunSummary {
   aborted?: NodeJS.Signals;
   /** On a run about some lines only: the ones nobody was asked about, and why. */
   left?: { path: string; lines: number[]; reason: string }[];
+  /** On such a run too: specs saved with a test being tried in them, and where that version is now. */
+  asides?: { spec: string; path: string }[];
   /** This run's journal path. Absent on a dry run, which leaves nothing on disk to journal. */
   journal?: string;
   /** What those tokens cost, per model, when a price is known for the model. Never set on a subscription run. */

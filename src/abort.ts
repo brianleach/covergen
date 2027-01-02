@@ -50,10 +50,10 @@ export interface Guarded {
   /** What the run wrote there. When set, a file that holds anything else was edited by someone and is left alone. */
   planted?: Buffer;
   /**
-   * The whole file with a test put into it, for a spec a person may save an edit
-   * to while the test is being tried. Their edit then stays and only the test goes.
+   * For a spec a person may save while a test is being tried in it: the whole
+   * file with that test, and what takes a version the test cannot be taken out of.
    */
-  spliced?: string;
+  spliced?: { content: string; aside: (saved: Buffer) => void };
 }
 
 /** Where the handlers are installed. `process` in production, a fake in tests. */
@@ -105,38 +105,39 @@ export function snapshot(path: string): Guarded & { original: Buffer | undefined
 }
 
 /**
- * What a person made of a file while a test was in it, without that test.
- * Undefined when the file goes back as it was: nothing else changed, or the test
- * itself did, which is what a runner does that fills in a snapshot.
+ * What was saved over a file with a test in it, without that test. Only the
+ * test's exact bytes are taken out: any nearer guess would leave a test behind
+ * or take something of the person's. Undefined when that cannot be done.
  */
-function editBeside(file: Guarded): Buffer | undefined {
-  if (file.spliced === undefined || holds(file.path, file.spliced) || !existsSync(file.path)) return undefined;
+function withoutTest(file: Guarded, tried: string, saved: Buffer): Buffer | undefined {
   // One character per byte, so what is not UTF-8 comes through.
   const text = (content: string | Buffer): string => Buffer.from(content).toString("latin1");
   const was = text(file.original ?? "");
-  const tried = text(file.spliced);
-  const now = text(readFileSync(file.path));
-  const shorter = Math.min(was.length, tried.length);
+  const withTest = text(tried);
+  const now = text(saved);
+  const shorter = Math.min(was.length, withTest.length);
   let head = 0;
-  while (head < shorter && was[head] === tried[head]) head += 1;
+  while (head < shorter && was[head] === withTest[head]) head += 1;
   let tail = 0;
-  while (tail < shorter - head && was.at(-1 - tail) === tried.at(-1 - tail)) tail += 1;
-  const test = tried.slice(head, tried.length - tail);
+  while (tail < shorter - head && was.at(-1 - tail) === withTest.at(-1 - tail)) tail += 1;
+  const test = withTest.slice(head, withTest.length - tail);
   const at = now.indexOf(test);
-  if (at >= 0) {
-    const rest = now.slice(0, at) + was.slice(head, was.length - tail) + now.slice(at + test.length);
-    return rest.trim() === "" ? undefined : Buffer.from(rest, "latin1");
-  }
-  const opening = test.split("\n").find((line) => line.trim() !== "")?.trim();
-  return opening !== undefined && now.includes(opening) ? undefined : Buffer.from(now, "latin1");
+  if (at < 0 || now.includes(test, at + 1)) return undefined;
+  return Buffer.from(now.slice(0, at) + was.slice(head, was.length - tail) + now.slice(at + test.length), "latin1");
 }
 
 /** Synchronous, so a second signal cannot end the process halfway through the write. */
 export function putBack(file: Guarded): void {
-  const edit = editBeside(file);
-  if (edit !== undefined) {
-    writeFileSync(file.path, edit);
-    return;
+  if (file.spliced && existsSync(file.path) && !holds(file.path, file.spliced.content) && !holds(file.path, file.original)) {
+    const saved = readFileSync(file.path);
+    const rest = withoutTest(file, file.spliced.content, saved);
+    // A new spec with nothing but blank lines beside the test was not anybody's file.
+    if (rest !== undefined && (file.original !== undefined || rest.toString("latin1").trim() !== "")) {
+      writeFileSync(file.path, rest);
+      return;
+    }
+    // Put aside first: if that fails, the file stays as it was saved and nothing is lost.
+    if (rest === undefined) file.spliced.aside(saved);
   }
   if (file.planted !== undefined && !holds(file.path, file.planted)) return;
   if (file.original === undefined) {
@@ -172,7 +173,11 @@ export interface Planted {
 export function plant(watch: AbortWatch, file: Guarded, content: string | Buffer | undefined): Planted {
   watch.check();
   const keep = watch.guard([file]);
+  let undone = false;
   const undo = (): void => {
+    // Once: what the file holds after that is not this change's to take out.
+    if (undone) return;
+    undone = true;
     try {
       // After a signal the handler has already put the file back, so anything but
       // the planted content is an edit made since.

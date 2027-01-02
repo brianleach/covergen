@@ -506,7 +506,6 @@ export async function openDraftPr(args: OpenDraftPrArgs): Promise<string> {
     check();
     // A person can commit on the branch too, before covergen does or after. Neither is covergen's to publish.
     if ((await ask("rev-parse", `${own}^`)) !== from) throw new Error(`${branch} also holds a commit that is not covergen's, so it was not pushed`);
-    push = "tried";
     // A commit hook can add files of its own accord, and one that stages everything adds a person's.
     const top = (await inRepo("rev-parse", "--show-prefix")).stdout.trim();
     const named = files.map((f) => `${top}${f}`);
@@ -515,6 +514,8 @@ export async function openDraftPr(args: OpenDraftPrArgs): Promise<string> {
     if (extra.length > 0) throw new Error(`the commit also holds ${extra.join(", ")}, which the run did not write. A commit hook added ${extra.length === 1 ? "it" : "them"}, so it was not pushed`);
     const missing = args.proven ? named.filter((f) => !held.includes(f)) : [];
     if (missing.length > 0) throw new Error(`the commit does not hold ${missing.join(", ")}, so it was not pushed`);
+    check();
+    push = "tried";
     // Flags over config: either setting would publish more than this one commit.
     await must(exec, "git", ["push", "--no-follow-tags", "--recurse-submodules=no", "origin", `${own}:refs/heads/${branch}`], root, cut);
     push = "done";

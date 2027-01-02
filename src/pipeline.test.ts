@@ -362,7 +362,7 @@ describe("runPipeline", () => {
         h.generate.mockResolvedValue(candidate({ wholeFile: false }));
         h.evaluate.mockImplementation(async () => (await save(at as RepoConfig, `${NOTE}${CLEAN_SPEC}`), failed));
         const { summary } = await changedRun([[TARGET, [2]]], 10, {}, async (r) => save((at = r), CLEAN_SPEC));
-        expect(h.evaluate.mock.calls[0]?.[0]).toMatchObject({ keepEdits: true });
+        expect(h.evaluate.mock.calls[0]?.[0]).toMatchObject({ aside: expect.any(Function) });
         expect(h.repairLoop).not.toHaveBeenCalled();
         expect(summary.left).toEqual([{ path: TARGET, lines: [2], reason }]);
       });
@@ -380,6 +380,17 @@ describe("runPipeline", () => {
         });
         await expect(changedRun([[TARGET, [2]]], 10, {}, async (r) => save((at = r), CLEAN_SPEC))).rejects.toThrow("combined accepted specs failed");
         expect(await readFile(join((at as unknown as RepoConfig).cwd, SPEC), "utf8")).toBe(`${NOTE}${CLEAN_SPEC}`);
+      });
+
+      it("adds no further test to a spec whose saved version was put aside, and says where that is", async () => {
+        h.findNearestSpec.mockResolvedValue(SPEC);
+        h.generate.mockResolvedValue(candidate({ wholeFile: false }));
+        h.evaluate.mockImplementation(async (...args: unknown[]) => ((args[0] as { aside: (saved: Buffer) => void }).aside(Buffer.from("mine")), accepted));
+        const { summary } = await changedRun([[TARGET, [2]]], 10, {}, async (r) => save(r, CLEAN_SPEC));
+        expect(h.applyAccepted).not.toHaveBeenCalled();
+        expect(summary.left).toEqual([{ path: TARGET, lines: [2], reason }]);
+        expect(summary.asides).toEqual([{ spec: SPEC, path: (summary.journal as string).replace(/\.json$/, ".1.foo_spec.rb.saved") }]);
+        expect(await readFile(summary.asides?.[0]?.path ?? "", "utf8")).toBe("mine");
       });
 
       it("asks about nothing when the spec was edited before its turn came", async () => {

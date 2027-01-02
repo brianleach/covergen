@@ -11,6 +11,7 @@
 
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
+import { asideLines, type Aside } from "./aside.js";
 import { provenOn } from "./branch-base.js";
 import { stoppable, Stopped, watched, type AbortWatch } from "./abort.js";
 import type { Config } from "./config.js";
@@ -63,6 +64,8 @@ export interface UncoveredFixSummary {
   outcomes: UncoveredOutcome[];
   /** Specs a test was added to. */
   written: string[];
+  /** Specs saved with a test being tried in them, and where that version is now. */
+  asides?: Aside[];
   /** Tests kept. */
   tests: number;
   /** Set when the kept tests passed alone and failed together, so every one was taken out again. */
@@ -174,6 +177,7 @@ export async function runUncoveredFix(args: UncoveredFixArgs): Promise<Uncovered
       outcomes,
       written: [...new Set(kept.map((c) => c.specPath))],
       tests: kept.length,
+      ...(summary.asides?.length ? { asides: summary.asides } : {}),
       ...(reverted === undefined ? {} : { reverted }),
       ...(journal === undefined ? {} : { journal }),
     };
@@ -196,6 +200,7 @@ export function uncoveredFixLines(summary: UncoveredFixSummary): string {
   if (summary.reverted !== undefined) {
     out.push("The new tests passed alone and failed together, so every one was taken out and the missed bugs were not asked about:", ...summary.reverted.split("\n").map((text) => `    ${text}`));
   }
+  out.push(...asideLines(summary.asides));
   if (summary.written.length > 0) out.push(`Changed in the checkout, nothing committed: ${summary.written.join(", ")}`);
   if (summary.journal !== undefined) out.push(`Journal: ${summary.journal}`);
   return `${out.join("\n")}\n\n`;

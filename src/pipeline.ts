@@ -17,6 +17,7 @@ import { copyFile, mkdir, readFile, rm, rmdir, writeFile } from "node:fs/promise
 import { dirname, extname, join, relative, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { putBack, snapshot, stoppable, stoppableGenerators, Stopped, watched, type AbortWatch, type Guarded } from "./abort.js";
+import { asidesOf, type Asides } from "./aside.js";
 import type { Config } from "./config.js";
 import { generatorBackend, priceTable, stateDirFor } from "./config.js";
 import { journalId, journalPath, newJournal, rawHash, rawHashNow, specFileHash, writeJournal, type JournalStatus } from "./journal.js";
@@ -289,10 +290,11 @@ function writeCreatedSpec(cwd: string, specPath: string, content: string): strin
 }
 
 /** Restore touched specs to their pre-run contents. Best effort: a non-empty created dir is left alone. */
-async function restoreSpecs(originals: Map<string, Guarded>, touched: Iterable<string>, dirs: string[], log: Logger, written: ReadonlyMap<string, string>): Promise<void> {
+async function restoreSpecs(originals: Map<string, Guarded>, touched: Iterable<string>, dirs: string[], log: Logger, written: ReadonlyMap<string, string>, asides?: Asides): Promise<void> {
   for (const spec of touched) {
     const original = originals.get(spec);
-    if (original) putBack({ ...original, spliced: written.get(spec) });
+    const content = written.get(spec);
+    if (original) putBack({ ...original, ...(asides && content !== undefined ? { spliced: { content, aside: asides.keeperOf(spec) } } : {}) });
     log.info({ spec }, "restored spec file after run rollback");
   }
   for (const dir of [...new Set(dirs)].reverse()) await rmdir(dir).catch(() => {});
@@ -729,7 +731,8 @@ async function runTargets(args: PipelineArgs, watch: AbortWatch): Promise<RunSum
   let segmentsAsked = 0;
   /** Each spec as it was when it was found clean, or as this run last wrote it. Kept only on a run about some lines. */
   const ours = args.changed ? new Map(args.changed.specs) : undefined;
-  const edited = (spec: string): boolean => ours !== undefined && (!ours.has(spec) || rawHashNow(repo.cwd, spec) !== ours.get(spec));
+  const asides = ours && journalFile ? asidesOf(journalFile, log) : undefined;
+  const edited = (spec: string): boolean => ours !== undefined && (asides?.has(spec) || !ours.has(spec) || rawHashNow(repo.cwd, spec) !== ours.get(spec));
   /** The whole text this run last wrote to each, so taking its tests out again leaves what a person added. Kept like `ours`. */
   const written = new Map<string, string>();
   const wrote = (spec: string, content: string): void => {
@@ -762,7 +765,7 @@ async function runTargets(args: PipelineArgs, watch: AbortWatch): Promise<RunSum
   /** Take back every spec that never became an accepted test on disk, then stop guarding it. */
   const revertSpecs = async (): Promise<void> => {
     const revert = [...touchedSpecs].filter((spec) => !persistedSpecs.has(spec));
-    if (revert.length > 0) await restoreSpecs(originalSpecs, revert, createdDirs, log, written);
+    if (revert.length > 0) await restoreSpecs(originalSpecs, revert, createdDirs, log, written, asides);
     for (const lift of dryRunGuards.splice(0)) lift();
   };
 
@@ -933,7 +936,7 @@ async function runTargets(args: PipelineArgs, watch: AbortWatch): Promise<RunSum
             baseline,
             specBaseline,
             sourceRel: target,
-            ...(wanted ? { wanted, keepEdits: true } : {}),
+            ...(wanted ? { wanted, aside: asides?.keeperOf(c.specPath) } : {}),
             opts: { k: config.gate.k, timeoutMs: config.gate.timeout_ms },
             abort: watch,
             mutation: {
@@ -1111,7 +1114,8 @@ async function runTargets(args: PipelineArgs, watch: AbortWatch): Promise<RunSum
       backend,
       limitHit,
       aborted,
-      ...(args.changed ? { left } : {}),
+      // The list itself: a rollback after this can still add to it.
+      ...(args.changed ? { left, asides: asides?.list } : {}),
       journal: journalFile,
       // A subscription run has no dollar meter, so it reports tokens and nothing else.
       // A local model has no bill at all, which is a figure, not an unknown.

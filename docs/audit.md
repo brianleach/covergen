@@ -361,12 +361,17 @@ code it tests. So it refuses, and pushes nothing, when:
 When `sweep.pr_max_lines` splits the run, the last three are also asked before each
 part, so the parts opened before the one that is refused stay open.
 
-An edit you save in a spec while the run is going stays in the checkout, and no
-further test is added to that spec. covergen looks at it right before each test goes
-in. When a test is being tried in the spec as you save, only that test is taken out
-again, and so are tests that failed together. The exception is an edit that changes the very test being tried: a test runner
-makes such changes too, so the spec then goes back to what it held before the test,
-and the other edits of that save are lost with it.
+When you save a spec while the run is going, your version is kept, and the step that
+is running adds no further test to that spec. covergen looks at it right before each
+test goes in. If a test is being tried in the spec as you save, that test comes out
+again, and so do tests that failed together:
+
+- when the file you saved holds the test exactly as covergen wrote it, once, only the
+  test is taken out and the rest stays in the spec as you saved it;
+- otherwise, for example because your editor reformatted the test or never loaded it,
+  the spec goes back to what it held before the test. What you saved is put aside
+  beside the journal, as `<state dir>/runs/<id>.<n>.<spec name>.saved`, and the run
+  prints that path. A test runner that writes into the test has the same effect.
 
 It looks once more right before the commit. A change to a spec made between that last
 look and the end of `git commit`, by a commit hook or by you, goes into the PR.

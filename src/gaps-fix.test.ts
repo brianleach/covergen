@@ -268,6 +268,27 @@ describe("runGapsFix", () => {
     }
   });
 
+  it("puts a save it cannot take the case out of aside, asks for no repair and for no other case there, and prints the path", async () => {
+    const repo = await checkout();
+    const { runner } = suite(repo);
+    const inner = runner.run;
+    let saved = "";
+    runner.run = async (r, opts) => {
+      const spec = await specNow(repo);
+      if (saved === "" && spec.includes("added 1")) await writeFile(join(repo.cwd, SPEC), (saved = spec.replaceAll('"', "'")));
+      // The reply is refused, which is when a repair would be asked for.
+      return saved === "" ? inner(r, opts) : { ...(await inner(r, opts)), ok: false, exitCode: 1, stderr: "AssertionError" };
+    };
+    const gen = generator();
+    const summary = await fix(repo, runner, gen, [NUMERIC, RELATIONAL]);
+    expect(statuses(summary)).toEqual(["not_tried", "not_tried"]);
+    expect(gen.asked).toHaveLength(1);
+    expect(await specNow(repo)).toBe(SPEC_TEXT);
+    const path = summary.asides?.[0]?.path ?? "";
+    expect(await readFile(path, "utf8")).toBe(saved);
+    expect(gapsFixLines(summary)).toContain(`${SPEC} was saved while a test was being tried in it. It is back as it was before that test, and the saved version is in ${path}\n`);
+  });
+
   it("hashes the specs before it asks git whether they are clean, so an edit in between is seen", async () => {
     const repo = await checkout();
     const { runner } = suite(repo);

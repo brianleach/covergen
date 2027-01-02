@@ -123,6 +123,9 @@ async function gate(repo: RepoConfig, runner: Runner, over: Partial<GapGateArgs>
     bugTimeoutMs: 1000,
     suiteTimeoutMs: 1000,
     abort: watchForAbort(fakeSignals().source),
+    aside: () => {
+      throw new Error("nothing is put aside here");
+    },
     ...over,
   });
 }
@@ -142,6 +145,24 @@ describe("a person's edit while the gate has the spec", () => {
     const { runner } = stub(repo, { answer: (call, nth) => (nth === 1 && save(repo), call.planted && !EXISTING.includes(call.caseFilter ?? "") ? FAILED : {}) });
     expect(await gate(repo, runner)).toMatchObject({ status: "not_judged", error: `${SPEC} was edited while the case was being judged` });
     expect(await readFile(join(repo.cwd, SPEC), "utf8")).toBe(`${NOTE}${SPEC_TEXT}`);
+  });
+
+  it("is put aside when the case cannot be taken out of it, and the gate goes no further", async () => {
+    const repo = await checkout();
+    let saved = "";
+    const { runner, calls } = stub(repo, {
+      // The last run with the case in the file before it is taken out for a while.
+      answer: (call) => {
+        if (call.planted && call.caseFilter === EXISTING[1]) writeFileSync(join(repo.cwd, SPEC), (saved = call.spec.replaceAll('"', "'")));
+        return call.planted && !EXISTING.includes(call.caseFilter ?? "") ? FAILED : {};
+      },
+    });
+    const aside: string[] = [];
+    expect((await gate(repo, runner, { aside: (content) => aside.push(content.toString()) })).status).toBe("not_judged");
+    expect(saved).toContain(NAME);
+    expect(aside).toEqual([saved]);
+    await untouched(repo);
+    expect(calls.some((c) => c.coverage && c.caseFilter === undefined)).toBe(false);
   });
 
   it("is not written over by putting the case back in", async () => {

@@ -263,6 +263,21 @@ describe("pr --from a --changed-since journal", () => {
     untouched(at);
   });
 
+  it("does not say the branch may be on the remote when it was stopped while looking at the commit", async () => {
+    const at = await checkout();
+    const { path } = await wholeRun(at);
+    const signals = new Map<NodeJS.Signals, (signal: NodeJS.Signals) => void>();
+    const abort = watchForAbort({ on: (s, h) => signals.set(s, h), off: (s) => signals.delete(s) });
+    const exec: CmdExec = async (command, args, ...rest) => {
+      // Two: the second one cuts the step in hand short.
+      if (args[0] === "diff-tree") for (let i = 0; i < 2; i += 1) signals.get("SIGTERM")?.("SIGTERM");
+      return at.exec(command, args, ...rest);
+    };
+    await expect(openFrom(at, path, { exec, abort })).rejects.toThrow("Nothing was pushed, and no pull request was opened.");
+    abort.release();
+    untouched(at);
+  });
+
   it("says a spec is committed already, not that it changed, and pushes nothing", async () => {
     const at = await checkout();
     const { path } = await wholeRun(at);

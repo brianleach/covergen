@@ -94,6 +94,8 @@ export interface GapGateArgs {
   suiteTimeoutMs: number;
   /** Puts the spec and the source back on a signal, and ends the gate with `Stopped`. */
   abort: AbortWatch;
+  /** Takes what a person saved in the spec with the case in it, when the case cannot be taken out of it. */
+  aside: (saved: Buffer) => void;
   /** Injected in tests. Runs repo.validate commands. */
   exec?: typeof runCommand;
 }
@@ -213,9 +215,14 @@ export async function evaluateAddedCase(args: GapGateArgs): Promise<GapGateResul
   const before = await runner.listCases(repo, spec);
   const original = found.original;
   const withCase = spliceBlock(original.toString("utf8"), code, repo.runner);
-  const file = { ...found, spliced: withCase };
-  /** A person saved an edit while the case was out of the file. Putting the case back in would write over it. */
-  const edited = (): boolean => !holds(file.path, original);
+  let saved = false;
+  const aside = (content: Buffer): void => {
+    args.aside(content);
+    saved = true;
+  };
+  const file = { ...found, spliced: { content: withCase, aside } };
+  /** A person saved the spec. Putting the case back in would write over what it holds now. */
+  const edited = (): boolean => saved || !holds(file.path, original);
   const stop = (): GapGateResult => ({ status: "not_judged", runs, error: `${spec} was edited while the case was being judged` });
   /** What each case the file already had covers and whether it passes, run alone by name. */
   const existing = [...new Set(before.map((c) => c.name))];
