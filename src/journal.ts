@@ -9,6 +9,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { domainToUnicode } from "node:url";
@@ -267,8 +268,9 @@ export interface RunJournal {
   /** Audit only: every weak case the run decided, in the order it decided them. */
   rewritten?: RewriteEntry[];
   /**
-   * Audit only: each spec the run changed, hashed as the run left it, or null
-   * for a file the cut deleted. What `--resume` checks for drift.
+   * Each spec the run changed, hashed as the run left it, or null for a file an
+   * audit's cut deleted. What `--resume` and the PR of a gaps or changed-since
+   * run check for drift. A plain generation run records none.
    */
   specHashes?: Record<string, string | null>;
   /**
@@ -374,7 +376,18 @@ export async function specFileHash(cwd: string, spec: string): Promise<string | 
  */
 export async function sourceFileHash(cwd: string, path: string): Promise<string | undefined> {
   const bytes = await readFile(join(cwd, path)).catch(() => undefined);
-  return bytes === undefined ? undefined : createHash("sha256").update(bytes).digest("hex");
+  return bytes === undefined ? undefined : rawHash(bytes);
+}
+
+export const rawHash = (content: string | Buffer): string => createHash("sha256").update(content).digest("hex");
+
+/**
+ * sourceFileHash without a pause, for a look right before a write: whatever a
+ * person saved since the last one is then seen and never written into.
+ */
+export function rawHashNow(cwd: string, path: string): string | undefined {
+  const file = join(cwd, path);
+  return existsSync(file) ? rawHash(readFileSync(file)) : undefined;
 }
 
 /**

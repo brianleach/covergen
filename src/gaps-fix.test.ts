@@ -239,6 +239,45 @@ describe("runGapsFix", () => {
     expect(await readJournal(summary.journal)).toMatchObject({ changedSince: "main", earlierSpecs: [SPEC] });
   });
 
+  it("adds no case to a spec a person edited while the run was going, before the call or during it", async () => {
+    const NOTE = "// my uncommitted note\n";
+    const reason = `${SPEC} was edited while the run was going, so no further test was added to it`;
+    for (const when of ["before", "call"] as const) {
+      const repo = await checkout();
+      let edits = 0;
+      const edit = async (): Promise<void> => {
+        if ((edits += 1) === 1) await writeFile(join(repo.cwd, SPEC), `${NOTE}${SPEC_TEXT}`);
+      };
+      const { runner } = suite(repo);
+      const inner = runner.run;
+      runner.run = async (r, opts) => {
+        // The suite run before the first bug.
+        const before = when === "before" && opts.coverage && edits === 0;
+        const after = await inner(r, opts);
+        if (before) await edit();
+        return after;
+      };
+      const gen = generator();
+      const ask = gen.continueChat;
+      gen.continueChat = async (...args) => (when === "call" && (await edit()), ask(...args));
+      const summary = await fix(repo, runner, gen, [NUMERIC]);
+      expect(summary.outcomes[0], when).toMatchObject({ status: "not_tried", reason });
+      expect(await specNow(repo), when).not.toContain("added 1");
+      expect(gen.asked, when).toHaveLength(when === "before" ? 0 : 1);
+      expect(summary.written, when).toEqual([]);
+    }
+  });
+
+  it("hashes the specs before it asks git whether they are clean, so an edit in between is seen", async () => {
+    const repo = await checkout();
+    const { runner } = suite(repo);
+    const exec = async (_command: string, args: string[]): Promise<GitExecResult> => {
+      if (args.includes("status")) await writeFile(join(repo.cwd, SPEC), `// late\n${SPEC_TEXT}`);
+      return { stdout: "", stderr: "", exitCode: 0 };
+    };
+    expect(statuses(await fix(repo, runner, generator(), [NUMERIC], { exec }))).toEqual(["not_tried"]);
+  });
+
   it("takes over the journal of the run that wrote them, and names itself there", async () => {
     const repo = await checkout();
     const { runner } = suite(repo);

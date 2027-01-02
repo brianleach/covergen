@@ -1002,7 +1002,7 @@ describe("a PR that does not open", () => {
     const hook = join(tmp, "remote.git", "hooks", "pre-receive");
     await git(join(tmp, "remote.git"), "config", "core.hooksPath", join(tmp, "remote.git", "hooks"));
     await writeFile(hook, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
-    await expect(open(work)).rejects.toThrow(/git push origin .* failed .*\. Nothing was pushed, and no pull request was opened\. The local branch/s);
+    await expect(open(work)).rejects.toThrow(/git push .*origin .* failed .*\. Nothing was pushed, and no pull request was opened\. The local branch/s);
     expect(await look()).toEqual(before);
     expect(await branches()).toEqual([true, false]);
     await rm(hook);

@@ -29,6 +29,7 @@ import { join, normalize, resolve } from "node:path";
 import { holds, putBack, snapshot, Stopped, type AbortWatch, type Guarded } from "./abort.js";
 import { countLines, packSpecFiles, partBody, partTitle, type SpecFile } from "./chunk.js";
 import { gitLine, runOwnGroup, type GitExecResult } from "./git.js";
+import { rawHashNow } from "./journal.js";
 import { keepHint, NotBack, STASH_HINT, reverifyNote, reverifyOnBase, type Outcome, type ReverifyOptions } from "./reverify.js";
 import type { RepoConfig } from "./types.js";
 
@@ -168,6 +169,8 @@ export interface OpenDraftPrArgs {
   baseSha?: string;
   /** The branch the PR goes into. The default branch when absent. */
   base?: PrBase;
+  /** Each file's raw hash as the run left it. One that holds anything else when it is about to be committed stops the PR. */
+  proven?: Record<string, string | null>;
   /**
    * Collected here as well as appended to the body: a caller that rewrites the
    * body afterwards has to be able to put them back.
@@ -485,6 +488,8 @@ export async function openDraftPr(args: OpenDraftPrArgs): Promise<string> {
     before = await look();
     announced = (await inRepo("diff", "--name-only", "--relative", "--diff-filter=A", "-z", ...paths)).stdout.split("\0").filter(Boolean);
     try {
+      const moved = args.proven ? args.files.filter((f) => rawHashNow(repo.cwd, f) !== args.proven?.[f]) : [];
+      if (moved.length > 0) throw new Error(`${moved.join(", ")} changed since the run wrote it, so it was not committed`);
       await must(exec, "git", ["add", ...paths], repo.cwd);
       added = (await look()).index;
       // Named again: a plain commit takes what the person had staged along, and the checkout back then fails.
@@ -500,7 +505,8 @@ export async function openDraftPr(args: OpenDraftPrArgs): Promise<string> {
     // A person can commit on the branch too, before covergen does or after. Neither is covergen's to publish.
     if ((await ask("rev-parse", `${own}^`)) !== from) throw new Error(`${branch} also holds a commit that is not covergen's, so it was not pushed`);
     push = "tried";
-    await must(exec, "git", ["push", "origin", `${own}:refs/heads/${branch}`], root, cut);
+    // Flags over config: either setting would publish more than this one commit.
+    await must(exec, "git", ["push", "--no-follow-tags", "--recurse-submodules=no", "origin", `${own}:refs/heads/${branch}`], root, cut);
     push = "done";
     check();
     asked = true;
@@ -637,6 +643,7 @@ async function openParts(args: OpenDraftPrsArgs, opening?: Opening): Promise<str
         suffix: args.suffixes?.[0],
         baseSha: args.baseSha,
         base: args.base,
+        proven: args.proven,
         reverify: args.reverify,
         opening,
       }),
@@ -665,6 +672,7 @@ async function openParts(args: OpenDraftPrsArgs, opening?: Opening): Promise<str
       suffix: args.suffixes?.[i],
       baseSha: args.baseSha,
       base: args.base,
+      proven: args.proven,
       notes: notes[i],
       reverify: args.reverify,
       opening,

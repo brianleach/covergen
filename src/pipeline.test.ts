@@ -39,7 +39,7 @@ const h = vi.hoisted(() => {
     createGenerator: vi.fn(),
     evaluate: vi.fn(),
     repairLoop: vi.fn(),
-    applyAccepted: vi.fn(async () => ({ written: ["spec/services/foo_spec.rb"], skipped: [] })),
+    applyAccepted: vi.fn(async () => ({ written: ["spec/services/foo_spec.rb"], skipped: [], hashes: {} as Record<string, string> })),
     prBody: vi.fn(() => "PR BODY\n"),
     loadState: vi.fn(async () => ({ version: 1, ...state })),
     saveState: vi.fn(async () => "state.json"),
@@ -143,6 +143,7 @@ vi.mock("./state.js", async (importOriginal) => ({
 const { baselineEntryKey, hasBaselineCache, mapLimit, orderTargetsByGap, preflightRepo, runPipeline } =
   await import("./pipeline.js");
 const { findRepo, loadConfig } = await import("./config.js");
+const { rawHashNow } = await import("./journal.js");
 const { silentLogger } = await import("./logger.js");
 
 const TARGET = "app/services/foo.rb";
@@ -255,7 +256,7 @@ beforeEach(() => {
   h.generate.mockResolvedValue(candidate());
   h.dedupeCandidates.mockImplementation((list: Candidate[]) => list);
   h.evaluate.mockResolvedValue(accepted);
-  h.applyAccepted.mockResolvedValue({ written: ["spec/services/foo_spec.rb"], skipped: [] });
+  h.applyAccepted.mockResolvedValue({ written: ["spec/services/foo_spec.rb"], skipped: [], hashes: { "spec/services/foo_spec.rb": "h" } });
   h.prBody.mockReturnValue("PR BODY\n");
 });
 
@@ -304,15 +305,16 @@ describe("runPipeline", () => {
 
   describe("on some lines only", () => {
     const fileMap = (lines: [number, number][], path = TARGET): Map<string, unknown> => new Map([[path, { path, lines: new Map(lines) }]]);
-    const changedRun = async (lines: [string, number[]][], maxSegments = 10, over: Partial<Config> = {}) => {
+    const changedRun = async (lines: [string, number[]][], maxSegments = 10, over: Partial<Config> = {}, before?: (repo: RepoConfig) => Promise<void>) => {
       const repo = await fixtureRepo();
+      await before?.(repo);
       const summary = await runPipeline({
         config: config(repo, over),
         repo,
         targets: lines.map(([path]) => path),
         dryRun: false,
         log: silentLogger(),
-        changed: { since: "main", lines: new Map(lines), maxSegments },
+        changed: { since: "main", lines: new Map(lines), maxSegments, specs: new Map([SPEC, SPEC2, repo.specPath(TARGET3)].map((spec) => [spec, rawHashNow(repo.cwd, spec)])) },
       });
       return { summary, repo };
     };
@@ -325,6 +327,58 @@ describe("runPipeline", () => {
       expect(h.evaluate.mock.calls[0]?.[0]).toMatchObject({ wanted: [2, 4] });
       expect(summary.left).toEqual([{ path: TARGET, lines: [4], reason: "some test ran it when the suite was measured again" }]);
       expect(JSON.parse(await readFile(summary.journal as string, "utf8")).changedSince).toBe("main");
+    });
+
+    describe("when a person edits the spec while the run is going", () => {
+      const CLEAN_SPEC = "RSpec.describe Foo do\nend\n";
+      const NOTE = "# my uncommitted note\n";
+      const save = async (repo: RepoConfig, text: string): Promise<void> => {
+        await mkdir(join(repo.cwd, "spec/services"), { recursive: true });
+        await writeFile(join(repo.cwd, SPEC), text, "utf8");
+      };
+      const reason = `${SPEC} was edited while the run was going, so no further test was added to it`;
+
+      it("splices no test into the edit, whether it was made during the call or during the gate", async () => {
+        for (const during of [h.generate, h.evaluate]) {
+          h.applyAccepted.mockClear();
+          let at: RepoConfig | undefined;
+          const edit = async (): Promise<void> => save(at as RepoConfig, `${NOTE}${CLEAN_SPEC}`);
+          h.generate.mockImplementation(async () => (during === h.generate && (await edit()), candidate({ wholeFile: false })));
+          h.evaluate.mockImplementation(async () => (during === h.evaluate && (await edit()), accepted));
+          h.findNearestSpec.mockResolvedValue(SPEC);
+          const { summary, repo } = await changedRun([[TARGET, [2]]], 10, {}, async (r) => save((at = r), CLEAN_SPEC));
+          expect(h.applyAccepted).not.toHaveBeenCalled();
+          expect(await readFile(join(repo.cwd, SPEC), "utf8")).toBe(`${NOTE}${CLEAN_SPEC}`);
+          expect(summary.accepted).toEqual([]);
+          expect(summary.left).toEqual([{ path: TARGET, lines: [2], reason }]);
+          const journal = JSON.parse(await readFile(summary.journal as string, "utf8"));
+          expect([journal.accepted, journal.specHashes]).toEqual([[], undefined]);
+        }
+      });
+
+      it("asks about nothing when the spec was edited before its turn came", async () => {
+        h.findNearestSpec.mockResolvedValue(SPEC);
+        let at: RepoConfig | undefined;
+        h.runnerRun.mockImplementation(async () => (await save(at as RepoConfig, `${NOTE}${CLEAN_SPEC}`), covered));
+        const { summary } = await changedRun([[TARGET, [2]]], 10, {}, async (r) => save((at = r), CLEAN_SPEC));
+        expect(h.generate).not.toHaveBeenCalled();
+        expect(summary.left).toEqual([{ path: TARGET, lines: [2], reason }]);
+      });
+
+      it("never writes over a file a person made where a new spec would go", async () => {
+        let at: RepoConfig | undefined;
+        h.evaluate.mockImplementation(async () => (await save(at as RepoConfig, NOTE), accepted));
+        const { summary, repo } = await changedRun([[TARGET, [2]]], 10, {}, async (r) => void (at = r));
+        expect(await readFile(join(repo.cwd, SPEC), "utf8")).toBe(NOTE);
+        expect(summary.accepted).toEqual([]);
+      });
+
+      it("records the bytes it wrote, so an edit made after a test went in is not taken for them", async () => {
+        const { summary, repo } = await changedRun([[TARGET, [2]]]);
+        const journal = JSON.parse(await readFile(summary.journal as string, "utf8"));
+        expect(journal.specHashes).toEqual({ [SPEC]: rawHashNow(repo.cwd, SPEC) });
+        expect(journal.specHashKind).toBe("raw");
+      });
     });
 
     it("takes every wanted line of a file the baseline never reported", async () => {
@@ -658,7 +712,7 @@ describe("runPipeline", () => {
     h.applyAccepted.mockImplementation(async (...args: unknown[]) => {
       const targetRepo = args[0] as RepoConfig;
       await writeFile(join(targetRepo.cwd, SPEC), "broken combined spec\n", "utf8");
-      return { written: [SPEC], skipped: [] };
+      return { written: [SPEC], skipped: [], hashes: {} };
     });
     h.runnerRun.mockImplementation(async (...args: unknown[]) => {
       const opts = args[1] as { coverage: boolean };
@@ -1032,7 +1086,7 @@ describe("runPipeline", () => {
       h.evaluate.mockResolvedValue(accepted);
       h.applyAccepted.mockImplementation(async () => {
         await writeFile(spec, "accepted test\n");
-        return { written: [SPEC], skipped: [] };
+        return { written: [SPEC], skipped: [], hashes: {} };
       });
       const watch = fakeWatch();
       const atSignal: Buffer[] = [];

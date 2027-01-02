@@ -344,15 +344,23 @@ title is `covergen audit: N tests added for changed lines in <repo>`, and the bo
 says how many of the lines and bugs are covered now, which test is for which, how
 many lines the tests brought in, and what is still open and why.
 
-covergen publishes nothing of yours that you have not pushed, and no test without
-the code it tests. So it refuses, and pushes nothing, when:
+No commit or tag of yours that you have not pushed goes along, and a test needs the
+code it tests. So it refuses, and pushes nothing, when:
 
 - the checkout is on no branch;
 - `origin` does not have your branch, or not the commit the tests are proven on:
-  push it first;
+  push it first. When `origin` has a separate address for pushes, that one is asked
+  too;
 - a source the tests are for is not in that commit as it is in the checkout:
   commit and push it first. Only those sources are looked at, so a test that leans
-  on another file you have not committed still fails in the PR.
+  on another file you have not committed still fails in the PR;
+- a spec is no longer as the run left it: put it back, or run the audit again.
+
+An edit you save in a spec while the run is going stays yours. covergen looks at the
+spec right before each test goes in, and when it holds anything but what was there at
+the start or what covergen wrote, no further test is added to it. It looks once more
+right before the commit. What it cannot tell apart is a change made while
+`git commit` itself runs, by a commit hook or by you: that one goes into the PR.
 
 With `--pr` the first two are asked before the listing and the third before the
 first model call. All of it is asked again when the PR is opened. covergen does not

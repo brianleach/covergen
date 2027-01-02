@@ -15,7 +15,7 @@ import { findRepo, loadConfig } from "./config.js";
 import { runGaps, type Gap, type GapsReport, type UncoveredLine } from "./gaps.js";
 import { GapsFixRefused, type GapsFixArgs, type GapsFixSummary } from "./gaps-fix.js";
 import type { GitExecResult } from "./git.js";
-import { newJournal, readJournal, specFileHash, writeJournal } from "./journal.js";
+import { newJournal, rawHashNow, readJournal, writeJournal } from "./journal.js";
 import { createLimits } from "./limits.js";
 import { createLogger } from "./logger.js";
 import { RunFailed, type PipelineArgs } from "./pipeline.js";
@@ -145,26 +145,32 @@ describe("runUncoveredFix", () => {
     expect(text).toContain("1 test added. 1 of 5 lines now run, 2 still not run, 2 not tried.\n");
   });
 
-  it("writes the outcomes, the branch, the bugs to come and the specs' bytes into the run's journal", async () => {
+  it("writes the outcomes, the branch and the bugs to come into the run's journal, and leaves its hashes alone", async () => {
     const repo = await checkout();
     const journal = join(repo.cwd, "j.json");
-    await writeFile(join(repo.cwd, NEW_SPEC), "// kept\n");
-    const entry = async (spec: string) => ({ spec, hash: "h", specHash: await specFileHash(repo.cwd, spec), source: SOURCE, newlyCovered: 1 });
-    await writeJournal(journal, { ...newJournal("audit-gaps", "j"), accepted: [await entry(SPEC), await entry(NEW_SPEC)] });
-    // Edited after its test was kept, so it is not what the gate proved.
-    await writeFile(join(repo.cwd, NEW_SPEC), "// edited by a person\n");
+    const specHashes = { [SPEC]: "as the pipeline wrote it" };
+    await writeJournal(journal, { ...newJournal("audit-gaps", "j"), accepted: [{ spec: SPEC, hash: "h", source: SOURCE, newlyCovered: 1 }], specHashes });
     const exec: UncoveredFixArgs["exec"] = async (command, args) => (args[0] === "symbolic-ref" ? { stdout: "refs/heads/team/fee\n", stderr: "", exitCode: 0 } : git()(command, args));
     const report = reportOf([line(1), line(2)], [GAP]);
     const { summary } = await fix(report, () => summaryOf([candidate("accepted", [1], {}, [1])], { journal }), { repo, exec });
     expect(summary.journal).toBe(journal);
-    const written = await readJournal(journal);
-    expect(written).toMatchObject({
+    expect(await readJournal(journal)).toMatchObject({
       branch: "team/fee",
       gapsListed: 1,
       lineOutcomes: [{ path: SOURCE, line: 1, status: "covered" }, { path: SOURCE, line: 2, status: "not_tried", reason: "no reply was judged for it" }],
-      specHashKind: "raw",
-      specHashes: { [SPEC]: expect.stringMatching(/^[0-9a-f]{64}$/), [NEW_SPEC]: null },
+      specHashes,
     });
+  });
+
+  it("hands the pipeline every spec as it was before git was asked whether it is clean", async () => {
+    const repo = await checkout();
+    const was = rawHashNow(repo.cwd, SPEC);
+    const exec: UncoveredFixArgs["exec"] = async (command, args) => {
+      if (args.includes("status")) await writeFile(join(repo.cwd, SPEC), "// edited in between\n");
+      return git()(command, args);
+    };
+    const { seen } = await fix(reportOf([line(1), line(1, NEW_SOURCE)], [GAP]), () => summaryOf([]), { repo, exec });
+    expect([...(seen[0]?.changed?.specs ?? [])]).toEqual([["src/permit.test.ts", rawHashNow(repo.cwd, "src/permit.test.ts")], [SPEC, was], [NEW_SPEC, undefined]]);
   });
 
   it("keeps its tests and names no journal when the journal cannot be completed", async () => {

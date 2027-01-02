@@ -13,6 +13,7 @@ import { join, resolve } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { Stopped, watchForAbort, type SignalSource } from "./abort.js";
 import { auditCommand, EXIT_ERROR, EXIT_NONE_ACCEPTED, EXIT_OK, type AuditOpts } from "./cli.js";
+import { branchBase } from "./branch-base.js";
 import { findRepo, loadConfig, stateDirFor } from "./config.js";
 import type { Gap, GapsReport, UncoveredLine } from "./gaps.js";
 import { GapsFixRefused, type GapsFixArgs, type GapsFixSummary } from "./gaps-fix.js";
@@ -207,6 +208,54 @@ describe("pr --from a --changed-since journal", () => {
     // Once it is pushed, the same journal opens.
     at.git("push", "--quiet", "origin", BRANCH);
     expect(await openFrom(at, path)).toEqual([URL]);
+  });
+
+  it("publishes no tag, though git is told to push the ones that lead here", async () => {
+    const at = await checkout();
+    at.git("tag", "-a", "my-private-tag", "-m", "not pushed");
+    at.git("config", "push.followTags", "true");
+    const { path } = await wholeRun(at);
+    await openFrom(at, path);
+    expect(at.asked).toHaveLength(1);
+    expect(at.remote("tag", "--list")).toBe("");
+  });
+
+  it("asks the place a push goes to as well, when that is another one", async () => {
+    const at = await checkout();
+    const { path } = await wholeRun(at);
+    const other = `${at.repo.root}-push.git`;
+    at.git("init", "--quiet", "--bare", other);
+    at.git("remote", "set-url", "--push", "origin", other);
+    const there = (): string => at.git("--git-dir", other, "for-each-ref", "--format=%(refname:short)").trim();
+    await expect(openFrom(at, path)).rejects.toThrow("origin has a separate address for pushes");
+    at.git("push", "--quiet", "origin", `main:${BRANCH}`);
+    await expect(openFrom(at, path)).rejects.toThrow("origin has a separate address for pushes");
+    expect([there(), at.asked]).toEqual([BRANCH, []]);
+    at.git("push", "--quiet", "origin", BRANCH);
+    expect(await openFrom(at, path)).toEqual([URL]);
+  });
+
+  it("prints a branch name so that pasting the line runs nothing in it", async () => {
+    const at = await checkout();
+    const branch = "fee;touch$IFS'x";
+    const baseSha = at.git("rev-parse", "HEAD").trim();
+    await expect(branchBase(at.repo.root, { branch, baseSha }, at.exec)).rejects.toThrow("git push -u origin 'fee;touch$IFS'\\''x'");
+    at.git("push", "--quiet", "origin", `main:refs/heads/${branch}`);
+    await expect(branchBase(at.repo.root, { branch, baseSha }, at.exec)).rejects.toThrow("git push origin 'fee;touch$IFS'\\''x'");
+  });
+
+  it("does not commit a spec that was edited while the pull request was being opened", async () => {
+    const at = await checkout();
+    const { path } = await wholeRun(at);
+    const edits: CmdExec = async (command, args, ...rest) => {
+      const res = await at.exec(command, args, ...rest);
+      if (args[0] === "checkout" && args[1] === "-b") await append(at.repo, NEW_SPEC, "// my uncommitted note");
+      return res;
+    };
+    await expect(openFrom(at, path, { exec: edits })).rejects.toThrow(`${NEW_SPEC} changed since the run wrote it, so it was not committed`);
+    untouched(at);
+    expect(at.git("rev-parse", "--abbrev-ref", "HEAD").trim()).toBe(BRANCH);
+    expect(await readFile(join(at.repo.cwd, NEW_SPEC), "utf8")).toContain("my uncommitted note");
   });
 
   it("says so when the branch on the remote has moved on, counted against that branch", async () => {
@@ -535,6 +584,15 @@ describe("audit --gaps --changed-since --fix --pr", () => {
     // Without --pr it goes on, and the first half's tests make it a run that added some.
     const plain = await command(at, { ...resume, opts: { ...resume.opts, pr: false } });
     expect([plain.code, plain.ran]).toEqual([EXIT_OK, ["bugs"]]);
+  });
+
+  it("asks for the branch on the remote before a resume with --pr goes on", async () => {
+    const at = await checkout({ push: false });
+    const { path } = await wholeRun(at);
+    const run = await command(at, { opts: { gaps: false, changedSince: undefined, fix: false, resume: path }, bugs: async () => bugsSummary(path, "added") });
+    expect(String(run.code)).toContain("Push it first");
+    expect(run.ran).toEqual([]);
+    untouched(at);
   });
 
   it("opens the PR for the lines alone, with no bug listed or none caught, and nothing when no test was added", async () => {

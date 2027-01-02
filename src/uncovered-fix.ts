@@ -16,7 +16,7 @@ import { stoppable, Stopped, watched, type AbortWatch } from "./abort.js";
 import type { Config } from "./config.js";
 import type { GapsReport, UncoveredLine } from "./gaps.js";
 import { GapsFixRefused } from "./gaps-fix.js";
-import { readJournal, sourceFileHash, specFileHash, writeJournal } from "./journal.js";
+import { rawHashNow, readJournal, writeJournal } from "./journal.js";
 import type { RunLimits } from "./limits.js";
 import type { Logger } from "./logger.js";
 import { RunFailed, runPipeline, specForTarget, type PipelineArgs } from "./pipeline.js";
@@ -97,23 +97,15 @@ function outcomeOf(line: UncoveredLine, summary: RunSummary, reverted: boolean):
 /**
  * What only this half knows, written into the pipeline's journal, so that a pull
  * request can be built from a journal alone: what became of every line, the
- * branch, and how many missed bugs come next. The specs are hashed over raw
- * bytes, as the second half does, and one edited since its test was kept gets no hash.
+ * branch, and how many missed bugs come next.
  */
-async function complete(repo: RepoConfig, path: string, branch: string | undefined, outcomes: UncoveredOutcome[], gapsListed: number): Promise<void> {
+async function complete(path: string, branch: string | undefined, outcomes: UncoveredOutcome[], gapsListed: number): Promise<void> {
   const journal = await readJournal(path);
-  const specHashes: Record<string, string | null> = {};
-  for (const { spec, specHash } of journal.accepted) {
-    const kept = specHash === (await specFileHash(repo.cwd, spec));
-    specHashes[spec] = kept ? ((await sourceFileHash(repo.cwd, spec)) ?? null) : null;
-  }
   await writeJournal(path, {
     ...journal,
     ...(branch === undefined ? {} : { branch }),
     lineOutcomes: outcomes.map(({ line, status, reason }) => ({ path: line.path, line: line.line, status, ...(reason === undefined ? {} : { reason }) })),
     gapsListed,
-    specHashes,
-    specHashKind: "raw",
   });
 }
 
@@ -129,6 +121,8 @@ export async function runUncoveredFix(args: UncoveredFixArgs): Promise<Uncovered
     for (const { path, line } of listed) wanted.set(path, [...(wanted.get(path) ?? []), line]);
     const specs = new Set(report.gaps.map((gap) => repo.specPath(gap.path)));
     for (const path of wanted.keys()) specs.add((await specForTarget(repo, path, (rel) => existsSync(resolve(repo.cwd, rel)))).spec);
+    // Hashed before they are asked about, so an edit made in between shows up as one.
+    const clean = new Map([...specs].map((spec) => [spec, rawHashNow(repo.cwd, spec)]));
     // Both halves' specs, before either writes: after the first half every edit looks the same.
     const dirty = await dirtySpecs(repo, [...specs], exec);
     if (dirty.length > 0) throw new GapsFixRefused(`uncommitted changes on ${dirty.join(", ")}: commit or stash them and run the audit again`);
@@ -150,7 +144,7 @@ export async function runUncoveredFix(args: UncoveredFixArgs): Promise<Uncovered
         abort: watch,
         ...(args.backend ? { backend: args.backend } : {}),
         ...(args.wrapGenerator ? { wrapGenerator: args.wrapGenerator } : {}),
-        changed: { since: report.changedSince ?? "", lines: wanted, maxSegments: args.maxFixes },
+        changed: { since: report.changedSince ?? "", lines: wanted, maxSegments: args.maxFixes, specs: clean },
       });
     } catch (err) {
       if (err instanceof Stopped) throw err;
@@ -169,7 +163,7 @@ export async function runUncoveredFix(args: UncoveredFixArgs): Promise<Uncovered
     let journal = summary.journal;
     if (journal !== undefined) {
       try {
-        await complete(repo, journal, branch, outcomes, report.gaps.length);
+        await complete(journal, branch, outcomes, report.gaps.length);
       } catch (err) {
         // The tests are in the checkout all the same. Only a pull request needs the journal.
         log.warn({ journal, err: String(err) }, "could not write the line outcomes into the run journal, so no pull request can be opened from it");

@@ -5,10 +5,12 @@
  * Its tests were proven on a person's own branch, so they go into that branch.
  * covergen's branch is cut from the commit they were proven on, and a push
  * publishes every commit under it. So the remote has to hold that commit
- * already, and the sources the tests are for have to be in it: nothing a person
- * has not pushed is ever published, and no test lands without the code it tests.
+ * already, or a commit nobody pushed would go along, and the sources the tests
+ * are for have to be in it as they are in the checkout. That the specs hold only
+ * what the run left is checked where they are written and committed, not here.
  */
 
+import { shellWord } from "./git.js";
 import { runCmd, type CmdExec, type PrBase } from "./pr.js";
 
 /** The branch and commit a run was proven on. No branch on a detached checkout. */
@@ -37,12 +39,23 @@ export async function branchBase(root: string, { branch, baseSha }: ProvenOn, ex
   const fetched = await exec("git", ["fetch", "--quiet", "origin", `+refs/heads/${branch}:${ref}`], root);
   if (fetched.exitCode !== 0) {
     const why = (fetched.stderr || fetched.stdout).trim().split("\n")[0] || `exit ${fetched.exitCode}`;
-    throw new Error(`the pull request goes into ${branch}, and that branch could not be read from origin: ${why}. Push it first: git push -u origin ${branch}`);
+    throw new Error(`the pull request goes into ${branch}, and that branch could not be read from origin: ${why}. Push it first: git push -u origin ${shellWord(branch)}`);
   }
   if ((await exec("git", ["merge-base", "--is-ancestor", baseSha, ref], root)).exitCode !== 0) {
     throw new Error(
-      `the pull request goes into ${branch}, and origin/${branch} does not hold ${baseSha.slice(0, 7)}, the commit the tests are proven on. Push it first: git push origin ${branch}`,
+      `the pull request goes into ${branch}, and origin/${branch} does not hold ${baseSha.slice(0, 7)}, the commit the tests are proven on. Push it first: git push origin ${shellWord(branch)}`,
     );
+  }
+  // A push can go somewhere else than a fetch comes from, and that place has to hold the commit too.
+  const urls = async (...push: string[]): Promise<string[]> => (await exec("git", ["remote", "get-url", ...push, "--all", "origin"], root)).stdout.split("\n").filter(Boolean);
+  const from = await urls();
+  for (const url of (await urls("--push")).filter((to) => !from.includes(to))) {
+    const there = await exec("git", ["fetch", "--quiet", "--", url, `refs/heads/${branch}`], root);
+    if (there.exitCode !== 0 || (await exec("git", ["merge-base", "--is-ancestor", baseSha, "FETCH_HEAD"], root)).exitCode !== 0) {
+      throw new Error(
+        `origin has a separate address for pushes, and ${branch} there could not be shown to hold ${baseSha.slice(0, 7)}, the commit the tests are proven on. Push it first: git push origin ${shellWord(branch)}`,
+      );
+    }
   }
   return { name: branch, ref };
 }

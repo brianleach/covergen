@@ -663,6 +663,7 @@ async function openChangedPrFromJournal(args: PrFromJournalArgs, whole: RunJourn
     sizes,
     baseSha: journal.baseSha,
     base,
+    proven: journal.specHashes ?? {},
     now: args.now,
     abort: args.abort,
     ...(exec ? { exec } : {}),

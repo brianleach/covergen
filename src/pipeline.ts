@@ -19,7 +19,7 @@ import { tmpdir } from "node:os";
 import { putBack, snapshot, stoppable, stoppableGenerators, Stopped, watched, type AbortWatch, type Guarded } from "./abort.js";
 import type { Config } from "./config.js";
 import { generatorBackend, priceTable, stateDirFor } from "./config.js";
-import { journalId, journalPath, newJournal, specFileHash, writeJournal, type JournalStatus } from "./journal.js";
+import { journalId, journalPath, newJournal, rawHash, rawHashNow, specFileHash, writeJournal, type JournalStatus } from "./journal.js";
 import { countLines, specFileFull } from "./chunk.js";
 import { claudeExec, createClaudeCodeGenerator, preflightClaudeCode } from "./claude-code.js";
 import { runCost } from "./cost.js";
@@ -117,6 +117,12 @@ export interface ChangedScope {
   lines: ReadonlyMap<string, readonly number[]>;
   /** Segments the generator is asked about at most, over every target. */
   maxSegments: number;
+  /**
+   * The raw hash of every spec the run may write, taken when it was found with
+   * nothing uncommitted in it, undefined for one that is not there. A spec that
+   * holds anything else by the time a test goes in has a person's edit in it.
+   */
+  specs: ReadonlyMap<string, string | undefined>;
 }
 
 /**
@@ -272,13 +278,13 @@ async function specFileLines(cwd: string, specPath: string): Promise<number> {
  * Returns the directories this call created, shallowest first, so a dry run can
  * take them back out.
  */
-function writeCreatedSpec(cwd: string, specPath: string, code: string): string[] {
+function writeCreatedSpec(cwd: string, specPath: string, content: string): string[] {
   const abs = resolve(cwd, specPath);
   const parent = dirname(abs);
   const created: string[] = [];
   for (let dir = parent; !existsSync(dir) && dir !== dirname(dir); dir = dirname(dir)) created.unshift(dir);
   mkdirSync(parent, { recursive: true });
-  writeFileSync(abs, `${code.replace(/\s+$/, "")}\n`);
+  writeFileSync(abs, content);
   return created;
 }
 
@@ -686,7 +692,7 @@ async function runTargets(args: PipelineArgs, watch: AbortWatch): Promise<RunSum
   const stateDir = stateDirFor(config, repo);
   const journal = newJournal(repo.name, journalId());
   journal.baseSha = args.baseSha;
-  if (args.changed) journal.changedSince = args.changed.since;
+  if (args.changed) Object.assign(journal, { changedSince: args.changed.since, specHashKind: "raw" });
   const journalFile = dryRun ? undefined : journalPath(stateDir, journal.id);
   /** True once the journal has been given an outcome, so a crash cannot overwrite one. */
   let journalClosed = false;
@@ -721,6 +727,14 @@ async function runTargets(args: PipelineArgs, watch: AbortWatch): Promise<RunSum
     if (args.changed && lines.length > 0) left.push({ path, lines: [...lines], reason });
   };
   let segmentsAsked = 0;
+  /** Each spec as it was when it was found clean, or as this run last wrote it. Kept only on a run about some lines. */
+  const ours = args.changed ? new Map(args.changed.specs) : undefined;
+  const edited = (spec: string): boolean => ours !== undefined && (!ours.has(spec) || rawHashNow(repo.cwd, spec) !== ours.get(spec));
+  const wrote = (spec: string, hash: string): void => {
+    ours?.set(spec, hash);
+    journal.specHashes = { ...journal.specHashes, [spec]: hash };
+  };
+  const editedReason = (spec: string): string => `${spec} was edited while the run was going, so no further test was added to it`;
   /** Which run-wide ceiling stopped this run early, if any. */
   let limitHit: RunSummary["limitHit"];
   /** Spec files an accepted whole-file candidate wrote to disk this run. */
@@ -783,6 +797,11 @@ async function runTargets(args: PipelineArgs, watch: AbortWatch): Promise<RunSum
       }
 
       const wanted = args.changed?.lines.get(target);
+      if (edited(specPath)) {
+        log.warn({ target, spec: specPath }, "the spec was edited while the run was going, so it is left alone");
+        leave(target, wanted ?? [], editedReason(specPath));
+        continue;
+      }
       const coverage = wanted ? onlyLines(target, baseline.get(target), wanted) : baseline.get(target);
       const cut = buildSegments({
         path: target,
@@ -949,6 +968,14 @@ async function runTargets(args: PipelineArgs, watch: AbortWatch): Promise<RunSum
           break;
         }
 
+        // Looked at with nothing between this and the write: a test spliced into a
+        // person's own edit would carry that edit into a pull request.
+        if (result.status === "accepted" && edited(finalCandidate.specPath)) {
+          log.warn({ target, spec: finalCandidate.specPath }, "the spec was edited while the run was going, so its test is dropped");
+          leave(target, queue.slice(i).flatMap((c) => c.segment.uncoveredLines), editedReason(finalCandidate.specPath));
+          break;
+        }
+
         finalCandidate.status = result.status;
         finalCandidate.delta = result.delta;
         finalCandidate.mutation = result.mutation;
@@ -969,7 +996,9 @@ async function runTargets(args: PipelineArgs, watch: AbortWatch): Promise<RunSum
 
           if (finalCandidate.wholeFile) {
             if (!createdByRun.has(spec)) {
-              const dirs = writeCreatedSpec(repo.cwd, spec, finalCandidate.code);
+              const content = `${finalCandidate.code.replace(/\s+$/, "")}\n`;
+              const dirs = writeCreatedSpec(repo.cwd, spec, content);
+              if (ours) wrote(spec, rawHash(content));
               createdByRun.add(spec);
               createdDirs.push(...dirs);
               log.info({ spec }, "spec file created on disk for the remaining segments");
@@ -993,6 +1022,7 @@ async function runTargets(args: PipelineArgs, watch: AbortWatch): Promise<RunSum
             if (emitted.skipped.length > 0) {
               throw new Error(`could not emit ${spec}: ${emitted.skipped.map((s) => s.reason).join("; ")}`);
             }
+            if (ours) wrote(spec, emitted.hashes[spec] ?? "");
             log.info({ spec }, "accepted test written");
           }
           if (!dryRun) persistedSpecs.add(spec);

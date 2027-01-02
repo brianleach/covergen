@@ -37,7 +37,7 @@ import type { Gap, GapsReport } from "./gaps.js";
 import { classifyFailure, mutantCompiled, spliceBlock, tailOf } from "./gate.js";
 import { extractCode, hashCode } from "./generate.js";
 import { matchesSources } from "./git.js";
-import { driftedGapsFiles, driftedGapsSpecs, journalId, journalPath, newJournal, readJournal, sourceFileHash, writeJournal, type AddedEntry, type JournalStatus, type RunJournal } from "./journal.js";
+import { driftedGapsFiles, driftedGapsSpecs, journalId, journalPath, newJournal, rawHash, rawHashNow, readJournal, sourceFileHash, writeJournal, type AddedEntry, type JournalStatus, type RunJournal } from "./journal.js";
 import { discardCoverageDir, readLcov } from "./lcov.js";
 import { ceilingHit, totalTokens, type LimitKind, type RunLimits } from "./limits.js";
 import { warnAlways, type Logger } from "./logger.js";
@@ -287,11 +287,21 @@ async function fixGaps(args: GapsFixArgs, watch: AbortWatch): Promise<GapsFixSum
     const drift = await driftedGapsFiles(repo.cwd, journal);
     if (drift.length > 0) throw new GapsFixRefused(`cannot resume ${path}: ${drift.join("; ")}`);
     journal = { ...journal, added: journal.added ?? [], specHashes: journal.specHashes ?? {} };
+    if (journal.changedSince === undefined) {
+      // A spec an older journal holds no hash of is taken as it is now. Never for a change, whose specs go into a pull request.
+      const hashes = journal.specHashes as Record<string, string | null>;
+      for (const spec of new Set(report.gaps.map(specOf))) {
+        const hash = rawHashNow(repo.cwd, spec);
+        if (hash !== undefined) hashes[spec] ??= hash;
+      }
+    }
   } else {
     if (!args.report) throw new Error("runGapsFix needs a report or a journal to resume");
     report = args.report;
     const specs = [...new Set(report.gaps.map(specOf))];
     const earlierSpecs = args.earlierSpecs ?? [];
+    // Hashed before they are asked about, so an edit made in between shows up as one.
+    const clean = new Map([...new Set([...specs, ...earlierSpecs])].sort().map((spec) => [spec, rawHashNow(repo.cwd, spec)]));
     const dirty = await dirtySpecs(repo, specs.filter((spec) => !earlierSpecs.includes(spec)), exec);
     if (dirty.length > 0) throw new GapsFixRefused(`uncommitted changes on ${dirty.join(", ")}: commit or stash them and run the audit again`);
     first = args.linesJournal === undefined ? undefined : await readJournal(args.linesJournal);
@@ -315,8 +325,9 @@ async function fixGaps(args: GapsFixArgs, watch: AbortWatch): Promise<GapsFixSum
     // Every file the run reads to decide a gap, hashed before it reads one. The
     // earlier specs are among them: a resume that finds one gone or edited would
     // read its failing run as a bug caught.
-    for (const spec of [...new Set([...specs, ...earlierSpecs])].sort()) {
-      const hash = await sourceFileHash(repo.cwd, spec);
+    for (const [spec, found] of clean) {
+      // What the first half wrote is known from its journal, whatever the file holds by now.
+      const hash = first?.specHashes?.[spec] ?? found;
       if (hash !== undefined) (journal.specHashes as Record<string, string | null>)[spec] = hash;
     }
     for (const source of [...new Set(report.gaps.map((g) => g.path))].sort()) {
@@ -414,7 +425,11 @@ async function fixGaps(args: GapsFixArgs, watch: AbortWatch): Promise<GapsFixSum
     const { generator, repairer } = gens;
 
     const sourceText = await readFile(join(repo.cwd, gap.path), "utf8");
-    const specText = await readFile(join(repo.cwd, spec), "utf8");
+    const specBytes = await readFile(join(repo.cwd, spec));
+    // A case spliced into a person's own edit would carry that edit into a pull request.
+    const edited = { status: "not_tried", reason: `${spec} was edited while the run was going, so no further test was added to it` } as const;
+    if (rawHash(specBytes) !== specHashes[spec]) return entry(edited);
+    const specText = specBytes.toString("utf8");
     const editedLine = bug.mutant.source.split("\n")[gap.line - 1] ?? "";
     const blocks = buildGapBlocks({
       idiomPack: loadIdiomPack(repo.idiomPackPath),
@@ -500,8 +515,12 @@ async function fixGaps(args: GapsFixArgs, watch: AbortWatch): Promise<GapsFixSum
     if (result.status !== "accepted" || result.caseName === undefined) {
       return entry({ status: "refused", attempts: candidate.attempts, verdict: result.status, reason: firstLine(result.error ?? candidate.lastError ?? result.status) });
     }
-    // The gate put the spec back as it found it. Nothing ran since, so the same splice gives the file it judged.
-    writeFileSync(join(repo.cwd, spec), spliceBlock(specText, candidate.code, repo.runner));
+    // The gate put the spec back as it found it, which may be with an edit made since it was read.
+    if (rawHashNow(repo.cwd, spec) !== specHashes[spec]) return entry({ ...edited, attempts: candidate.attempts });
+    // Nothing ran since, so the same splice gives the file the gate judged.
+    const withCase = spliceBlock(specText, candidate.code, repo.runner);
+    writeFileSync(join(repo.cwd, spec), withCase);
+    specHashes[spec] = rawHash(withCase);
     added.push({ spec, case: result.caseName });
     if (result.suiteLines) suiteBefore.lines = result.suiteLines;
     return entry({ status: "added", case: result.caseName, attempts: candidate.attempts, passes: config.gate.k, lines: countLines(candidate.code) });
@@ -570,7 +589,6 @@ async function fixGaps(args: GapsFixArgs, watch: AbortWatch): Promise<GapsFixSum
         entries.push(outcome);
         decided.add(gap.id);
         if (outcome.status === "added") {
-          specHashes[outcome.spec] = (await sourceFileHash(repo.cwd, outcome.spec)) ?? null;
           journal.suiteLines = { before: journal.suiteLines?.before ?? suiteBefore.lines.size, after: suiteBefore.lines.size };
         }
         // Written before the decision is announced, so a run killed on that line can be finished from it.
