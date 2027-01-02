@@ -358,6 +358,9 @@ code it tests. So it refuses, and pushes nothing, when:
 - a spec is a symbolic link, or you have committed it already;
 - a commit hook put another file into covergen's commit, or took a spec out of it.
 
+When `sweep.pr_max_lines` splits the run, the last three are also asked before each
+part, so the parts opened before the one that is refused stay open.
+
 An edit you save in a spec while the run is going stays in the checkout, and no
 further test is added to that spec. covergen looks at it right before each test goes
 in. When a test is being tried in the spec as you save, only that test is taken out
