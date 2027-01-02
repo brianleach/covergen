@@ -68,6 +68,8 @@ export interface PartInfo {
   files: SpecFile[];
   /** PR URL per part, 0-based, undefined for a part that is not open yet. */
   siblings: (string | undefined)[];
+  /** The branch the parts go into, when it is not the default branch. */
+  into?: string;
 }
 
 /**
@@ -79,7 +81,7 @@ export function partBody(body: string, part: PartInfo): string {
   const out: string[] = [];
   out.push(`**Part ${part.index} of ${part.total}** of one covergen sweep, split so each PR stays reviewable.`);
   out.push("");
-  out.push("Each part is branched from the default branch on its own, so any part can merge alone and the parts can merge in any order.");
+  out.push(`Each part ${part.into === undefined ? "is branched from the default branch" : `goes into \`${part.into}\``} on its own, so any part can merge alone and the parts can merge in any order.`);
   out.push("");
   out.push("Spec files in this part:");
   out.push("");

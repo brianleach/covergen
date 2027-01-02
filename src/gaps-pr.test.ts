@@ -93,17 +93,6 @@ async function fixedRun(repo: RepoConfig, over: Partial<RunJournal> = {}): Promi
   };
 }
 
-describe("a --changed-since run's journal", () => {
-  it.each(["gaps", "unit"] as const)("opens no pull request from its %s half", async (kind) => {
-    const repo = await checkout();
-    const journal: RunJournal = { ...(await fixedRun(repo)), kind, changedSince: "main" };
-    let opened = 0;
-    const open = openPrFromJournal({ config, repo, journal, log, openPr: async () => ((opened += 1), ["url"]) });
-    await expect(open).rejects.toThrow("is from an audit --gaps --changed-since --fix run, which opens no pull request yet");
-    expect(opened).toBe(0);
-  });
-});
-
 describe("gapsFixBody", () => {
   it("says, from the journal alone, what was missed, what each added test catches, what coverage did and what is still missed", async () => {
     const journal = await fixedRun(await checkout());

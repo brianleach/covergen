@@ -526,6 +526,22 @@ planted, which a test added a minute earlier can break, so those specs are asked
 before a call is spent. Neither journal describes the whole run, so no pull request is opened from
 either yet.
 
+Update 2027-01-02: `--gaps --changed-since <ref> --fix --pr` opens one draft PR for both lists, still
+through `openPrFromJournal`. The second half's journal takes over the first half's tests, line outcomes
+and tokens, and the first names its successor, so one journal describes the run. The PR goes into the
+branch the run was on, not the default branch: it is cut from that branch's tip, so a PR into the
+default branch would show the person's whole change beside the tests. A push also publishes every
+commit under it, so covergen refuses while the remote does not hold the tested commit, and refuses
+instead of cutting from HEAD when git will not go back to it. A person's edit to a spec is not
+covergen's to publish either, so on such a run a spec has to hold what it held when it was found clean,
+or what the run last wrote, right before each test goes in and again before the commit. When a person saves
+a spec with a test being tried in it, only the test's exact bytes are taken out; any other version is
+put aside and the old file goes back, since a guess at where a changed test ends would leave one behind
+or take a person's lines. A commit that holds any other file, which a
+hook can add, is not pushed on any path. It does not push the branch itself: what
+a person publishes is theirs to decide. Sources the tests are for have to be in that commit, or the PR
+would fail on code only the checkout has.
+
 ## 24. The audit fixes what it finds, behind the same gate
 
 2026-12-11

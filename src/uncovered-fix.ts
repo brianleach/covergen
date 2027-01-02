@@ -11,10 +11,13 @@
 
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
+import { asideLines, type Aside } from "./aside.js";
+import { provenOn } from "./branch-base.js";
 import { stoppable, Stopped, watched, type AbortWatch } from "./abort.js";
 import type { Config } from "./config.js";
 import type { GapsReport, UncoveredLine } from "./gaps.js";
 import { GapsFixRefused } from "./gaps-fix.js";
+import { rawHashNow, readJournal, writeJournal } from "./journal.js";
 import type { RunLimits } from "./limits.js";
 import type { Logger } from "./logger.js";
 import { RunFailed, runPipeline, specForTarget, type PipelineArgs } from "./pipeline.js";
@@ -61,11 +64,13 @@ export interface UncoveredFixSummary {
   outcomes: UncoveredOutcome[];
   /** Specs a test was added to. */
   written: string[];
+  /** Specs saved with a test being tried in them, and where that version is now. */
+  asides?: Aside[];
   /** Tests kept. */
   tests: number;
   /** Set when the kept tests passed alone and failed together, so every one was taken out again. */
   reverted?: string;
-  /** The run journal. Absent when no line was listed, and nothing ran. */
+  /** The run journal. Absent when no line was listed, and nothing ran, or when it could not be written. */
   journal?: string;
 }
 
@@ -92,6 +97,21 @@ function outcomeOf(line: UncoveredLine, summary: RunSummary, reverted: boolean):
   return { line, status: "not_tried", reason: left?.reason ?? stopped };
 }
 
+/**
+ * What only this half knows, written into the pipeline's journal, so that a pull
+ * request can be built from a journal alone: what became of every line, the
+ * branch, and how many missed bugs come next.
+ */
+async function complete(path: string, branch: string | undefined, outcomes: UncoveredOutcome[], gapsListed: number): Promise<void> {
+  const journal = await readJournal(path);
+  await writeJournal(path, {
+    ...journal,
+    ...(branch === undefined ? {} : { branch }),
+    lineOutcomes: outcomes.map(({ line, status, reason }) => ({ path: line.path, line: line.line, status, ...(reason === undefined ? {} : { reason }) })),
+    gapsListed,
+  });
+}
+
 export async function runUncoveredFix(args: UncoveredFixArgs): Promise<UncoveredFixSummary> {
   return watched(args.abort, async (watch) => {
     const { config, repo, log, report, limits } = args;
@@ -104,12 +124,14 @@ export async function runUncoveredFix(args: UncoveredFixArgs): Promise<Uncovered
     for (const { path, line } of listed) wanted.set(path, [...(wanted.get(path) ?? []), line]);
     const specs = new Set(report.gaps.map((gap) => repo.specPath(gap.path)));
     for (const path of wanted.keys()) specs.add((await specForTarget(repo, path, (rel) => existsSync(resolve(repo.cwd, rel)))).spec);
+    // Hashed before they are asked about, so an edit made in between shows up as one.
+    const clean = new Map([...specs].map((spec) => [spec, rawHashNow(repo.cwd, spec)]));
     // Both halves' specs, before either writes: after the first half every edit looks the same.
     const dirty = await dirtySpecs(repo, [...specs], exec);
     if (dirty.length > 0) throw new GapsFixRefused(`uncommitted changes on ${dirty.join(", ")}: commit or stash them and run the audit again`);
     if (listed.length === 0) return { outcomes: [], written: [], tests: 0 };
 
-    const head = await exec("git", ["rev-parse", "HEAD"], repo.root);
+    const { branch, baseSha } = await provenOn(repo.root, exec);
     let summary: RunSummary;
     let reverted: string | undefined;
     try {
@@ -120,12 +142,12 @@ export async function runUncoveredFix(args: UncoveredFixArgs): Promise<Uncovered
         dryRun: false,
         log,
         apiKey: args.apiKey,
-        ...(head.exitCode === 0 ? { baseSha: head.stdout.trim() } : {}),
+        ...(baseSha === undefined ? {} : { baseSha }),
         limits,
         abort: watch,
         ...(args.backend ? { backend: args.backend } : {}),
         ...(args.wrapGenerator ? { wrapGenerator: args.wrapGenerator } : {}),
-        changed: { since: report.changedSince ?? "", lines: wanted, maxSegments: args.maxFixes },
+        changed: { since: report.changedSince ?? "", lines: wanted, maxSegments: args.maxFixes, specs: clean },
       });
     } catch (err) {
       if (err instanceof Stopped) throw err;
@@ -140,12 +162,24 @@ export async function runUncoveredFix(args: UncoveredFixArgs): Promise<Uncovered
       reverted = err.message;
     }
     const kept = reverted === undefined ? summary.accepted : [];
+    const outcomes = listed.map((line) => outcomeOf(line, summary, reverted !== undefined));
+    let journal = summary.journal;
+    if (journal !== undefined) {
+      try {
+        await complete(journal, branch, outcomes, report.gaps.length);
+      } catch (err) {
+        // The tests are in the checkout all the same. Only a pull request needs the journal.
+        log.warn({ journal, err: String(err) }, "could not write the line outcomes into the run journal, so no pull request can be opened from it");
+        journal = undefined;
+      }
+    }
     return {
-      outcomes: listed.map((line) => outcomeOf(line, summary, reverted !== undefined)),
+      outcomes,
       written: [...new Set(kept.map((c) => c.specPath))],
       tests: kept.length,
+      ...(summary.asides?.length ? { asides: summary.asides } : {}),
       ...(reverted === undefined ? {} : { reverted }),
-      ...(summary.journal === undefined ? {} : { journal: summary.journal }),
+      ...(journal === undefined ? {} : { journal }),
     };
   });
 }
@@ -166,6 +200,7 @@ export function uncoveredFixLines(summary: UncoveredFixSummary): string {
   if (summary.reverted !== undefined) {
     out.push("The new tests passed alone and failed together, so every one was taken out and the missed bugs were not asked about:", ...summary.reverted.split("\n").map((text) => `    ${text}`));
   }
+  out.push(...asideLines(summary.asides));
   if (summary.written.length > 0) out.push(`Changed in the checkout, nothing committed: ${summary.written.join(", ")}`);
   if (summary.journal !== undefined) out.push(`Journal: ${summary.journal}`);
   return `${out.join("\n")}\n\n`;

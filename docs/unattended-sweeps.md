@@ -248,6 +248,16 @@ was cut from HEAD. The two audits settle on their commit later. `audit --pr` tak
 every commit you make until it starts to open the pull request, and `audit --fix --pr`
 every commit you make until the audit itself is done and the fixes start.
 
+The PR of an `audit --gaps --changed-since --fix --pr` run is the exception: it goes into
+your own branch, is refused while `origin` does not hold the tested commit, and is never
+cut from HEAD, so no commit you have not pushed goes along. A spec edited since the run
+wrote it stops it too. Only a change made between covergen's last look, right before the
+commit, and the end of the commit goes along.
+
+No pull request is opened from a commit that holds a file the run did not write. A
+commit hook that runs `git add -A` makes one, so covergen says which file it was and
+pushes nothing.
+
 A commit you make on covergen's branch is named in one line when the pull request opens.
 When none opened, the next `sweep --pr` skips that repo as dirty and names the journal and
 the `pr --from` line that opens the pull request.

@@ -5,7 +5,7 @@
  */
 
 import { existsSync } from "node:fs";
-import { cp, mkdtemp, rm } from "node:fs/promises";
+import { cp, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -15,6 +15,7 @@ import { findRepo, loadConfig } from "./config.js";
 import { runGaps, type Gap, type GapsReport, type UncoveredLine } from "./gaps.js";
 import { GapsFixRefused, type GapsFixArgs, type GapsFixSummary } from "./gaps-fix.js";
 import type { GitExecResult } from "./git.js";
+import { newJournal, rawHashNow, readJournal, writeJournal } from "./journal.js";
 import { createLimits } from "./limits.js";
 import { createLogger } from "./logger.js";
 import { RunFailed, type PipelineArgs } from "./pipeline.js";
@@ -136,12 +137,55 @@ describe("runUncoveredFix", () => {
       { line: listed[3], status: "not_tried", reason: "--max-fixes 7 reached" },
       { line: listed[4], status: "not_tried", reason: "no reply was judged for it" },
     ]);
-    expect(summary).toMatchObject({ written: [SPEC], tests: 1, journal: "/state/runs/j.json" });
+    expect(summary).toMatchObject({ written: [SPEC], tests: 1 });
     const text = uncoveredFixLines(summary);
     expect(text).toContain(`now run ${SOURCE}:1: by a new test in ${SPEC}\n`);
     expect(text).toContain(`still not run ${SOURCE}:3: caught 0 of 2 planted bugs\n`);
     expect(text).toContain(`not tried ${SOURCE}:4: --max-fixes 7 reached\n`);
     expect(text).toContain("1 test added. 1 of 5 lines now run, 2 still not run, 2 not tried.\n");
+  });
+
+  it("writes the outcomes, the branch and the bugs to come into the run's journal, and leaves its hashes alone", async () => {
+    const repo = await checkout();
+    const journal = join(repo.cwd, "j.json");
+    const specHashes = { [SPEC]: "as the pipeline wrote it" };
+    await writeJournal(journal, { ...newJournal("audit-gaps", "j"), accepted: [{ spec: SPEC, hash: "h", source: SOURCE, newlyCovered: 1 }], specHashes });
+    const exec: UncoveredFixArgs["exec"] = async (command, args) => (args[0] === "symbolic-ref" ? { stdout: "refs/heads/team/fee\n", stderr: "", exitCode: 0 } : git()(command, args));
+    const report = reportOf([line(1), line(2)], [GAP]);
+    const { summary } = await fix(report, () => summaryOf([candidate("accepted", [1], {}, [1])], { journal }), { repo, exec });
+    expect(summary.journal).toBe(journal);
+    expect(await readJournal(journal)).toMatchObject({
+      branch: "team/fee",
+      gapsListed: 1,
+      lineOutcomes: [{ path: SOURCE, line: 1, status: "covered" }, { path: SOURCE, line: 2, status: "not_tried", reason: "no reply was judged for it" }],
+      specHashes,
+    });
+  });
+
+  it("hands the pipeline every spec as it was before git was asked whether it is clean", async () => {
+    const repo = await checkout();
+    const was = rawHashNow(repo.cwd, SPEC);
+    const exec: UncoveredFixArgs["exec"] = async (command, args) => {
+      if (args.includes("status")) await writeFile(join(repo.cwd, SPEC), "// edited in between\n");
+      return git()(command, args);
+    };
+    const { seen } = await fix(reportOf([line(1), line(1, NEW_SOURCE)], [GAP]), () => summaryOf([]), { repo, exec });
+    expect([...(seen[0]?.changed?.specs ?? [])]).toEqual([["src/permit.test.ts", rawHashNow(repo.cwd, "src/permit.test.ts")], [SPEC, was], [NEW_SPEC, undefined]]);
+  });
+
+  it("keeps its tests and names no journal when the journal cannot be completed", async () => {
+    const { summary } = await fix(reportOf([line(1)]), () => summaryOf([candidate("accepted", [1], {}, [1])]));
+    expect(summary).toMatchObject({ tests: 1 });
+    expect("journal" in summary).toBe(false);
+  });
+
+  it("prints where a saved version of a spec was put aside, also when the tests failed together", async () => {
+    const asides = [{ spec: SPEC, path: "/state/runs/j.1.parking.test.ts.saved" }];
+    const kept = await fix(reportOf([line(1)]), () => summaryOf([], { asides }));
+    const reverted = await fix(reportOf([line(1)]), () => {
+      throw new RunFailed("boom", summaryOf([], { asides }));
+    });
+    for (const { summary } of [kept, reverted]) expect(uncoveredFixLines(summary)).toContain("the saved version is in /state/runs/j.1.parking.test.ts.saved\n");
   });
 
   it("names the signal or the ceiling for a line nobody got to", async () => {
@@ -288,10 +332,6 @@ describe("audit --gaps --changed-since --fix", () => {
     const stopped = await command(both, linesDone(1), undefined, {}, "SIGTERM");
     expect([stopped.code, stopped.ran]).toEqual([130, ["list", "lines"]]);
     expect(stopped.out).toContain("Stopped by SIGTERM before any missed bug was asked about. The tests added so far are in the checkout. Commit them, then run the same command again for the rest.\n");
-  });
-
-  it("is refused with --pr, before anything is listed", async () => {
-    await expect(command(reportOf([line(1)]), linesDone(1), undefined, { pr: true })).rejects.toThrow("--gaps --changed-since --fix opens no pull request yet");
   });
 
   it("reads a ref spelled as an option as a ref, so nothing is written and no test is asked for", async () => {
